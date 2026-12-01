@@ -1,3 +1,4 @@
+import { installProjectDefectRoutes, type ProjectDefects } from './projects/defects.js';
 import type { AgentProfiles } from './shared-files/agent-profiles.js';
 import { installAgentRoutes, profileFiles } from './shared-files/agent-routes.js';
 import { installApiResourceRoutes } from './resource-proxy/routes.js';
@@ -41,7 +42,7 @@ import { installPwaAssets } from './infra/http/pwa.js';
 import { installFileFavoriteRoutes } from './file-favorites/routes.js';
 import type { FileFavoriteRepository } from './file-favorites/repository.js';
 
-export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, workflows?: WorkflowService, apiResources?: ApiResourceStore, agents?: AgentProfiles, applyAgent?: (id:string) => Promise<string>) {
+export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, workflows?: WorkflowService, apiResources?: ApiResourceStore, agents?: AgentProfiles, applyAgent?: (id:string) => Promise<string>, projectDefects?: ProjectDefects) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
   app.all('/internal/hindsight/*', c => c.body(null, 403));
@@ -62,7 +63,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       || /^\/api\/sessions\/[^/]+(?:\/|$)/.test(pathname);
     if (pathname === '/api/workflow-runs' || pathname.startsWith('/api/workflow-runs/')
       || pathname === '/api/diagnostics/page-load' && c.req.method === 'POST'
-      || pathname.startsWith('/api/tool-runtime/') || projectScoped || sessionScoped) return next();
+      || pathname.startsWith('/api/tool-runtime/') || /^\/api\/projects\/[^/]+\/defects(?:\/|$)/.test(pathname) || projectScoped || sessionScoped) return next();
     await manager.refreshSharedState();
     await next();
   });
@@ -123,6 +124,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installFileFavoriteRoutes(app, manager, fileFavorites);
   installProjectsRoutes(app, manager, operatorAccess?.previewSubdomains
     ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents, applyAgent);
+  if (projectDefects) installProjectDefectRoutes(app, projectDefects);
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);
   installArchiveRoutes(app, manager);

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { ProjectDefect } from '../../protocol/defect-types.js';
+import type { DefectOperator, ProjectDefect } from '../../protocol/defect-types.js';
 import { HttpError } from '../../util/errors.js';
 import type { SystemTools } from '../execution/system-tools.js';
 import { readMeegle, resolveRequirement, withMeegle, type MeegleCommand } from './requirements.js';
@@ -30,6 +30,16 @@ const item = z.object({
 const spaces = z.object({
   projects: z.array(z.object({ project_key: z.string(), simple_name: linkPart })),
   pagination: z.object({ has_more: z.boolean() }).optional(),
+});
+const operatorQuery = z.object({
+  data: z.record(z.string(), z.array(z.object({ moql_field_list: z.array(z.object({
+    key: z.string(), value: z.object({
+      long_value: itemId.optional(),
+      user_value_list: z.array(z.object({
+        user_key: z.string().min(1), name_cn: z.string().nullish(), name_en: z.string().nullish(),
+      })).nullish(),
+    }).nullish(),
+  })) }))),
 });
 const closedStatus = /^(closed|关闭|已关闭)$/iu;
 
@@ -76,7 +86,42 @@ async function defectRelations(run: MeegleCommand, requirement: Requirement, def
   )).map(relation => relation.id))];
 }
 
-export function readMeegleDefects(url: string, tools: Pick<SystemTools, 'withTools'>, relationId?: string, defectType = 'issue', target?: string): Promise<MeegleDefect[]> {
+async function readDefectOperators(run: MeegleCommand, candidates: Iterable<RelatedItem>, defectType: string) {
+  const groups = new Map<string, string[]>();
+  for (const candidate of candidates) {
+    const ids = groups.get(candidate.project_key) ?? [];
+    ids.push(candidate.id);
+    groups.set(candidate.project_key, ids);
+  }
+
+  const operators = new Map<string, Map<string, DefectOperator[]>>();
+  for (const [projectKey, ids] of groups) {
+    if (!linkPart.safeParse(projectKey).success || !linkPart.safeParse(defectType).success) {
+      throw new HttpError(502, '飞书返回的空间或缺陷类型无法用于筛选');
+    }
+    const byId = new Map<string, DefectOperator[]>();
+    operators.set(projectKey, byId);
+    // MQL returns at most 50 rows per page. Each chunk queries exact IDs.
+    for (let offset = 0; offset < ids.length; offset += 50) {
+      const chunk = ids.slice(offset, offset + 50);
+      const mql = `SELECT work_item_id, current_status_operator FROM \`${projectKey}\`.\`${defectType}\` WHERE work_item_id IN (${chunk.join(',')}) LIMIT ${chunk.length}`;
+      const result = await readMeegle(run, ['workitem', 'query', '--project-key', projectKey, '--mql', mql],
+        operatorQuery, '读取飞书缺陷处理人失败，请检查飞书项目权限');
+      for (const row of Object.values(result.data).flat()) {
+        const id = row.moql_field_list.find(field => field.key === 'work_item_id')?.value?.long_value;
+        if (!id || !chunk.includes(id)) throw new HttpError(502, '飞书返回了不一致的缺陷处理人列表');
+        const users = row.moql_field_list.find(field => field.key === 'current_status_operator')?.value?.user_value_list ?? [];
+        byId.set(id, users.map(user => ({ key: user.user_key, name: user.name_cn?.trim() || user.name_en?.trim() || user.user_key })));
+      }
+      if (chunk.some(id => !byId.has(id))) throw new HttpError(502, '飞书未返回全部关联缺陷的处理人，请刷新后重试');
+    }
+  }
+  return operators;
+}
+
+export type DefectReadOptions = { target?: string; includeOperators?: boolean };
+
+export function readMeegleDefects(url: string, tools: Pick<SystemTools, 'withTools'>, relationId?: string, defectType = 'issue', { target, includeOperators }: DefectReadOptions = {}): Promise<MeegleDefect[]> {
   return withMeegle(tools, async run => {
     const requirement = await resolveRequirement(url, run, { checkLogin: false });
     itemId.parse(requirement.id);
@@ -105,6 +150,7 @@ export function readMeegleDefects(url: string, tools: Pick<SystemTools, 'withToo
       return [defectFromDetail(requirement, candidate, detail)];
     }
 
+    const operators = includeOperators ? await readDefectOperators(run, found.values(), defectType) : undefined;
     const spaceNames = new Map([[requirement.projectKey, linkPart.parse(requirement.simpleName)]]);
     const defects: ListedDefect[] = [];
     for (const candidate of found.values()) {
@@ -118,7 +164,9 @@ export function readMeegleDefects(url: string, tools: Pick<SystemTools, 'withToo
         spaceName = matches[0].simple_name;
         spaceNames.set(projectKey, spaceName);
       }
-      defects.push(defectReference(requirement, candidate, spaceName));
+      const defect = defectReference(requirement, candidate, spaceName);
+      const assigned = operators?.get(projectKey)?.get(candidate.id);
+      defects.push(assigned ? { ...defect, operators: assigned } : defect);
     }
     return defects;
   });

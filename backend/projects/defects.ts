@@ -7,7 +7,7 @@ import { HttpError } from '../../util/errors.js';
 import type { SharedCoordinator } from '../infra/storage/coordination.js';
 import type { SessionManager } from '../sessions/manager.js';
 import type { DefectBinding, DefectStore } from './defect-store.js';
-import type { MeegleDefect } from './meegle-defects.js';
+import type { DefectReadOptions, MeegleDefect } from './meegle-defects.js';
 
 export class ProjectDefects {
   constructor(
@@ -15,7 +15,7 @@ export class ProjectDefects {
     private readonly sessions: Pick<SessionManager, 'ensureDefectSession' | 'ensureProjectAwake' | 'readMetadata' | 'readActivities' | 'startDefectTurn'>,
     private readonly store: Pick<DefectStore, 'list' | 'forSession' | 'reserve' | 'claimSubmission' | 'confirmSubmission'>,
     private readonly coordinator: Pick<SharedCoordinator, 'tryRun'>,
-    private readonly readDefects: (url: string, target?: string) => Promise<MeegleDefect[]>,
+    private readonly readDefects: (url: string, options?: DefectReadOptions) => Promise<MeegleDefect[]>,
   ) {}
 
   private async requirement(projectId: string, writable = false) {
@@ -42,9 +42,9 @@ export class ProjectDefects {
     return { sessionId: binding.sessionId, submission: binding.submission, status: session.status, waitingForInput, archived: Boolean(session.archivedAt) };
   }
 
-  async list(projectId: string, signal: AbortSignal): Promise<ProjectDefect[]> {
+  async list(projectId: string, signal: AbortSignal, includeOperators = false): Promise<ProjectDefect[]> {
     const url = await this.requirement(projectId);
-    const [defects, mappings] = await Promise.all([this.readDefects(url), this.store.list(projectId)]);
+    const [defects, mappings] = await Promise.all([this.readDefects(url, { includeOperators }), this.store.list(projectId)]);
     const bindings = new Map(mappings.map(binding => [binding.defectKey, binding]));
     const linked = await Promise.all(defects.map(async ({ description: _description, closed: _closed, ...defect }) => {
       const binding = bindings.get(defect.key);
@@ -75,7 +75,7 @@ export class ProjectDefects {
       if (binding && previous && binding.submission !== 'ready') return this.repair(binding, previous);
       if (binding && binding.submission !== 'ready') throw new HttpError(409, '无法确认原会话的首轮任务状态');
 
-      const [defect] = await this.readDefects(url, defectKey);
+      const [defect] = await this.readDefects(url, { target: defectKey });
       if (!defect) throw new HttpError(404, '此缺陷已不在需求关联列表中');
       if (defect.closed) throw new HttpError(409, '此缺陷已在飞书关闭');
       if (previous?.archivedAt) throw new HttpError(409, '修复会话已归档，请先在会话中取消归档');
@@ -119,7 +119,7 @@ export class ProjectDefects {
 export function installProjectDefectRoutes(app: Hono, service: ProjectDefects) {
   app.get('/api/projects/:id/defects', async c => {
     c.header('Cache-Control', 'no-store');
-    return c.json(await service.list(c.req.param('id'), c.req.raw.signal));
+    return c.json(await service.list(c.req.param('id'), c.req.raw.signal, c.req.query('includeOperators') === '1'));
   });
   app.get('/api/projects/:id/defects/sessions/:sessionId', async c => {
     c.header('Cache-Control', 'no-store');

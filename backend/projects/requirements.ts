@@ -4,7 +4,7 @@ import type { SystemTools } from '../execution/system-tools.js';
 
 export type MeegleCommand = (args: string[]) => Promise<string>;
 const decodedSchema = z.object({
-  url_kind: z.string(), host: z.string(), simple_name: z.string().optional(), work_item_id: z.string().optional(),
+  url_kind: z.string(), host: z.string(), simple_name: z.string().optional(), work_item_id: z.string().optional(), work_item_type: z.string().optional(),
 });
 const statusSchema = z.object({ authenticated: z.boolean(), host: z.string().nullish() });
 const projectsSchema = z.object({
@@ -78,5 +78,6 @@ export async function resolveRequirement(url: string, run: MeegleCommand) {
   if (matches.length !== 1 || projects.pagination?.has_more) {
     throw new HttpError(400, '无法唯一确定需求所属空间，请检查需求链接及当前账号的空间权限');
   }
-  return { projectKey: matches[0].project_key, id: decoded.work_item_id, host: hostname(decoded.host), simpleName: decoded.simple_name };
+  return { projectKey: matches[0].project_key, id: decoded.work_item_id, host: hostname(decoded.host),
+    simpleName: decoded.simple_name, itemType: decoded.work_item_type };
 }

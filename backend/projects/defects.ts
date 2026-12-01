@@ -46,7 +46,7 @@ export class ProjectDefects {
     const url = await this.requirement(projectId);
     const [defects, mappings] = await Promise.all([this.readDefects(url), this.store.list(projectId)]);
     const bindings = new Map(mappings.map(binding => [binding.defectKey, binding]));
-    const linked = await Promise.all(defects.map(async ({ description: _description, ...defect }) => {
+    const linked = await Promise.all(defects.map(async ({ description: _description, closed: _closed, ...defect }) => {
       const binding = bindings.get(defect.key);
       const session = binding && await this.session(binding);
       return { ...defect, ...(binding && session ? { repair: this.repair(binding, session) } : {}) };
@@ -77,7 +77,7 @@ export class ProjectDefects {
 
       const [defect] = await this.readDefects(url, defectKey);
       if (!defect) throw new HttpError(404, '此缺陷已不在需求关联列表中');
-      if (defect.closed) throw new HttpError(409, '缺陷已关闭，请刷新列表');
+      if (defect.closed) throw new HttpError(409, '此缺陷已在飞书关闭');
       if (previous?.archivedAt) throw new HttpError(409, '修复会话已归档，请先在会话中取消归档');
 
       if (!binding) {

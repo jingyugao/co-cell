@@ -16,10 +16,6 @@ export interface DefectRepair {
 
 export interface ProjectDefect extends DefectReference {
   key: string;
-  priority: string | null;
-  owner: string | null;
-  status: string | null;
-  closed: boolean;
   repair?: DefectRepair;
 }
 

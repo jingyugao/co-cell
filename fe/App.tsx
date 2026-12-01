@@ -249,7 +249,6 @@ export default function App() {
   }, [refreshSessions, refreshProjects]);
   const project = projects.find(item => item.id === selectedProject) ?? null;
   const selectedSummary = sessions.find(item => item.id === selected);
-  const [defectFilters, setDefectFilters] = useState<Record<string, boolean>>({});
   const [defectSource, setDefectSource] = useState<{ sessionId: string; reference: DefectReference } | null>(null);
   const defectProjectId = project?.type === 2 && project.requirementUrl ? project.id : null;
   useEffect(() => {
@@ -748,7 +747,6 @@ export default function App() {
     {page === 'reports' ? <ReportsPage onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} /> : page === 'knowledge' ? <KnowledgePage onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} onDirtyChange={updateKnowledgeDirty} /> : page === 'favorites' ? <FavoritesPage onMenu={() => setSidebar(true)} onOpenFile={favorite => {
       setOpenFile({ path: favorite.path, projectId: favorite.projectId, workingDirectory: favorite.workingDirectory });
     }} /> : page === 'memory' ? <MemoryPage onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} /> : page === 'images' ? <ImagesPage onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} /> : (page === 'connections' || page === 'api-resources') ? <ConnectionsPage resourcePage={page === 'api-resources'} onResourcePage={show => navigate(show ? 'api-resources' : 'connections')} onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} onStatusChange={updateConnectionsDraft} /> : page === 'models' ? <ModelsPage onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} onSaved={refreshConfig} onDirtyChange={updateModelsDirty} /> : page === 'files' ? <AgentManagement projects={projects} onMenu={() => setSidebar(true)} onDirtyChange={updateFilesDirty} /> : page === 'defects' && project && defectProjectId ? <ProjectDefects key={project.id} project={project}
-      showAll={Boolean(defectFilters[project.id])} onShowAll={value => setDefectFilters(filters => ({ ...filters, [project.id]: value }))}
       onBack={() => navigate('chat', { projectId: project.id, sessionId: null })} onMenu={() => setSidebar(true)}
       onOpenSession={async id => {
         await refreshWorkspace();

@@ -12,7 +12,9 @@ const relationDefinitions = z.object({ list: z.array(z.object({
   relation_details: z.array(z.object({ project_key: z.string(), work_item_type_key: z.string() })).nullable(),
 })).nullable() });
 const relationPage = z.object({
-  list: z.array(z.object({ id: itemId, project_key: z.string().min(1), work_item_type_key: z.string() })).nullable(),
+  list: z.array(z.object({
+    id: itemId, name: z.string().trim().min(1), project_key: z.string().min(1), work_item_type_key: linkPart,
+  })).nullable(),
   pagination: z.object({ page_num: z.number().int().positive(), page_size: z.number().int().positive(), total: z.number().int().nonnegative() }),
 });
 const item = z.object({
@@ -25,26 +27,28 @@ const item = z.object({
   }),
   work_item_fields: z.array(z.object({ key: z.string(), value: z.unknown() })).nullish(),
 });
-const batch = z.object({
-  results: z.array(z.object({ work_item_id: itemId, data: item })),
-  errors: z.array(z.unknown()),
+const spaces = z.object({
+  projects: z.array(z.object({ project_key: z.string(), simple_name: linkPart })),
+  pagination: z.object({ has_more: z.boolean() }).optional(),
 });
-const label = z.union([z.string(), z.object({ label: z.string().optional(), name: z.string().optional() })]);
 const closedStatus = /^(closed|关闭|已关闭)$/iu;
-
-function fieldLabel(value: unknown): string | null {
-  if (Array.isArray(value)) return value.map(fieldLabel).filter(Boolean).join('、') || null;
-  const display = label.safeParse(value);
-  if (!display.success) return null;
-  return typeof display.data === 'string' ? display.data : display.data.label || display.data.name || null;
-}
 
 type Requirement = Awaited<ReturnType<typeof resolveRequirement>>;
 type RelatedItem = NonNullable<z.infer<typeof relationPage>['list']>[number];
-export type MeegleDefect = Omit<ProjectDefect, 'repair'> & { description?: string };
+type ListedDefect = Omit<ProjectDefect, 'repair'>;
+export type MeegleDefect = ListedDefect & { closed?: boolean; description?: string };
 
 function defectKey(requirement: Requirement, projectKey: string, type: string, id: string) {
   return createHash('sha256').update(JSON.stringify([requirement.host, projectKey, type, id])).digest('hex');
+}
+
+function defectReference(requirement: Requirement, candidate: RelatedItem, space: string): ListedDefect {
+  const { id, name, project_key: projectKey, work_item_type_key: type } = candidate;
+  return {
+    id, title: name,
+    url: `https://${requirement.host}/${space}/${type}/detail/${id}`,
+    key: defectKey(requirement, projectKey, type, id),
+  };
 }
 
 function defectFromDetail(requirement: Requirement, candidate: RelatedItem, detail: z.infer<typeof item>): MeegleDefect {
@@ -53,15 +57,11 @@ function defectFromDetail(requirement: Requirement, candidate: RelatedItem, deta
   if (attr.work_item_id !== candidate.id || attr.owned_project.key !== candidate.project_key || type !== candidate.work_item_type_key) {
     throw new HttpError(502, '飞书返回的缺陷与关联关系不匹配');
   }
-  const field = (key: string) => detail.work_item_fields?.find(value => value.key === key)?.value;
-  const statusName = attr.work_item_status?.name ?? null;
-  const description = field('description');
+  const description = detail.work_item_fields?.find(value => value.key === 'description')?.value;
   return {
-    id: candidate.id, title: attr.work_item_name, priority: fieldLabel(field('priority')),
-    owner: fieldLabel(field('current_status_operator')), status: statusName,
-    closed: Boolean(attr.is_completed || attr.work_item_status?.is_end || closedStatus.test(statusName ?? '')),
-    url: `https://${requirement.host}/${attr.owned_project.simple_name}/${type}/detail/${candidate.id}`,
-    key: defectKey(requirement, candidate.project_key, type, candidate.id),
+    ...defectReference(requirement, candidate, attr.owned_project.simple_name),
+    title: attr.work_item_name,
+    closed: Boolean(attr.is_completed || attr.work_item_status?.is_end || closedStatus.test(attr.work_item_status?.name ?? '')),
     ...(description == null ? {} : { description: (typeof description === 'string' ? description : JSON.stringify(description)).slice(0, 16_000) }),
   };
 }
@@ -78,7 +78,7 @@ async function defectRelations(run: MeegleCommand, requirement: Requirement, def
 
 export function readMeegleDefects(url: string, tools: Pick<SystemTools, 'withTools'>, relationId?: string, defectType = 'issue', target?: string): Promise<MeegleDefect[]> {
   return withMeegle(tools, async run => {
-    const requirement = await resolveRequirement(url, run);
+    const requirement = await resolveRequirement(url, run, { checkLogin: false });
     itemId.parse(requirement.id);
     const relations = relationId ? [relationId] : await defectRelations(run, requirement, defectType);
     const found = new Map<string, RelatedItem>();
@@ -101,31 +101,24 @@ export function readMeegleDefects(url: string, tools: Pick<SystemTools, 'withToo
       const candidate = found.get(target);
       if (!candidate) return [];
       const detail = await readMeegle(run, ['workitem', 'get', '--project-key', candidate.project_key, '--work-item-id', candidate.id,
-        '--fields', '["description","priority","current_status_operator"]'], item, '读取缺陷详情失败，请检查飞书项目权限');
+        '--fields', '["description"]'], item, '读取缺陷详情失败，请检查飞书项目权限');
       return [defectFromDetail(requirement, candidate, detail)];
     }
 
-    const groups = new Map<string, RelatedItem[]>();
+    const spaceNames = new Map([[requirement.projectKey, linkPart.parse(requirement.simpleName)]]);
+    const defects: ListedDefect[] = [];
     for (const candidate of found.values()) {
-      const group = groups.get(candidate.project_key) ?? [];
-      group.push(candidate);
-      groups.set(candidate.project_key, group);
-    }
-    const defects: MeegleDefect[] = [];
-    for (const [projectKey, candidates] of groups) {
-      for (let offset = 0; offset < candidates.length; offset += 20) {
-        const chunk = candidates.slice(offset, offset + 20);
-        const result = await readMeegle(run, ['workitem', '+batch-get', '--project-key', projectKey,
-          '--work-item-ids', chunk.map(candidate => candidate.id).join(','), '--fields', '["priority","current_status_operator"]'],
-        batch, '批量读取关联缺陷失败，请检查飞书项目权限');
-        const rows = new Map(result.results.map(row => [row.work_item_id, row.data]));
-        if (result.errors.length || rows.size !== chunk.length) throw new HttpError(502, '飞书未返回全部关联缺陷，请刷新后重试');
-        for (const candidate of chunk) {
-          const detail = rows.get(candidate.id);
-          if (!detail) throw new HttpError(502, '飞书返回了不一致的关联缺陷列表');
-          defects.push(defectFromDetail(requirement, candidate, detail));
-        }
+      const projectKey = candidate.project_key;
+      let spaceName = spaceNames.get(projectKey);
+      if (!spaceName) {
+        const result = await readMeegle(run, ['project', 'search', '--project-key', projectKey],
+          spaces, '读取关联缺陷所属空间失败，请检查飞书项目权限');
+        const matches = result.projects.filter(space => space.project_key === projectKey);
+        if (matches.length !== 1 || result.pagination?.has_more) throw new HttpError(502, '无法确定关联缺陷的飞书空间');
+        spaceName = matches[0].simple_name;
+        spaceNames.set(projectKey, spaceName);
       }
+      defects.push(defectReference(requirement, candidate, spaceName));
     }
     return defects;
   });

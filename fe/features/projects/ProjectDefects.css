@@ -1,13 +1,12 @@
 .defect-page { display: block; overflow: auto; padding: clamp(16px, 4vw, 36px); }
-.defect-heading, .defect-toolbar, .defect-toolbar > div, .defect-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.defect-heading, .defect-toolbar, .defect-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .defect-heading { gap: 14px; margin-bottom: 24px; }
 .defect-heading h1 { margin: 0; font-size: 24px; }
 .defect-toolbar { justify-content: space-between; margin-bottom: 12px; }
-.defect-toolbar button[aria-pressed='true'] { font-weight: 700; }
 .defect-rows { list-style: none; padding: 0; margin: 0; }
 .defect-row {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(6em, 1fr) minmax(7em, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(7em, auto) auto;
   gap: 12px;
   align-items: center;
   border-top: 1px solid var(--line, #d8dce4);
@@ -20,6 +19,6 @@
 @media (max-width: 760px) {
   .defect-menu { display: inline-flex; }
   .defect-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .defect-row > :first-child, .defect-actions { grid-column: 1 / -1; }
+  .defect-row > :first-child { grid-column: 1 / -1; }
   .defect-actions { justify-content: flex-start; }
 }

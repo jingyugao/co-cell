@@ -58,19 +58,23 @@ export async function readMeegle<T>(run: MeegleCommand, args: string[], schema: 
   catch { throw new HttpError(502, failure); }
 }
 
-export async function resolveRequirement(url: string, run: MeegleCommand) {
+export async function resolveRequirement(url: string, run: MeegleCommand, options: { checkLogin?: boolean } = {}) {
   const decoded = await readMeegle(run, ['url', 'decode', '--url', url], decodedSchema, '无法解析飞书需求链接，请确认链接格式及 system 项目的 Meegle CLI 是否可用');
   if (decoded.url_kind !== 'workitem_detail' || !decoded.simple_name || !decoded.work_item_id) {
     throw new HttpError(400, '请填写飞书项目的具体需求详情链接，不能使用空间首页、列表或文档链接');
   }
-  const authStatus = await readMeegle(run, ['auth', 'status'], statusSchema, '无法检查飞书项目登录状态，请检查 Meegle 凭据及服务网络后重试');
-  if (!authStatus.authenticated) throw new HttpError(409, '飞书项目尚未登录或登录已失效，请在 system 项目的 debug HOME 中完成 Meegle 登录');
   const hostname = (value: string) => {
     try { return new URL(value.includes('://') ? value : `https://${value}`).host.toLowerCase(); }
     catch { return ''; }
   };
-  if (!authStatus.host || !hostname(authStatus.host) || hostname(authStatus.host) !== hostname(decoded.host)) {
-    throw new HttpError(400, '需求链接的站点与当前 Meegle 登录站点不一致，请检查链接或切换登录站点');
+  const host = hostname(decoded.host);
+  if (!host) throw new HttpError(400, '飞书需求链接缺少有效站点');
+  if (options.checkLogin !== false) {
+    const authStatus = await readMeegle(run, ['auth', 'status'], statusSchema, '无法检查飞书项目登录状态，请检查 Meegle 凭据及服务网络后重试');
+    if (!authStatus.authenticated) throw new HttpError(409, '飞书项目尚未登录或登录已失效，请在 system 项目的 debug HOME 中完成 Meegle 登录');
+    if (!authStatus.host || !hostname(authStatus.host) || hostname(authStatus.host) !== host) {
+      throw new HttpError(400, '需求链接的站点与当前 Meegle 登录站点不一致，请检查链接或切换登录站点');
+    }
   }
   const projects = await readMeegle(run, ['project', 'search', '--project-key', decoded.simple_name], projectsSchema,
     '读取飞书项目空间失败，请检查访问权限、登录状态及网络后重试');
@@ -78,6 +82,6 @@ export async function resolveRequirement(url: string, run: MeegleCommand) {
   if (matches.length !== 1 || projects.pagination?.has_more) {
     throw new HttpError(400, '无法唯一确定需求所属空间，请检查需求链接及当前账号的空间权限');
   }
-  return { projectKey: matches[0].project_key, id: decoded.work_item_id, host: hostname(decoded.host),
+  return { projectKey: matches[0].project_key, id: decoded.work_item_id, host,
     simpleName: decoded.simple_name, itemType: decoded.work_item_type };
 }

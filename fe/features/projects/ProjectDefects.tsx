@@ -21,10 +21,8 @@ function repairStatus(repair: DefectRepair | undefined) {
   return '已启动';
 }
 
-export function ProjectDefects({ project, showAll, onShowAll, onBack, onMenu, onOpenSession }: {
+export function ProjectDefects({ project, onBack, onMenu, onOpenSession }: {
   project: ProjectSummary;
-  showAll: boolean;
-  onShowAll: (value: boolean) => void;
   onBack: () => void;
   onMenu: () => void;
   onOpenSession: (id: string) => Promise<void>;
@@ -80,8 +78,6 @@ export function ProjectDefects({ project, showAll, onShowAll, onBack, onMenu, on
     }
   }
 
-  const rows = defects?.filter(defect => showAll || !defect.closed).sort((left, right) =>
-    (left.priority ?? '\uffff').localeCompare(right.priority ?? '\uffff', 'zh-CN', { numeric: true }) || left.title.localeCompare(right.title, 'zh-CN'));
   return <main className="main-pane defect-page">
     <header className="defect-heading">
       <button type="button" className="icon-button defect-menu" onClick={onMenu} aria-label="打开导航"><Icon name="menu" /></button>
@@ -89,23 +85,19 @@ export function ProjectDefects({ project, showAll, onShowAll, onBack, onMenu, on
       <div><h1>缺陷</h1><a href={project.requirementUrl ?? undefined} target="_blank" rel="noopener noreferrer">{projectDisplayName(project)} ↗</a></div>
     </header>
     <div className="defect-toolbar">
-      <div role="group" aria-label="缺陷状态">
-        <button type="button" className="secondary-button" aria-pressed={!showAll} onClick={() => onShowAll(false)}>未关闭</button>
-        <button type="button" className="secondary-button" aria-pressed={showAll} onClick={() => onShowAll(true)}>全部</button>
-      </div>
+      <span>{defects ? `共 ${defects.length} 条缺陷` : null}</span>
       <button type="button" className="secondary-button" disabled={loading || Boolean(starting)} onClick={() => setRefresh(value => value + 1)}>刷新</button>
     </div>
     {error && <p className="error-banner" role="alert">{error}</p>}
     {loading && <p role="status">正在读取飞书缺陷…</p>}
-    {!loading && rows?.length === 0 && <p>{showAll ? '此需求暂无关联缺陷。' : '此需求暂无未关闭缺陷。'}</p>}
-    {rows && rows.length > 0 && <ul className="defect-rows" aria-label="需求关联缺陷">
-      {rows.map(defect => {
-        const canStart = writable && !defect.closed && (!defect.repair || (defect.repair.submission === 'ready' && !defect.repair.archived));
+    {!loading && defects?.length === 0 && <p>此需求暂无关联缺陷。</p>}
+    {defects && defects.length > 0 && <ul className="defect-rows" aria-label="需求关联缺陷">
+      {defects.map(defect => {
+        const canStart = writable && (!defect.repair || (defect.repair.submission === 'ready' && !defect.repair.archived));
         return <li className="defect-row" key={defect.key}>
           <div><a href={defect.url} target="_blank" rel="noopener noreferrer">{defect.title} ↗</a>
-            <small>#{defect.id}{defect.priority && ` · ${defect.priority}`}{defect.owner && ` · ${defect.owner}`}</small>
+            <small>#{defect.id}</small>
           </div>
-          <div><small>飞书状态</small>{defect.status ?? '未知'}</div>
           <div><small>CoCell 进度</small>{repairStatus(defect.repair)}</div>
           <div className="defect-actions">
             {canStart && <button type="button" className="primary-button" disabled={loading || Boolean(starting)}

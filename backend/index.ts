@@ -236,8 +236,8 @@ const memory = new MemoryService({ repository: webState.memoryRepository, state:
 // uses single-instance mode. CAS also fences a worker that loses its lease.
 const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
 const projectDefects = new ProjectDefects(id => webState.getProject(id), manager, webState.defectRepairs, taskCoordinator,
-  (url, target) => readMeegleDefects(url, systemTools, process.env.MEEGLE_DEFECT_RELATION_ID || undefined,
-    process.env.MEEGLE_DEFECT_WORK_ITEM_TYPE || undefined, target));
+  (url, options) => readMeegleDefects(url, systemTools, process.env.MEEGLE_DEFECT_RELATION_ID || undefined,
+    process.env.MEEGLE_DEFECT_WORK_ITEM_TYPE || undefined, options));
 const workflows = new WorkflowService(webState.workflowRepository, manager, new WorkflowValidationRunner(cellboxProvider.client),
   id => models.workflowSelection(id), taskCoordinator, error => { void runtimeLog.write({ event: 'workflow.tick.failed', error: String(error) }); });
 const reports = new ReportService({ repository: webState.reportRepository, state: webState, materials, collector: materialCollector,

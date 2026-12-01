@@ -14,9 +14,15 @@ export interface DefectRepair {
   archived: boolean;
 }
 
+export interface DefectOperator {
+  key: string;
+  name: string;
+}
+
 export interface ProjectDefect extends DefectReference {
   key: string;
   repair?: DefectRepair;
+  operators?: DefectOperator[];
 }
 
 export function projectDefectsPath(projectId: string) {

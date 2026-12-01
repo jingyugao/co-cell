@@ -1,8 +1,10 @@
 .defect-page { display: block; overflow: auto; padding: clamp(16px, 4vw, 36px); }
-.defect-heading, .defect-toolbar, .defect-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.defect-heading, .defect-toolbar, .defect-toolbar-actions, .defect-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .defect-heading { gap: 14px; margin-bottom: 24px; }
 .defect-heading h1 { margin: 0; font-size: 24px; }
 .defect-toolbar { justify-content: space-between; margin-bottom: 12px; }
+.defect-toolbar label { display: flex; align-items: center; gap: 6px; }
+.defect-toolbar select { max-width: 11rem; padding: 5px 8px; }
 .defect-rows { list-style: none; padding: 0; margin: 0; }
 .defect-row {
   display: grid;

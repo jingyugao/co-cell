@@ -24,6 +24,8 @@ class MemoryState implements WebStateStore {
   async listProjectSessions(_projectId: string): Promise<Session[]> { return []; }
   async getProject(id: string) { this.projectReads++; const value = this.projects.find(item => item.id === id); return value ? structuredClone(value) : undefined; }
   async getSession(_id: string) { return undefined; }
+  async getSessionsWithProjects() { return { sessions: [], projects: new Map<string, Project>() }; }
+  async listQuestionReplies() { return []; }
   async mutateProject(id: string, mutate: (current: Project) => void) {
     const index = this.projects.findIndex(item => item.id === id);
     if (index < 0) throw new Error('missing project');

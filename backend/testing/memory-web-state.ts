@@ -28,6 +28,18 @@ export class MemoryWebStateStore implements WebStateStore {
   }
   async getProject(id: string) { return structuredClone(this.projects.get(id)); }
   async getSession(id: string) { return structuredClone(this.sessions.get(id)); }
+  async getSessionsWithProjects(ids: string[]) {
+    const sessions = ids.flatMap(id => {
+      const session = this.sessions.get(id);
+      return session ? [session] : [];
+    });
+    const projects = new Map<string, Project>();
+    for (const { projectId } of sessions) {
+      const project = projectId ? this.projects.get(projectId) : undefined;
+      if (project) projects.set(project.id, project);
+    }
+    return structuredClone({ sessions, projects });
+  }
   async saveInputRequest(request: InputRequestRecord) { this.inputs.set(request.id, structuredClone(request)); }
   async consumeNativeEvents(events: NativeBusinessEvent[]) {
     if (!events.length) return undefined;
@@ -63,6 +75,12 @@ export class MemoryWebStateStore implements WebStateStore {
   }
   async listInputRequests(sessionId: string) {
     return structuredClone([...this.inputs.values()].filter(request => request.sessionId === sessionId));
+  }
+  async listQuestionReplies(sessionIds: string[]) {
+    const ids = new Set(sessionIds);
+    return structuredClone([...this.inputs.values()].filter(request => ids.has(request.sessionId)
+      && request.type === 'question_reply' && request.status !== 'failed')
+      .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id)));
   }
   async saveProject(project: Project, previous?: Project) {
     const latest = this.projects.get(project.id);

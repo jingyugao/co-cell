@@ -5,4 +5,22 @@
 .workspace-switcher>button:hover,.conversation-tabs>button:hover{color:#657e4c;background:#eef3e5}
 .workspace-switcher>button.selected,.conversation-tabs>button.selected{color:#5c7543;background:#fff;border-color:#dce5ce;box-shadow:0 1px 3px #33441105}
 .conversation-tabs{margin:24px 0 8px}
+.session-row .session-link{min-width:0}
+.session-link .session-activity{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:0 0 18px;
+  height:18px;
+  margin-left:auto;
+  border-radius:5px;
+}
+.session-activity.running{color:#596d95}
+.session-activity.running .spinner{width:11px;height:11px}
+.session-activity.pending{color:#85530b;background:#f6e7c6}
+.session-activity.completed{color:#60764a}
+.session-list .session-link .session-activity svg{color:inherit}
+@media (prefers-reduced-motion:reduce){
+  .session-activity .spinner{animation:none}
+}
 .sidebar-footer>button{align-items:center;min-height:44px;flex-shrink:0}

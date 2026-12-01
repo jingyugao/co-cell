@@ -22,11 +22,18 @@ import { sessionMetadata } from '../../../util/session-metadata.js';
 import { mergeRecord } from './record-merge.js';
 import { date, fromJson, iso, inputRequestFromRow, mainTurnValues, projectFromRow, projectValues, PROJECT_COLUMNS, requestTurnValues, SESSION_COLUMNS, sessionFromRow, sessionValues, turnFromRow, type SessionTurnRow } from './relational-records.js';
 
+export interface StoredSessionBatch {
+  sessions: Session[];
+  projects: Map<string, Project>;
+}
+
 export interface WebStateStore {
   isWorkflowThread?(threadId: string): Promise<boolean>;
   init(): Promise<void>; listProjects(): Promise<Project[]>; listSessions(): Promise<Session[]>;
   listProjectSessions(projectId: string): Promise<Session[]>;
   getProject(id: string): Promise<Project | undefined>; getSession(id: string): Promise<Session | undefined>;
+  getSessionsWithProjects(ids: string[]): Promise<StoredSessionBatch>;
+  listQuestionReplies(sessionIds: string[]): Promise<InputRequestRecord[]>;
   /** The synchronous mutation runs against the latest project in a short transaction. */
   mutateProject(id: string, mutate: (current: Project) => void): Promise<Project>;
   saveProject(project: Project, previous?: Project): Promise<void>; saveSession(session: Session, previous?: Session, metadataOnly?: boolean): Promise<void>;
@@ -230,8 +237,18 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       `SELECT ${SESSION_COLUMNS} FROM sessions WHERE project_id = ?`, [projectId]);
     return this.hydrateSessions(rows);
   }
+  async getSessionsWithProjects(ids: string[]): Promise<StoredSessionBatch> {
+    if (!ids.length) return { sessions: [], projects: new Map() };
+    const [rows] = await this.pool.query<Array<RowDataPacket & Record<string, unknown>>>(
+      `SELECT ${SESSION_COLUMNS} FROM sessions WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+    return this.hydrateSessionsWithProjects(rows, this.pool);
+  }
+
   private async hydrateSessions(rows: Array<Record<string, unknown>>, executor: Pick<Pool, 'query'> = this.pool): Promise<Session[]> {
-    if (!rows.length) return [];
+    return (await this.hydrateSessionsWithProjects(rows, executor)).sessions;
+  }
+
+  private async hydrateSessionsWithProjects(rows: Array<Record<string, unknown>>, executor: Pick<Pool, 'query'>): Promise<StoredSessionBatch> {
     // Native threads never hydrate conversation content from the CoCell database.
     const ids = rows.filter(row => row.execution_mode !== 'sandbox').map(row => String(row.id));
     const placeholders = ids.map(() => '?').join(',');
@@ -258,7 +275,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       if (project?.imageSelection) session.imageSelection = project.imageSelection;
       return session;
     });
-    return sessions;
+    return { sessions, projects };
   }
 
   private async hydrateNativeMetadata(sessions: Session[], executor: Pick<Pool, 'query'>) {
@@ -456,6 +473,13 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   }
   async listInputRequests(sessionId: string): Promise<InputRequestRecord[]> {
     const [rows] = await this.pool.query<Array<RowDataPacket & SessionTurnRow>>('SELECT * FROM session_turns WHERE session_id=? ORDER BY started_at,id', [sessionId]);
+    return rows.map(inputRequestFromRow);
+  }
+  async listQuestionReplies(sessionIds: string[]): Promise<InputRequestRecord[]> {
+    if (!sessionIds.length) return [];
+    const [rows] = await this.pool.query<Array<RowDataPacket & SessionTurnRow>>(
+      `SELECT * FROM session_turns WHERE session_id IN (${sessionIds.map(() => '?').join(',')})
+       AND type='question_reply' AND delivery_status <> 'failed' ORDER BY started_at,id`, sessionIds);
     return rows.map(inputRequestFromRow);
   }
   async deleteProject(id: string) {

@@ -171,6 +171,15 @@ export const test = base.extend({
           rememberPending(id, route, kind, call); return;
         }
       } else if (path === '/api/sessions' && method === 'GET') data = [...sessions.values()];
+      else if (path === '/api/sessions/activity' && method === 'GET') {
+        data = url.searchParams.getAll('id').flatMap(id => {
+          const session = sessions.get(id);
+          const latestTurn = session?.turns.at(-1);
+          return session ? [{ sessionId: id, status: session.status, hasPendingInput: !session.archivedAt && session.status !== 'unknown'
+            && (latestTurn?.userInputRequests?.some(request => request.status === 'pending'
+              && (!request.blocking || latestTurn.status === 'running')) ?? false) }] : [];
+        });
+      }
       else if (path.startsWith('/api/sessions/') && path.endsWith('/events')) {
         const currentSession = sessions.get(path.split('/')[3]);
         await route.fulfill({ contentType: 'text/event-stream', body: `data: ${JSON.stringify({ type: 'snapshot', session: currentSession })}\n\n` }); return;

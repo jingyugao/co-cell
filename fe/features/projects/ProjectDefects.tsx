@@ -69,7 +69,7 @@ export function ProjectDefects({ project, onBack, onMenu, onOpenSession }: {
       setDefects(current => current?.map(row => row.key === defect.key ? { ...row, repair } : row) ?? null);
       if (repair.submission === 'unconfirmed' && start) {
         setError('首轮任务提交结果待确认，请打开会话检查执行记录。');
-      } else await onOpenSession(repair.sessionId);
+      } else if (!start) await onOpenSession(repair.sessionId);
     } catch (reason) {
       if (active.current) setError(reason instanceof Error ? reason.message : '打开修复会话失败');
     } finally {

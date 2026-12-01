@@ -1,3 +1,4 @@
+import { DefectStore } from '../../projects/defect-store.js';
 import { MySqlPreviewGrantStore } from '../../access/preview-grants.js';
 import { ApiResourceStore } from '../../resource-proxy/store.js';
 import type { SecretCrypto } from '../../secrets/crypto.js';
@@ -57,6 +58,7 @@ function requireMySqlUrl(value: string | undefined): string {
 /** Web metadata and sandbox-local ~/.codex are intentionally separate. */
 export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   private pool: Pool;
+  readonly defectRepairs: DefectStore;
   readonly previewGrants: MySqlPreviewGrantStore;
   readonly modelRepository: MySqlModelRepository;
   readonly memoryRepository: MySqlMemoryRepository;
@@ -70,6 +72,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   apiResources(crypto: SecretCrypto) { return new ApiResourceStore(this.pool, crypto); }
   constructor(url: string) {
     this.pool = createPool({ uri: requireMySqlUrl(url), connectionLimit: 10, charset: 'utf8mb4', timezone: 'Z' });
+    this.defectRepairs = new DefectStore(this.pool);
     this.previewGrants = new MySqlPreviewGrantStore(this.pool);
     this.modelRepository = new MySqlModelRepository(this.pool);
     this.memoryRepository = new MySqlMemoryRepository(this.pool);
@@ -212,6 +215,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     const [questionIndex] = await this.pool.query<Array<RowDataPacket & { INDEX_NAME: string }>>(
       `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='session_turns' AND INDEX_NAME='session_turns_question_request' LIMIT 1`);
     if (!questionIndex.length) throw new Error('CoCell session_turns question request index is missing; automatic schema migration is disabled.');
+    await this.defectRepairs.init();
     await this.notificationRepository.init();
   }
   async sessionIdForThread(projectId: string, threadId: string) {
@@ -499,6 +503,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
         await connection.query('DELETE FROM project_tool_runtimes WHERE project_id=?', [id]);
       }
       if (present.has('project_tool_roles')) await connection.query('DELETE FROM project_tool_roles WHERE project_id=?', [id]);
+      await connection.query('DELETE FROM project_defect_repairs WHERE project_id=?', [id]);
       await connection.query('UPDATE sessions SET project_id=NULL WHERE project_id=?', [id]);
       await connection.query('DELETE FROM projects WHERE id=?', [id]);
       await connection.commit();
@@ -512,6 +517,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       await connection.query('SELECT id FROM sessions WHERE id=? FOR UPDATE', [id]);
       await connection.query('DELETE FROM session_turns WHERE session_id=?', [id]);
       await connection.query('DELETE FROM app_server_events WHERE session_id=?', [id]);
+      await connection.query("DELETE FROM project_defect_repairs WHERE session_id=? AND submission='submitted'", [id]);
       await connection.query('DELETE FROM sessions WHERE id=?', [id]);
       await connection.commit();
     } catch (error) { await connection.rollback().catch(() => undefined); throw error; }

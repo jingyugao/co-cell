@@ -2006,6 +2006,15 @@ export class SessionManager {
     return this.createLocal(input);
   }
 
+  async ensureDefectSession(id: string, projectId: string, title: string): Promise<Session> {
+    const session = await this.state.getSession(id);
+    if (session) {
+      if (session.projectId !== projectId || session.managedBy) throw new HttpError(409, '缺陷会话归属冲突');
+      return session;
+    }
+    return this.createLocal({ projectId, title, settings: { executionMode: 'sandbox' } }, { id });
+  }
+
   async ensureWorkflowSession(id: string, owner: NonNullable<Session['managedBy']>, projectId: string, title: string, model: string, modelEntryId?: string) {
     const stored = await this.state.getSession(id);
     if (stored) {
@@ -2045,7 +2054,7 @@ export class SessionManager {
     return String(result.turn.id);
   }
 
-  private async createLocal(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; threadId?: string; title?: string }, workflow?: { id: string; owner: NonNullable<Session['managedBy']> }): Promise<Session> {
+  private async createLocal(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; threadId?: string; title?: string }, reservation?: { id: string; owner?: NonNullable<Session['managedBy']> }): Promise<Session> {
     if (this.closing) throw new HttpError(503, '服务正在关闭');
     if (input.projectId) await this.projects.refreshOne(input.projectId);
     let project = input.projectId ? this.projects.get(input.projectId) : undefined;
@@ -2076,7 +2085,7 @@ export class SessionManager {
         release = this.projects.acquire(project.id);
       }
       const now = new Date().toISOString();
-      const session: Session = { id: workflow?.id ?? randomUUID(), ...(workflow ? { managedBy: workflow.owner } : {}), agentKind: input.agentKind ?? 'codex', ...(project ? { projectId: project.id, ...(project.sandbox ? { sandbox: structuredClone(project.sandbox) } : {}) } : {}), threadId: input.threadId ?? null, title: input.title ?? '新任务', settings: normalizeExecutionSettings(settings, workflow?.owner), status: 'idle', startedAt: now, archivedAt: null, createdAt: now, updatedAt: now, turns: [] };
+      const session: Session = { id: reservation?.id ?? randomUUID(), ...(reservation?.owner ? { managedBy: reservation.owner } : {}), agentKind: input.agentKind ?? 'codex', ...(project ? { projectId: project.id, ...(project.sandbox ? { sandbox: structuredClone(project.sandbox) } : {}) } : {}), threadId: input.threadId ?? null, title: input.title ?? '新任务', settings: normalizeExecutionSettings(settings, reservation?.owner), status: 'idle', startedAt: now, archivedAt: null, createdAt: now, updatedAt: now, turns: [] };
       await this.save(session);
       this.sessions.set(session.id, session);
       return this.snapshot(session.id);
@@ -2351,16 +2360,21 @@ export class SessionManager {
     }
   }
 
+  async startDefectTurn(id: string, prompt: string, beforeDispatch: () => Promise<void>): Promise<string> {
+    if (!this.isNativeSession(await this.readMetadata(id))) throw new HttpError(409, '缺陷修复需要 Codex Sandbox 会话');
+    return this.startNativeTurn(id, prompt, [], beforeDispatch);
+  }
+
   /** REST compatibility is a single native RPC, with no background execution owner. */
-  private async startNativeTurn(id: string, prompt: string, images: string[] = []): Promise<string> {
+  private async startNativeTurn(id: string, prompt: string, images: string[] = [], beforeInitialTurn?: () => Promise<void>): Promise<string> {
     let result!: string;
-    const submit = () => this.writer.run(`native-input:${id}`, async () => { result = await this.submitNativeTurn(id, prompt, images); });
+    const submit = () => this.writer.run(`native-input:${id}`, async () => { result = await this.submitNativeTurn(id, prompt, images, beforeInitialTurn); });
     if (this.coordinator) await this.coordinator.run(`session-input:${id}`, submit);
     else await submit();
     return result;
   }
 
-  private async submitNativeTurn(id: string, prompt: string, images: string[]): Promise<string> {
+  private async submitNativeTurn(id: string, prompt: string, images: string[], beforeInitialTurn?: () => Promise<void>): Promise<string> {
     const prepared = await this.nativeConnection(id);
     let session = await this.readMetadata(id);
     if (!prepared.threadId) {
@@ -2369,12 +2383,13 @@ export class SessionManager {
       session = await this.readMetadata(id);
     }
     const page = prepared.threadId ? await this.sandbox!.history(structuredClone(session), { limit: 1 }) : { turns: [] };
+    if (beforeInitialTurn && page.turns[0]) return page.turns[0].id;
     const running = page.turns.find(turn => turn.status === 'running');
     if (running && images.length) throw new HttpError(409, '任务执行中只能追加文字消息');
     const input = [{ type: 'text', text: prompt, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))];
     const method = running ? 'turn/steer' : 'turn/start';
     const params = { threadId: session.threadId, input, ...(running ? { expectedTurnId: running.id } : prepared.turnOptions) };
-    const result = await this.sandbox!.nativeRequest!(session, method, params);
+    const result = await this.sandbox!.nativeRequest!(session, method, params, beforeInitialTurn);
     const nativeId = result.turn?.id ?? result.turnId ?? running?.id;
     if (!nativeId) throw new HttpError(502, 'App Server 未返回执行标识，接收状态未知，请检查会话');
     if (method === 'turn/start' && session.threadId) this.generateNativeTitle(id, session.threadId);

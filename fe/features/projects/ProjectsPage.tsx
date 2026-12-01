@@ -32,6 +32,7 @@ type Props = {
   onCheckpointSandbox: (id: string) => Promise<ProjectSummary>;
   onArchiveProject: (id: string, options?: { useExistingBackup?: boolean }) => Promise<ProjectSummary>;
   onOpenProject: (id: string) => void;
+  onOpenDefects?: (id: string) => void;
   onViewBackup?: (archiveKey: string, versionId: string | undefined,
     meta: { sizeBytes?: number; bytesAdded?: number; createdAt: string }) => void;
   onMenu: () => void;
@@ -134,7 +135,7 @@ function DeletingProjectRow({ project, onRetry }: { project: ProjectSummary; onR
   </div>;
 }
 
-function ProjectCard({ agents, project, resumeTimeline, config, onRefresh, onUpdate, onDelete, onCreateSandbox, onRestoreSandbox, onReleaseSandbox, onResumeSandbox, onCheckpointSandbox, onUpgradeHarness, onBackupSandbox, onArchiveProject, onOpenProject, onViewBackup, onStatus }: Pick<Props, 'config' | 'onRefresh' | 'onUpdate' | 'onDelete' | 'onCreateSandbox' | 'onRestoreSandbox' | 'onReleaseSandbox' | 'onResumeSandbox' | 'onCheckpointSandbox' | 'onUpgradeHarness' | 'onBackupSandbox' | 'onArchiveProject' | 'onOpenProject' | 'onViewBackup'> & {
+function ProjectCard({ agents, project, resumeTimeline, config, onRefresh, onUpdate, onDelete, onCreateSandbox, onRestoreSandbox, onReleaseSandbox, onResumeSandbox, onCheckpointSandbox, onUpgradeHarness, onBackupSandbox, onArchiveProject, onOpenProject, onOpenDefects, onViewBackup, onStatus }: Pick<Props, 'config' | 'onRefresh' | 'onUpdate' | 'onDelete' | 'onCreateSandbox' | 'onRestoreSandbox' | 'onReleaseSandbox' | 'onResumeSandbox' | 'onCheckpointSandbox' | 'onUpgradeHarness' | 'onBackupSandbox' | 'onArchiveProject' | 'onOpenProject' | 'onOpenDefects' | 'onViewBackup'> & {
   agents: AgentProfile[];
   project: ProjectSummary;
   resumeTimeline?: ResumeTimelineState;
@@ -260,6 +261,8 @@ function ProjectCard({ agents, project, resumeTimeline, config, onRefresh, onUpd
     <h2>{completed || openDisabled ? <span className="project-title-disabled">{displayName}</span> : <button className="project-title-button" onClick={() => onOpenProject(project.id)}>{displayName}</button>}</h2>
     <div className="project-card-id"><span>项目 ID</span><button type="button" title={project.id} aria-label={`复制项目完整 ID ${project.id}`} onClick={() => void copyProjectId()}><code>{project.id.slice(0, 8)}</code></button>{idCopyStatus && <span role="status">{idCopyStatus}</span>}</div>
     {project.requirementUrl && /^https?:\/\//i.test(project.requirementUrl) ? <div className="project-requirement-wrap"><a className="project-requirement" href={project.requirementUrl} target="_blank" rel="noopener noreferrer" title={project.requirementUrl}>飞书需求 ↗<span>{project.requirementUrl}</span></a>{project.requirementStatus && <p className="project-requirement-status"><span>飞书项目状态</span><strong>{project.requirementStatus}</strong></p>}</div> : project.type === 2 ? <p className="project-unlinked">飞书需求待绑定</p> : <p className="project-unlinked">{typeLabel}</p>}
+    {project.type === 2 && project.requirementUrl && (project.status ?? 'active') === 'active' && onOpenDefects &&
+      <button type="button" className="secondary-button" onClick={() => onOpenDefects(project.id)}>缺陷列表</button>}
     <dl className="project-details"><div><dt>项目镜像</dt><dd>{projectImageLabel(project)}</dd></div><div><dt>会话</dt><dd>{project.sessionCount} 个</dd></div><div><dt>Sandbox</dt><dd>{sandboxDescription}</dd></div><div><dt>最新备份</dt><dd>{!completed && onViewBackup && project.archiveVersions?.length ? <ArchiveVersionBadge project={project} onView={onViewBackup} /> : backup ? <time dateTime={backup.createdAt} title={date(backup.createdAt)}>{backupDate(backup.createdAt)}</time> : project.archiveVersions?.[0] ? <time dateTime={project.archiveVersions[0].createdAt} title={date(project.archiveVersions[0].createdAt)}>{backupDate(project.archiveVersions[0].createdAt)}</time> : '暂无备份'}</dd></div>{project.backupPolicy?.enabled && <div><dt>磁盘保留</dt><dd>每个磁盘保留最近 {project.backupPolicy.keepLast} 版</dd></div>}<div><dt>开始时间</dt><dd><time dateTime={project.createdAt}>{date(project.createdAt)}</time></dd></div></dl>
     {(() => { const mounts = project.sandbox?.mounts ?? project.sandboxMounts ?? []; return mounts.length > 0 && <div className="project-mounts"><strong>保留的挂载盘</strong><ul>{mounts.map(mount => <li key={`${mount.volumeId}:${mount.mountPath}`}><code>{mount.mountPath}</code><span>{mount.volumeId}</span>{mount.readOnly && <span>只读</span>}</li>)}</ul></div>; })()}
     {agents.length > 0 && !completed && <div className="project-agent-control">
@@ -335,7 +338,7 @@ function ProjectCard({ agents, project, resumeTimeline, config, onRefresh, onUpd
   </article>;
 }
 
-export default function ProjectsPage({ projects, resumeTimelines = {}, config, loading, onRefresh, onCreate, onUpdate, onDelete, onCreateSandbox, onRestoreSandbox, onReleaseSandbox, onResumeSandbox, onCheckpointSandbox, onUpgradeHarness, onBackupSandbox, onArchiveProject, onOpenProject, onViewBackup, onMenu, onBack, initialView = 'active' }: Props) {
+export default function ProjectsPage({ projects, resumeTimelines = {}, config, loading, onRefresh, onCreate, onUpdate, onDelete, onCreateSandbox, onRestoreSandbox, onReleaseSandbox, onResumeSandbox, onCheckpointSandbox, onUpgradeHarness, onBackupSandbox, onArchiveProject, onOpenProject, onOpenDefects, onViewBackup, onMenu, onBack, initialView = 'active' }: Props) {
   const [creating, setCreating] = useState(false);
   const [agents,setAgents] = useState<AgentProfile[]>([]);
   useEffect(() => {
@@ -376,7 +379,7 @@ export default function ProjectsPage({ projects, resumeTimelines = {}, config, l
     const result = await onArchiveProject(id, options);
     setMessage(`「${project.name}」已归档，可在“归档”页查看。`);
     return result;
-  }} onOpenProject={onOpenProject} onViewBackup={onViewBackup} onStatus={(name, status) => {
+  }} onOpenProject={onOpenProject} onOpenDefects={onOpenDefects} onViewBackup={onViewBackup} onStatus={(name, status) => {
     setMessage(status === 'completed' ? `「${name}」已标记为已完成。` : `「${name}」已恢复为使用中。`);
     activeTab.current?.focus();
   }} />;

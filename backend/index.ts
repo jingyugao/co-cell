@@ -1,3 +1,5 @@
+import { ProjectDefects } from './projects/defects.js';
+import { readMeegleDefects } from './projects/meegle-defects.js';
 import { HttpError } from '../util/errors.js';
 import { AgentProfiles } from './shared-files/agent-profiles.js';
 import { AgentRuntime } from './shared-files/agent-runtime.js';
@@ -230,11 +232,14 @@ const materialCollector = new ConversationMaterialCollector({ state: webState, c
   directory: resolve(sharedDataRoot, 'runtime/conversation-exports'), logger: runtimeLog });
 const memory = new MemoryService({ repository: webState.memoryRepository, state: webState, materials,
   client: cellboxProvider.client, directory: resolve(sharedDataRoot, 'runtime/memory'), coordinator, logger: runtimeLog });
-// Workflow turn admission is shared even when the rest of the installation
+// Workflow and defect turn admission is shared even when the rest of the installation
 // uses single-instance mode. CAS also fences a worker that loses its lease.
-const workflowCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
+const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
+const projectDefects = new ProjectDefects(id => webState.getProject(id), manager, webState.defectRepairs, taskCoordinator,
+  (url, target) => readMeegleDefects(url, systemTools, process.env.MEEGLE_DEFECT_RELATION_ID || undefined,
+    process.env.MEEGLE_DEFECT_WORK_ITEM_TYPE || undefined, target));
 const workflows = new WorkflowService(webState.workflowRepository, manager, new WorkflowValidationRunner(cellboxProvider.client),
-  id => models.workflowSelection(id), workflowCoordinator, error => { void runtimeLog.write({ event: 'workflow.tick.failed', error: String(error) }); });
+  id => models.workflowSelection(id), taskCoordinator, error => { void runtimeLog.write({ event: 'workflow.tick.failed', error: String(error) }); });
 const reports = new ReportService({ repository: webState.reportRepository, state: webState, materials, collector: materialCollector,
   runner: new ReportRunner({ state: webState, manager, models }), directory: resolve(sharedDataRoot, 'runtime/reports'), coordinator, logger: runtimeLog });
 const knowledge = new KnowledgeService({ coordinator, client: hindsight, hooks: retainHooks });
@@ -279,7 +284,7 @@ const publicHost=new URL(publicUrl).host;
 const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean);
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
   inventory, new SharedFiles(sharedDataRoot, sharedDirectory, coordinator), notifications,
-  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, workflows, apiResources, agents, applyAgent);
+  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, workflows, apiResources, agents, applyAgent, projectDefects);
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);
 else { const { createServer: createViteServer } = await import('vite'); vite = await createViteServer({ server: { middlewareMode: true, ws:false, hmr:false }, appType: 'spa' }); }
@@ -339,7 +344,7 @@ const archiveInterval = setInterval(() => { void manager.scheduledArchive().catc
 archiveInterval.unref();
 async function shutdown() { if (shuttingDown) return; shuttingDown = true; server.close(); await nativeRelay.close(); await previewProxy?.close(); await workflows.close(); await reports.close(); await knowledge.close(); await memory.close(); await manager.close(); await cellboxRuntime.close();
   clearInterval(archiveInterval);
-  if (workflowCoordinator !== coordinator) await workflowCoordinator.close();
+  if (taskCoordinator !== coordinator) await taskCoordinator.close();
   await coordinator?.close();
   await runtimeLog.write({ event: 'service.stopped' }); await runtimeLog.flush(); await vite?.close(); server.closeAllConnections(); await shutdownTracing?.(); }
 process.on('SIGINT', () => void shutdown()); process.on('SIGTERM', () => void shutdown());

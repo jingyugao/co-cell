@@ -35,9 +35,9 @@ export class ClaudeBoxClient {
     return data;
   }
 
-  async snapshot(box: string, session: string, etag?: string): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
+  async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
     const response = await this.request(box, '/sessions/' + encodeURIComponent(session),
-      etag ? { headers: { 'If-None-Match': etag } } : {});
+      { signal, ...(etag ? { headers: { 'If-None-Match': etag } } : {}) });
     if (response.status === 304) return undefined;
     const snapshot = await response.json();
     if (!Array.isArray(snapshot.turns)) throw new HttpError(502, 'Claude 会话快照无效');

@@ -301,6 +301,14 @@ export interface Session {
   sandbox?: SandboxState;
 }
 export type SessionSummary = Omit<Session, 'turns'>;
+export interface SessionActivity {
+  status: SessionStatus;
+  hasPendingInput: boolean;
+}
+export interface SessionActivityEntry extends SessionActivity {
+  sessionId: string;
+}
+export const SESSION_ACTIVITY_BATCH_LIMIT = 100;
 export interface SessionTurnPage { turns: Turn[]; nextCursor: string | null }
 export interface SubagentConversation {
   threadId: string;

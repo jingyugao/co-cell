@@ -40,7 +40,9 @@ import { AppServerRpcError } from '../../packages/agentcore/src/index.mjs';
 import type { NativeSessionConnection } from '../../protocol/native-app-server.js';
 import type { NativeRelayEvent } from '../execution/native-relay.js';
 import { sessionMetadata } from '../../util/session-metadata.js';
-import type { CompactionContent, CompactionSelector } from '../../protocol/types.js';
+import { sessionActivity, sessionStatusFromTurns } from '../../util/session-activity.js';
+import { abortable } from '../../util/abortable.js';
+import type { CompactionContent, CompactionSelector, SessionActivityEntry } from '../../protocol/types.js';
 
 export type { CodexClient } from '../execution/runner.js';
 type Subscriber = (message: StreamMessage) => void;
@@ -596,13 +598,18 @@ export class SessionManager {
 
   private async applyRecordedReplies(session: Pick<Session, 'id' | 'turns'>, preserveNativeAnswers = false): Promise<InputRequestRecord[]> {
     const inputs = await this.state.listInputRequests?.(session.id) ?? [];
+    this.applyQuestionReplies(session.turns, inputs, preserveNativeAnswers);
+    return inputs;
+  }
+
+  private applyQuestionReplies(turns: Turn[], inputs: InputRequestRecord[], preserveNativeAnswers: boolean) {
     const replies: NativeUserInputAnswers = new Map();
     for (const input of inputs) {
       if (input.type !== 'question_reply' || input.status === 'failed') continue;
       collectNativeUserInputAnswers([{ id: input.turnId, prompt: input.input, images: [], items: [],
         status: 'completed', codexAccepted: true, startedAt: input.acceptedAt ?? input.createdAt }], replies);
     }
-    for (const turn of session.turns) {
+    for (const turn of turns) {
       const derived = withNativeUserInput(turn, replies);
       if (derived.userInputRequests) turn.userInputRequests = derived.userInputRequests.map(request => {
         const native = preserveNativeAnswers && turn.userInputRequests?.find(item => item.id === request.id && item.status === 'answered');
@@ -612,7 +619,6 @@ export class SessionManager {
         return input ? { ...request, status: input.status === 'accepted' ? 'answered' : 'queued', deliveryStatus: input.status } : request;
       });
     }
-    return inputs;
   }
 
   private async queueInput(sessionId: string, turnId: string, input: string, type: InputRequestType,
@@ -969,6 +975,101 @@ export class SessionManager {
         : { ...session, turnCount: turns.length });
   }
 
+  async readActivities(ids: string[], signal: AbortSignal): Promise<SessionActivityEntry[]> {
+    const { sessions, projects } = await this.state.getSessionsWithProjects([...new Set(ids)]);
+    const entries = new Map<string, SessionActivityEntry>();
+    const candidates = new Map<string, { stored: Session; boxId: string }>();
+    const boxes = new Map<string, NonNullable<Session['sandbox']>>();
+    for (const stored of sessions) {
+      const { id, threadId, projectId } = stored;
+      if (this.deleting.has(id)) continue;
+      if (!this.externalSession(stored)) {
+        entries.set(id, { sessionId: id, ...sessionActivity(this.active.has(id) ? this.get(id) : stored) });
+        continue;
+      }
+      entries.set(id, { sessionId: id, status: threadId ? 'unknown' : 'idle', hasPendingInput: false });
+      const project = projectId ? projects.get(projectId) : undefined;
+      const sandbox = projectId ? project?.sandbox : stored.sandbox;
+      if (!threadId || !sandbox || project?.removedAt || project?.status === 'deleting'
+        || project?.sandboxOperation?.status === 'running') continue;
+      boxes.set(sandbox.id, sandbox);
+      candidates.set(id, { stored, boxId: sandbox.id });
+    }
+    if (!boxes.size || signal.aborted) return [...entries.values()];
+
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+    const sandboxes = [...boxes.values()];
+    const readyBoxes = new Map<string, NonNullable<Session['sandbox']>>();
+    try {
+      const observed = await abortable(sandboxes.length > 1 && this.sandbox?.querySandboxes
+        ? this.sandbox.querySandboxes(sandboxes)
+        : Promise.all(sandboxes.map(box => querySandbox(this.sandbox, box, true))), deadline);
+      for (const box of observed) if (box.status === 'ready') readyBoxes.set(box.id, box);
+    } catch {
+      return [...entries.values()];
+    }
+
+    const queue = [...candidates.values()].filter(candidate => readyBoxes.has(candidate.boxId));
+    const pendingForms = new Map<string, Session>();
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length && !deadline.aborted) {
+        const { stored, boxId } = queue.shift()!;
+        const observation = await this.readRuntimeActivity(stored, readyBoxes.get(boxId)!, deadline);
+        if (!observation) continue;
+        const { activity, replyView } = observation;
+        entries.set(stored.id, { sessionId: stored.id, ...activity });
+        if (replyView) pendingForms.set(stored.id, replyView);
+      }
+    }));
+
+    if (pendingForms.size && !deadline.aborted) {
+      const replies = await abortable(this.state.listQuestionReplies([...pendingForms.keys()]), deadline)
+        .catch(() => undefined);
+      if (replies) {
+        const bySession = new Map<string, InputRequestRecord[]>();
+        for (const reply of replies) {
+          const list = bySession.get(reply.sessionId) ?? [];
+          list.push(reply);
+          bySession.set(reply.sessionId, list);
+        }
+        for (const [id, view] of pendingForms) {
+          this.applyQuestionReplies(view.turns, bySession.get(id) ?? [], true);
+          entries.set(id, { sessionId: id, ...sessionActivity(view) });
+        }
+      }
+    }
+    return [...entries.values()];
+  }
+
+  private async readRuntimeActivity(stored: Session, box: NonNullable<Session['sandbox']>, batchSignal: AbortSignal) {
+    const deadline = AbortSignal.any([batchSignal, AbortSignal.timeout(6_000)]);
+    try {
+      if (stored.agentKind === 'claude-code') {
+        const snapshot = await abortable(this.claude?.snapshot(box.id, stored.id, undefined, deadline)
+          ?? Promise.resolve(undefined), deadline);
+        if (!snapshot) return;
+        const { turns } = snapshot.snapshot;
+        return { activity: sessionActivity({ ...stored, turns, status: sessionStatusFromTurns(turns) }) };
+      }
+      const session = { ...stored, sandbox: box };
+      if (!this.sandbox) return;
+      const [page, state] = await abortable(Promise.all([
+        this.sandbox.history(session, { limit: 1, signal: deadline }),
+        this.sandbox.nativeRequest?.(session, 'thread/read', { threadId: session.threadId, includeTurns: false }, undefined, deadline),
+      ]), deadline);
+      const view = this.nativeSessionView(session, page);
+      const threadStatus = state?.thread?.status;
+      if (threadStatus?.type === 'active') view.status = 'running';
+      if (!view.archivedAt && threadStatus?.type === 'active' && threadStatus.activeFlags?.some(
+        (flag: string) => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput'))
+        return { activity: { status: view.status, hasPendingInput: true } };
+      const activity = sessionActivity(view);
+      return activity.hasPendingInput ? { activity: { ...activity, hasPendingInput: false }, replyView: view } : { activity };
+    } catch {
+      return undefined;
+    }
+  }
+
   list(): SessionSummary[] {
     return [...this.sessions.values()].map(session => this.hydrate(session)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(({ turns, ...session }) => structuredClone(this.externalSession({ ...session, turns }) ? session
@@ -1081,7 +1182,7 @@ export class SessionManager {
       if (!turns.some(turn => turn.status === 'running') && turns.some(turn =>
         turn.userInputRequests?.some(request => request.deliveryStatus === 'queued'))) this.recoverQueuedClaudeAnswers(session);
       const view = { ...session, turns, turnCount: turns.length, historyNextCursor: null,
-        status: turns.some(t => t.status === 'running') ? 'running' as const : turns.at(-1)?.status ?? 'idle' as const };
+        status: sessionStatusFromTurns(turns) };
       if (watch) { watch.etag = result.etag; watch.box = box; watch.snapshot = view; }
       return view;
     } catch (error) {
@@ -1091,21 +1192,24 @@ export class SessionManager {
     }
   }
 
+  private nativeSessionView(session: Session, page: { turns: Turn[]; nextCursor?: string | null }): Session {
+    const turns = page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const answers: NativeUserInputAnswers = new Map();
+    collectNativeUserInputAnswers(turns, answers);
+    return { ...sessionMetadata(session), turns: turns.map(turn => withNativeUserInput(turn, answers)),
+      status: sessionStatusFromTurns(turns), historyNextCursor: page.nextCursor ?? null };
+  }
+
   private async readNativeSession(metadata: Session): Promise<Session> {
     const session = await this.refreshSessionSandbox(metadata);
     if (!session.threadId) return { ...sessionMetadata(session), historyNextCursor: null };
     try {
       const page = await this.readSandboxHistory(session, { limit: 20 });
-      const turns = page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-      const answers: NativeUserInputAnswers = new Map();
-      collectNativeUserInputAnswers(turns, answers);
-      const result = { ...sessionMetadata(session), turns: turns.map(turn => withNativeUserInput(turn, answers)),
-        status: turns.some(turn => turn.status === 'running') ? 'running' : turns.at(-1)?.status ?? 'idle',
-        historyNextCursor: page.nextCursor ?? null } as Session;
-      const inputs = await this.applyRecordedReplies(result, true);
+      const view = this.nativeSessionView(session, page);
+      const inputs = await this.applyRecordedReplies(view, true);
       if (inputs.some(input => input.type === 'question_reply' && ['queued', 'sending', 'unknown'].includes(input.status)))
         this.recoverNativeQuestionReplies(session.id);
-      return result;
+      return view;
     } catch (error) {
       if (error instanceof HttpError && error.status === 409) throw error;
       void this.logger?.write({ event: 'session.native_history_failed', sessionId: session.id, error });

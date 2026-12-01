@@ -35,7 +35,7 @@ export interface SandboxRuntime {
   /** Native connections own transports only. App Server owns turn execution. */
   prepareNativeSession?(session: Session, signal: AbortSignal, onSandbox: SaveSandbox): Promise<Pick<NativeSessionConnection, 'threadId' | 'threadOptions' | 'turnOptions'>>;
   openNativeConnection?(session: Session, signal: AbortSignal): Promise<AppServerEndpoint & { release(): Promise<void> }>;
-  nativeRequest?(session: Session, method: string, params: unknown, guard?: () => Promise<void>): Promise<any>;
+  nativeRequest?(session: Session, method: string, params: unknown, guard?: () => Promise<void>, signal?: AbortSignal): Promise<any>;
   compaction?(session: Session, selector: CompactionSelector, threadId?: string, signal?: AbortSignal): Promise<CompactionContent | undefined>;
   uploadNativeImage?(session: Session, path: string): Promise<string>;
   observe?(session: Session, turn: Turn, signal: AbortSignal): AsyncGenerator<NativeTurnObservation>;
@@ -454,7 +454,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     } catch (error) { await this.releaseEntry(entry, true); throw error; }
   }
 
-  async nativeRequest(session: Session, method: string, params: unknown, guard?: () => Promise<void>) {
+  async nativeRequest(session: Session, method: string, params: unknown, guard?: () => Promise<void>, signal?: AbortSignal) {
     if (!session.sandbox) throw new HttpError(409, '项目没有 Sandbox');
     return this.reader.read(session.sandbox.id, async client => {
       if (!['thread/start', 'thread/read', 'thread/turns/list'].includes(method) && session.threadId) {
@@ -464,7 +464,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       }
       await guard?.();
       return client.request(method, params);
-    });
+    }, signal);
   }
 
   async uploadNativeImage(session: Session, path: string) {

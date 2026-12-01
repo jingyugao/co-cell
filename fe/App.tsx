@@ -7,6 +7,8 @@ import { useProjectEntry } from './features/projects/useProjectEntry';
 import './features/projects/ProjectEntry.css';
 import { useSessionStream } from './features/chat/useSessionStream';
 import { useNativeSession } from './features/chat/useNativeSession';
+import { useConversationActivity } from './features/chat/useConversationActivity';
+import { sessionActivity } from '../util/session-activity';
 import { usePromptDraft } from './features/chat/usePromptDraft';
 import { requirementPrompt } from './features/projects/requirement-prompt';
 import ModelPicker from './features/chat/ModelPicker';
@@ -74,10 +76,11 @@ async function submitClaudeTurn(sessionId: string, prompt: string, images: strin
     throw error;
   }
 }
-function ConversationList({ items, archivedItems, selected, projectName, emptyMessage, busy, menuOpen, onMenuOpen, onSelect, onArchive }: {
+function ConversationList({ items, archivedItems, selected, liveSession, projectName, emptyMessage, busy, menuOpen, onMenuOpen, onSelect, onArchive }: {
   items: SessionSummary[];
   archivedItems?: SessionSummary[];
   selected: string | null;
+  liveSession: Session | null;
   projectName?: (projectId: string | undefined) => string | undefined;
   emptyMessage: string;
   busy: boolean;
@@ -86,8 +89,50 @@ function ConversationList({ items, archivedItems, selected, projectName, emptyMe
   onSelect: (id: string) => void;
   onArchive: (id: string) => void;
 }) {
-  const label = (item: SessionSummary) => projectName ? `${item.title} · ${projectName(item.projectId) ?? '未关联项目'}` : item.title;
-  return <nav className="session-list" aria-label="对话列表">{items.map(item => <div key={item.id} className={`session-row ${selected === item.id ? 'active' : ''}`}><button disabled={busy} className="session-link" onClick={() => onSelect(item.id)} title={label(item)}><Icon name="chat" size={15} /><span>{label(item)}{item.agentKind === 'claude-code' ? ' · Claude Code' : ''}</span>{item.status === 'running' && <span className="running-dot" />}</button><div className="session-menu-wrap"><button disabled={busy} className="session-menu-btn" aria-label="会话操作" onClick={event => { event.stopPropagation(); onMenuOpen(menuOpen === item.id ? null : item.id); }}><svg width="12" height="12" viewBox="0 0 16 16"><circle cx="8" cy="3" r="1.5" fill="currentColor"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/><circle cx="8" cy="13" r="1.5" fill="currentColor"/></svg></button>{menuOpen === item.id && <><button className="session-menu-backdrop" onClick={() => onMenuOpen(null)} /><div className="session-menu-dropdown"><button disabled={busy} className="session-menu-item" onClick={() => { onMenuOpen(null); onArchive(item.id); }}>归档会话</button></div></>}</div></div>)}{!items.length && <p className="empty-history">{emptyMessage}</p>}{archivedItems && archivedItems.length > 0 && <details className="archived-sessions"><summary>已归档 <span>{archivedItems.length}</span></summary>{archivedItems.map(item => <button key={item.id} disabled={busy} className={`session-link archived ${selected === item.id ? 'active' : ''}`} onClick={() => onSelect(item.id)}><Icon name="chat" size={15} /><span>{item.title}</span></button>)}</details>}</nav>;
+  const { list, activities } = useConversationActivity(items, archivedItems);
+  const link = (item: SessionSummary, archived = false) => {
+    const label = projectName ? `${item.title} · ${projectName(item.projectId) ?? '未关联项目'}` : item.title;
+    const text = label + (!archived && item.agentKind === 'claude-code' ? ' · Claude Code' : '');
+    const remote = activities.get(item.id);
+    const live = liveSession?.id === item.id ? sessionActivity(liveSession) : undefined;
+    const status = live?.status ?? (remote?.status !== 'unknown' ? remote?.status : undefined) ?? item.status;
+    const pending = !archived && (live?.hasPendingInput ?? remote?.hasPendingInput);
+    const indicator = pending ? 'pending' : status === 'running' ? 'running' : status === 'completed' ? 'completed' : undefined;
+    const description = indicator && { pending: '有待审批表单', running: '进行中', completed: '已完成' }[indicator];
+
+    return <button type="button" data-session-id={item.id} disabled={busy}
+      className={`session-link${archived ? ' archived' : ''}${archived && selected === item.id ? ' active' : ''}`}
+      onClick={() => onSelect(item.id)} title={description ? `${label} · ${description}` : label} aria-description={description}>
+      <Icon name="chat" size={15} />
+      <span>{text}</span>
+      {indicator && <span className={`session-activity ${indicator}`} aria-hidden="true">
+        {indicator === 'running' ? <span className="spinner" /> : <Icon name={indicator === 'pending' ? 'form' : 'check'} size={14} />}
+      </span>}
+    </button>;
+  };
+
+  return <nav ref={list} className="session-list" aria-label="对话列表">
+    {items.map(item => <div key={item.id} className={`session-row ${selected === item.id ? 'active' : ''}`}>
+      {link(item)}
+      <div className="session-menu-wrap">
+        <button disabled={busy} className="session-menu-btn" aria-label="会话操作"
+          onClick={event => { event.stopPropagation(); onMenuOpen(menuOpen === item.id ? null : item.id); }}>
+          <svg width="12" height="12" viewBox="0 0 16 16"><circle cx="8" cy="3" r="1.5" fill="currentColor"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/><circle cx="8" cy="13" r="1.5" fill="currentColor"/></svg>
+        </button>
+        {menuOpen === item.id && <>
+          <button className="session-menu-backdrop" onClick={() => onMenuOpen(null)} />
+          <div className="session-menu-dropdown">
+            <button disabled={busy} className="session-menu-item" onClick={() => { onMenuOpen(null); onArchive(item.id); }}>归档会话</button>
+          </div>
+        </>}
+      </div>
+    </div>)}
+    {!items.length && <p className="empty-history">{emptyMessage}</p>}
+    {archivedItems && archivedItems.length > 0 && <details className="archived-sessions">
+      <summary>已归档 <span>{archivedItems.length}</span></summary>
+      {archivedItems.map(item => <div key={item.id}>{link(item, true)}</div>)}
+    </details>}
+  </nav>;
 }
 
 export default function App() {
@@ -258,6 +303,8 @@ export default function App() {
   }, [fileProjectId, fileWorkingDirectory]);
   const native = useNativeSession({ selected, enabled: !loading && nativeConnectEnabled && historyReady, session, setSession, onError: setError });
   const connected = nativeEnabled ? native.connected : streamConnected;
+  const liveListSession = session?.id === selected && !session.historyError && session.status !== 'unknown'
+    && (connected || !selectedSummary?.threadId) ? session : null;
   const onUserInputAnswered = useCallback((updated: Session) => {
     setSession(current => current?.id === updated.id ? updated : current);
   }, [setSession]);
@@ -672,7 +719,7 @@ export default function App() {
     <aside className={`sidebar ${sidebar ? 'open' : ''}`}>
       <div className="brand"><Mark small /><strong>CoCell</strong><span className="demo-tag">WEB</span><button className="icon-button mobile-only" onClick={() => setSidebar(false)} aria-label="关闭导航"><Icon name="close" /></button></div>
       <div className="workspace-switcher" role="tablist" aria-label="工作区域"><button role="tab" aria-selected={!systemManagement} className={!systemManagement ? 'selected' : ''} onClick={() => navigate('chat')}>工作台</button><button role="tab" aria-selected={systemManagement} className={systemManagement ? 'selected' : ''} onClick={() => navigate('sandboxes')}>系统管理</button></div>
-      {!systemManagement ? <><button className="new-session" disabled={busy || projectDeleting} onClick={() => project ? selectSession(null) : navigate('projects')}><Icon name="plus" />新建会话<span>↗</span></button><div className="sidebar-label">当前项目</div><ProjectPicker projects={projects} selected={selectedProject} onSelect={openProject} /><button className={`sandbox-nav ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} onClick={() => navigate('projects')}><Icon name="folder" />项目管理</button><div className="conversation-tabs" role="tablist" aria-label="对话范围"><button role="tab" aria-selected={conversationScope === 'recent'} className={conversationScope === 'recent' ? 'selected' : ''} onClick={() => setConversationScope('recent')}>最近对话</button><button role="tab" aria-selected={conversationScope === 'project'} className={conversationScope === 'project' ? 'selected' : ''} onClick={() => setConversationScope('project')}>项目会话</button></div><ConversationList items={conversationScope === 'recent' ? recentSessions : activeSessions} archivedItems={conversationScope === 'project' ? archivedSessions : undefined} selected={selected} projectName={conversationScope === 'recent' ? projectName : undefined} emptyMessage={conversationScope === 'recent' ? '还没有最近对话。' : project ? '此项目还没有会话。' : '请先选择项目。'} busy={busy || projectDeleting} menuOpen={sessionMenuOpen} onMenuOpen={setSessionMenuOpen} onSelect={selectSession} onArchive={id => void archiveSessionById(id)} /></> : <><div className="sidebar-label">系统管理</div><button className={`sandbox-nav ${page === 'sandboxes' ? 'active' : ''}`} aria-current={page === 'sandboxes' ? 'page' : undefined} onClick={() => navigate('sandboxes')}><Icon name="panel" />沙箱管理</button><button className={`sandbox-nav ${page === 'images' ? 'active' : ''}`} aria-current={page === 'images' ? 'page' : undefined} onClick={() => navigate('images')}><Icon name="branch" />镜像管理</button><button className={`sandbox-nav ${page === 'connections' ? 'active' : ''}`} aria-current={page === 'connections' ? 'page' : undefined} onClick={() => navigate('connections')}><Icon name="globe" />连接与凭据</button><button className={`sandbox-nav ${page === 'api-resources' ? 'active' : ''}`} aria-current={page === 'api-resources' ? 'page' : undefined} onClick={() => navigate('api-resources')}><Icon name="globe" />API 资源</button><button className={`sandbox-nav ${page === 'models' ? 'active' : ''}`} aria-current={page === 'models' ? 'page' : undefined} onClick={() => navigate('models')}><Icon name="settings" />模型管理</button><button className={`sandbox-nav ${page === 'files' ? 'active' : ''}`} aria-current={page === 'files' ? 'page' : undefined} onClick={() => navigate('files')}><Icon name="code" />Agent 管理</button><button className={`sandbox-nav ${page === 'favorites' ? 'active' : ''}`} aria-current={page === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="bookmark" />收藏文件</button><button className={`sandbox-nav ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => navigate('memory')}><Icon name="chat" />记忆</button><button className={`sandbox-nav ${page === 'knowledge' ? 'active' : ''}`} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => navigate('knowledge')}><Icon name="folder" />知识库</button><button className={`sandbox-nav ${page === 'reports' ? 'active' : ''}`} aria-current={page === 'reports' ? 'page' : undefined} onClick={() => { navigate('reports'); setSidebar(false); }}><Icon name="chat" />工作报告</button></>}
+      {!systemManagement ? <><button className="new-session" disabled={busy || projectDeleting} onClick={() => project ? selectSession(null) : navigate('projects')}><Icon name="plus" />新建会话<span>↗</span></button><div className="sidebar-label">当前项目</div><ProjectPicker projects={projects} selected={selectedProject} onSelect={openProject} /><button className={`sandbox-nav ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} onClick={() => navigate('projects')}><Icon name="folder" />项目管理</button><div className="conversation-tabs" role="tablist" aria-label="对话范围"><button role="tab" aria-selected={conversationScope === 'recent'} className={conversationScope === 'recent' ? 'selected' : ''} onClick={() => setConversationScope('recent')}>最近对话</button><button role="tab" aria-selected={conversationScope === 'project'} className={conversationScope === 'project' ? 'selected' : ''} onClick={() => setConversationScope('project')}>项目会话</button></div><ConversationList items={conversationScope === 'recent' ? recentSessions : activeSessions} archivedItems={conversationScope === 'project' ? archivedSessions : undefined} selected={selected} liveSession={liveListSession} projectName={conversationScope === 'recent' ? projectName : undefined} emptyMessage={conversationScope === 'recent' ? '还没有最近对话。' : project ? '此项目还没有会话。' : '请先选择项目。'} busy={busy || projectDeleting} menuOpen={sessionMenuOpen} onMenuOpen={setSessionMenuOpen} onSelect={selectSession} onArchive={id => void archiveSessionById(id)} /></> : <><div className="sidebar-label">系统管理</div><button className={`sandbox-nav ${page === 'sandboxes' ? 'active' : ''}`} aria-current={page === 'sandboxes' ? 'page' : undefined} onClick={() => navigate('sandboxes')}><Icon name="panel" />沙箱管理</button><button className={`sandbox-nav ${page === 'images' ? 'active' : ''}`} aria-current={page === 'images' ? 'page' : undefined} onClick={() => navigate('images')}><Icon name="branch" />镜像管理</button><button className={`sandbox-nav ${page === 'connections' ? 'active' : ''}`} aria-current={page === 'connections' ? 'page' : undefined} onClick={() => navigate('connections')}><Icon name="globe" />连接与凭据</button><button className={`sandbox-nav ${page === 'api-resources' ? 'active' : ''}`} aria-current={page === 'api-resources' ? 'page' : undefined} onClick={() => navigate('api-resources')}><Icon name="globe" />API 资源</button><button className={`sandbox-nav ${page === 'models' ? 'active' : ''}`} aria-current={page === 'models' ? 'page' : undefined} onClick={() => navigate('models')}><Icon name="settings" />模型管理</button><button className={`sandbox-nav ${page === 'files' ? 'active' : ''}`} aria-current={page === 'files' ? 'page' : undefined} onClick={() => navigate('files')}><Icon name="code" />Agent 管理</button><button className={`sandbox-nav ${page === 'favorites' ? 'active' : ''}`} aria-current={page === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="bookmark" />收藏文件</button><button className={`sandbox-nav ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => navigate('memory')}><Icon name="chat" />记忆</button><button className={`sandbox-nav ${page === 'knowledge' ? 'active' : ''}`} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => navigate('knowledge')}><Icon name="folder" />知识库</button><button className={`sandbox-nav ${page === 'reports' ? 'active' : ''}`} aria-current={page === 'reports' ? 'page' : undefined} onClick={() => { navigate('reports'); setSidebar(false); }}><Icon name="chat" />工作报告</button></>}
       <div className="sidebar-footer"><button type="button" onClick={() => {
         const unsaved = filesDirty.current || modelsDirty.current || knowledgeDirty.current || connectionsDraft.current.dirty || attachments.length > 0;
         if (unsaved && !window.confirm('有未保存的修改或已添加的图片，刷新可能丢失这些内容。确定刷新页面？')) return;

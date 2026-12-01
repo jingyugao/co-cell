@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { HttpError } from '../../util/errors.js';
 import { streamSSE } from 'hono/streaming';
-import { claudeEffortLevels, type AppConfig, type StreamMessage, type SubmitTurnResponse } from '../../protocol/types.js';
+import { claudeEffortLevels, SESSION_ACTIVITY_BATCH_LIMIT, type AppConfig, type StreamMessage, type SubmitTurnResponse } from '../../protocol/types.js';
 import type { SessionManager } from './manager.js';
 
 const settingsSchema = z.object({
@@ -47,6 +47,11 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
     requireAllowedExecution(project?.executionMode ?? input.settings?.executionMode ?? config.defaults.executionMode);
     if (input.settings?.executionMode) requireAllowedExecution(input.settings.executionMode);
     return c.json(await manager.create(input), 201);
+  });
+  app.get('/api/sessions/activity', async c => {
+    const ids = z.array(z.string().min(1).max(36)).min(1).max(SESSION_ACTIVITY_BATCH_LIMIT).parse(c.req.queries('id'));
+    c.header('Cache-Control', 'no-store');
+    return c.json(await manager.readActivities(ids, c.req.raw.signal));
   });
   app.get('/api/sessions/:id', async c => {
     c.header('Cache-Control', 'no-store');

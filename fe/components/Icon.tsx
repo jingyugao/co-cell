@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-type IconName = 'plus' | 'chat' | 'folder' | 'chevron' | 'settings' | 'panel' | 'arrow' | 'attach' | 'close' | 'terminal' | 'check' | 'globe' | 'code' | 'branch' | 'stop' | 'menu' | 'refresh' | 'trash' | 'bookmark' | 'form';
+type IconName = 'plus' | 'chat' | 'folder' | 'chevron' | 'settings' | 'panel' | 'arrow' | 'attach' | 'close' | 'terminal' | 'check' | 'globe' | 'code' | 'branch' | 'stop' | 'menu' | 'refresh' | 'trash' | 'bookmark' | 'form' | 'pin';
 const paths: Record<IconName, ReactNode> = {
   plus: <path d="M12 5v14M5 12h14" />, chat: <path d="M5 4h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8l-5 3V6a2 2 0 0 1 2-2Z" />,
   folder: <path d="M3 7V5h6l2 2h10v13H3V7Z" />, chevron: <path d="m9 5 7 7-7 7" />, settings: <><path d="M4 7h16M4 17h16" /><circle cx="9" cy="7" r="3" /><circle cx="15" cy="17" r="3" /></>,
@@ -10,6 +10,7 @@ const paths: Record<IconName, ReactNode> = {
   stop: <rect x="6" y="6" width="12" height="12" rx="2" />, menu: <path d="M4 6h16M4 12h16M4 18h16" />, refresh: <><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5" /></>, trash: <><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7" /></>,
   bookmark: <path d="M6 4.75A1.75 1.75 0 0 1 7.75 3h8.5A1.75 1.75 0 0 1 18 4.75V21l-6-4-6 4V4.75Z" />,
   form: <><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M9 8h6m-6 4h6m-6 4h3" /></>,
+  pin: <path d="M12 17v5m-5-5h10v-2l-2-3V5h1V2H8v3h1v7l-2 3z" />,
 };
 export function Icon({ name, size = 18 }: { name: IconName; size?: number }) { return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>; }
 export function Mark({ small = false }: { small?: boolean }) { return <span className={`codex-mark ${small ? 'small' : ''}`} aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="m18 10-13 14 13 14M30 10l13 14-13 14M28 6 20 42" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" /></svg></span>; }

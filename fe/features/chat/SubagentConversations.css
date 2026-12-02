@@ -2,9 +2,88 @@
 .subagent-group-title{display:flex;align-items:center;gap:7px;margin:0 0 10px;color:#697b58;font-size:11px}
 .subagent-group-title strong{font-weight:600}.subagent-group-title span{background:#e7eddf;border-radius:9px;padding:1px 6px;font-size:10px}
 .subagent-card{border:1px solid #dfe7d7;border-radius:9px;background:#fafcf8;margin:8px 0;overflow:hidden}
-.subagent-card>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;padding:11px 13px}
-.subagent-card>summary::-webkit-details-marker{display:none}.subagent-card>summary>svg{color:#91a082;transition:transform .15s}.subagent-card[open]>summary>svg{transform:rotate(90deg)}
+.subagent-card > details > summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;padding:11px 13px}
+.subagent-card > details > summary::-webkit-details-marker{display:none}
+.subagent-card > details > summary > svg{color:#91a082;transition:transform .15s}
+.subagent-card > details[open] > summary > svg{transform:rotate(90deg)}
 .subagent-avatar{width:27px;height:27px;border-radius:8px;background:#e5eddb;color:#627b4c;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0}
 .subagent-identity{display:flex;flex-direction:column;min-width:0;flex:1;gap:2px}.subagent-identity strong{font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.subagent-identity small{font-size:9px;color:#9ba594;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .subagent-status{font-size:10px;color:#7e9070;white-space:nowrap}.subagent-status.failed{color:#ad6d58}.subagent-status.running{color:#9b8554}
 .subagent-transcript{border-top:1px solid #e7ede1;padding:10px 15px 14px 19px;max-height:540px;overflow:auto;font-size:12px}.subagent-transcript>.agent-message{margin:9px 0 15px}.subagent-transcript .tool-card{background:#fff}.subagent-empty{font-size:11px;color:#9ba594}
+
+.chat-shell .topbar .icon-button.subagent-shortcut {
+  width: auto;
+  flex: none;
+  gap: 5px;
+  padding: 0 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.subagent-count {
+  min-width: 20px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: #e7eddf;
+  color: #4f6540;
+  text-align: center;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.subagent-dialog {
+  width: min(720px, calc(100% - 24px));
+  max-height: min(760px, calc(100dvh - 32px));
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #dfe7d7;
+  border-radius: 14px;
+  background: #fcfcf8;
+  color: #263019;
+  box-shadow: 0 20px 70px #26301938;
+}
+.subagent-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.subagent-dialog::backdrop { background: #26301950; }
+.subagent-dialog > header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #e7ede1;
+}
+.subagent-dialog h2 { margin: 0; font-size: 16px; }
+.subagent-dialog > header .icon-button { margin-left: auto; width: 44px; height: 44px; }
+.subagent-dialog-body { overflow: auto; overscroll-behavior: contain; padding: 4px 16px 12px; }
+.subagent-dialog-notice { margin: 16px 0; color: #58684b; font-size: 13px; }
+.subagent-dialog .subagent-identity strong { font-size: 13px; }
+.subagent-dialog .subagent-identity time,
+.subagent-dialog .subagent-identity small { color: #66775a; font-size: 11px; }
+.subagent-dialog .subagent-status { color: #526744; font-size: 12px; }
+.subagent-dialog .subagent-status.failed { color: #9a4d38; }
+.subagent-dialog .subagent-status.running { color: #7b601d; }
+.subagent-card > details > summary:focus-visible { outline: 2px solid #778d5f; outline-offset: -2px; }
+.subagent-dialog .subagent-transcript { max-height: none; overflow: visible; font-size: 14px; }
+.subagent-card.pinnable { position: relative; }
+.subagent-card.pinnable > details > summary { padding-inline-end: 56px; }
+.subagent-card.pinned { border-color: #adbf9b; }
+.subagent-card .subagent-pin {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-end: 4px;
+  width: 44px;
+  height: 44px;
+}
+.subagent-pin[aria-pressed="true"] { color: #466638; background: #e7eddf; }
+.subagent-pin[aria-pressed="true"] svg { fill: #c2d3ad; }
+
+@media (max-width: 700px) {
+  .subagent-dialog > header { padding-inline: 12px; }
+  .subagent-dialog-body { padding-inline: 12px; }
+  .subagent-dialog .subagent-transcript { padding-inline: 12px; }
+}
+
+@media (max-width: 375px) {
+  .chat-shell .topbar .icon-button.subagent-shortcut { padding-inline: 4px; }
+  .subagent-shortcut > svg { display: none; }
+}

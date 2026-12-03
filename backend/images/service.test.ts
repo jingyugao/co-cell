@@ -45,8 +45,8 @@ function fixture(seed: ImageRecord[] = []) {
       operations.set(operation.id, operation);
       const revision: CellboxTemplateRevision = { id: `revision-${index}`, templateId, templateName: templates.get(templateId)!.name,
         userVersion: String(input.userVersion), revision: index, version: `${input.userVersion}-r${index}`, profileId: String(input.profileId),
-        baseImage: String(input.baseImage), resolvedBaseImage: `${input.baseImage}@sha256:resolved`, image: `built@sha256:${index}`,
-        buildCommand: String(input.buildCommand), runCommand: String(input.runCommand), platform: 'linux/amd64', cpu: 2, memoryMiB: 2048,
+        baseImage: String(input.baseImage), resolvedBaseImage: String(input.baseImage), image: String(input.baseImage),
+        runCommand: String(input.runCommand), platform: 'linux/amd64', cpu: 2, memoryMiB: 2048,
         warmSlots: 0, status: 'active', generation: 1, buildOperationId: operation.id,
         createdAt: '2026-10-18T00:00:00.000Z', updatedAt: '2026-10-18T00:00:00.000Z' };
       revisions.set(revision.id, revision);
@@ -78,18 +78,25 @@ function fixture(seed: ImageRecord[] = []) {
 test('catalog creates a Cellbox template and each explicit sync submits one new revision build', async () => {
   const f = fixture();
   const catalog = f.catalog();
-  const repository = await catalog.addRepository({ name: 'Node 开发', category: '开发', repository: 'team/node', buildCommand: 'npm install' });
+  const repository = await catalog.addRepository({ name: 'Node 开发', category: '开发', repository: 'team/node' });
   assert.equal(repository.templateStatus, 'ready');
   assert.equal(f.templates.size, 1);
 
   const first = await catalog.sync(repository.id, { tag: 'v1' });
   assert.equal(f.builds.length, 1);
   assert.equal(f.builds[0].input.baseImage, `docker.io/team/node@sha256:${'1'.repeat(64)}`);
+  assert.equal(f.builds[0].input.buildCommand, undefined);
+  assert.match(String(f.builds[0].input.runCommand), /--entrypoint \/opt\/cellbox\/bin\/cellbox-container-agent .* mounted-workload$/);
   assert.equal(first.versions[0].status, 'running');
   f.completeBuild('build-1');
   const ready = await catalog.list();
   const selected = ready.find(image => image.id === repository.id)!.versions.find(version => version.revisionId === 'revision-1')!;
   assert.equal(selected.status, 'succeeded');
+  assert.equal(selected.projectReady, true);
+  const revision = f.revisions.get(selected.revisionId!)!;
+  f.revisions.set(revision.id, { ...revision, image: `example.invalid/prepared@sha256:${'3'.repeat(64)}` });
+  assert.equal((await catalog.list()).find(image => image.id === repository.id)!.versions[0].projectReady, false);
+  await assert.rejects(catalog.resolve(repository.id, revision.id), /未配置 CoCell 启动器/);
 
   await catalog.sync(repository.id, { tag: 'v1' });
   assert.equal(f.builds.length, 2, 'a deliberate second submit is a new build, even for the same tag');

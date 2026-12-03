@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { SandboxHandle, SandboxProvider } from '@co-cell/sandbox';
+import type { SandboxProvider } from '@co-cell/sandbox';
 import { ContainerCodexRuntime } from './container-runtime.js';
 import type { ProjectSandboxes } from '../sandboxes/project-sandboxes.js';
 import type { Session } from '../../protocol/types.js';
@@ -20,7 +20,7 @@ test('turns reuse the read transport and keep native success when remote usage c
   const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider,
     sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: '', appServerReader: reader,
     appServer: async () => ({ url: 'ws://test' }),
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' }, prepareRemote: async () => false });
+    paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false });
   // Keep real execution/stream/cleanup behavior; isolate provider setup.
   t.mock.method(runtime as any, 'acquire', async () => ({ metadata: { id: 'box-one' },
     releaseRemote: async () => { releases++; throw new Error('remote cleanup failed'); } }));
@@ -43,7 +43,7 @@ test('history surfaces Cellbox BUSY and redacts secrets without a local maintena
   const reader = new AppServerReader(async () => { throw Object.assign(new Error('Cellbox BUSY test-secret'), { code: 'BUSY' }); }, () => {});
   const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider,
     sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: 'test-secret', appServerReader: reader,
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' }, prepareRemote: async () => false });
+    paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false });
   const release = await reader.extension.pre!({ action: 'checkpoint', resourceKey: 'p', sandboxId: 'box-one' });
   const session = { threadId: 'thread-one', sandbox: { id: 'box-one' } } as Session;
   try {
@@ -65,7 +65,7 @@ test('interrupt sends a remote native turn interruption without recovering the t
   } as unknown as AppServerReader;
   const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider,
     sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: 'test-secret', appServerReader: reader,
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' }, prepareRemote: async () => false });
+    paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false });
 
   await runtime.interrupt({ threadId: 'thread-one', sandbox: { id: 'box-one' } } as Session,
     { id: 'turn-one', nativeTurnId: 'native-turn-one' } as Session['turns'][number]);
@@ -75,16 +75,16 @@ test('interrupt sends a remote native turn interruption without recovering the t
   await runtime.close();
 });
 
-test('health verification uses a non-resuming connection and never prepares the environment', async () => {
+test('health verification checks the mounted App Server without executing in the Box', async () => {
   let probes = 0;
-  const handle = { commands: { run: async () => { probes++; throw new Error('probe failed'); } } } as unknown as SandboxHandle;
+  const reader = { waitUntilReady: async () => { probes++; throw new Error('probe failed'); } } as unknown as AppServerReader;
   const provider = {
     getInfo: async () => ({ state: 'running' }),
     connect: async () => { assert.fail('health verification must not resume a box'); },
-    connectForSetup: async () => handle,
+    connectForSetup: async () => { assert.fail('health verification must not execute in the box'); },
   } as unknown as SandboxProvider;
   const runtime = new ContainerCodexRuntime({ provider, sandboxes: {} as ProjectSandboxes, apiKey: '',
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' },
+    paths: { root: '/workspace', node: '/node' }, appServer: async () => ({ url: 'ws://test' }), appServerReader: reader,
     prepareRemote: async () => { assert.fail('health verification must not initialize or distribute configuration'); },
   });
   await assert.rejects(runtime.verifySandbox({ id: 'box-one', template: 'image', status: 'starting', workingDirectory: '/workspace' }, 50), /probe failed/);
@@ -105,7 +105,7 @@ test('explicit resume waits for Guest and App Server ports without a readiness p
   } satisfies Partial<SandboxProvider>;
   const runtime = new ContainerCodexRuntime({ provider: provider as unknown as SandboxProvider,
     sandboxes: { refresh: async () => {} } as unknown as ProjectSandboxes, apiKey: '',
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' },
+    paths: { root: '/workspace', node: '/node' },
     prepareRemote: async () => { assert.fail('resume must not prepare the environment'); },
   });
   await runtime.resume({ id: 'project', projectId: 'project', updatedAt: new Date().toISOString(), settings: { workingDirectory: '/workspace' },
@@ -120,7 +120,7 @@ test('native preview access releases remote usage once on close or failed acquis
   let fail = false;
   const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider,
     sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: '',
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' }, prepareRemote: async () => false,
+    paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false,
     serviceAccess: async (id, port) => {
       assert.equal(id, 'preview-box'); assert.equal(port, 8080);
       if (fail) throw new Error('service access failed');
@@ -154,7 +154,7 @@ test('legacy service proxy preserves compression headers alongside raw compresse
   let releases = 0;
   const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider,
     sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: '',
-    paths: { root: '/workspace', runtime: '/runtime', codexHome: '/codex', node: '/node' }, prepareRemote: async () => false,
+    paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false,
     serviceAccess: async () => ({ url: `http://127.0.0.1:${port}/`, headers: {} }),
   });
   t.mock.method(runtime as any, 'acquire', async () => ({ sandbox: { sandboxId: 'preview-box' },

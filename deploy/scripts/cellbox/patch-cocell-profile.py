@@ -37,67 +37,38 @@ if shared is not None:
         profile["sharedReadOnlyHostPath"] = shared["hostPath"]
     else:
         profile.pop("sharedReadOnlyHostPath", None)
-# A mounted import changes the template's base image. Preserve the operator's
-# default profile image, including its debug HOME policy for existing templates.
-mounted_import = bool(os.environ.get("COCELL_MOUNTED_BASE_IMAGE"))
-if mounted_import and not profile.get("sharedReadOnlyHostPath"):
-    raise SystemExit("A mounted base image requires the shared read-only directory")
-if not mounted_import:
-    profile.pop("debugReadOnlyHostPath", None)
-    profile.pop("debugReadWriteHostPath", None)
-guest = profile.setdefault("guest", {})
-if not mounted_import:
-    guest.setdefault("agent", sample["guest"]["agent"])
-    guest["debug"] = sample["guest"]["debug"]
-    guest.pop("debugHome", None)
-    guest["workspace"] = sample["guest"]["workspace"]
-    guest["command"] = sample["guest"]["command"]
-if profile.get("sharedReadOnlyHostPath"):
-    env = guest.setdefault("env", {})
-    env["CELLBOX_WORKLOAD_RELEASES"] = "/var/lib/cellbox/shared/harness"
-    if mounted_import:
-        env["CELLBOX_RELEASE_TOOLS"] = "cocell_tool,cocell_archive_restore"
-    if os.environ.get("CELLBOX_GUEST_UPDATE_PUBLIC_KEY"):
-        env["CELLBOX_GUEST_UPDATE_PUBLIC_KEY"] = os.environ["CELLBOX_GUEST_UPDATE_PUBLIC_KEY"]
-    env["COCELL_LAUNCHER_SHARED_DIRECTORY"] = "/var/lib/cellbox/shared"
-    guest.setdefault("credentialSources", {})["cocell_tool_runtime"] = "/var/lib/cellbox/shared/runtime/tool-configs/{boxId}.json"
-else:
-    guest.setdefault("env", {}).pop("CELLBOX_GUEST_UPDATE_PUBLIC_KEY", None)
-    guest.setdefault("env", {}).pop("CELLBOX_RELEASE_TOOLS", None)
-    guest.setdefault("env", {}).pop("CELLBOX_WORKLOAD_RELEASES", None)
-    guest.setdefault("env", {}).pop("COCELL_LAUNCHER_SHARED_DIRECTORY", None)
-    guest.setdefault("credentialSources", {}).pop("cocell_tool_runtime", None)
-# Register the protected entries once; auto-trusted imports inherit them.
-tools = guest.setdefault("tools", [])
-# Disk backups are owned by Cellbox; CoCell no longer ships this tool.
-# Preserve restore and operator-managed tools.
-tools[:] = [tool for tool in tools if tool.get("id") != "cocell_archive_backup"]
-tools[:] = [tool for tool in tools if tool.get("executable") != "/opt/cellbox/tools/cocell-proxy" or tool.get("id") == "cocell_tool"]
-# Dynamic tools share one statically admitted Cellbox entry. The tool name and
-# arguments travel as passthrough argv; authorization still happens per call.
-dispatcher = next((tool for tool in tools if tool["id"] == "cocell_tool"), None)
-if dispatcher is None:
-    dispatcher = {"id": "cocell_tool"}
-    tools.append(dispatcher)
-dispatcher.update({"executable": "/opt/cellbox/tools/cocell-proxy", "args": ["--dynamic", "-"],
-                   "passThroughArgs": True, "credentialEnv": {"COCELL_TOOL_RUNTIME": "cocell_tool_runtime"},
-                   "workspaceRead": True, "workspaceWrite": False})
-if not mounted_import:
-    profile["image"] = image
-# CoCell's internal profile inherits tools and managed HOME for each new import.
+if not profile.get("sharedReadOnlyHostPath"):
+    raise SystemExit("CoCell requires a shared read-only release directory")
+profile["mountGuest"] = True
+profile["image"] = image
 profile["autoTrustImportedImages"] = True
-trusted = profile.setdefault("trustedToolImages", [])
-if not mounted_import and image not in trusted:
-    trusted.append(image)
-if os.environ.get("COCELL_DEBUG_HOME_VERSION") == "1":
-    if not profile.get("sharedReadOnlyHostPath"):
-        raise SystemExit("Mounted debug HOME requires the shared directory")
-    # Required by Cellbox for mountedDebugHome, even without files-mode delivery.
-    mounted = profile.setdefault("mountedToolRuntimeImages", [])
-    if image not in mounted:
-        mounted.append(image)
-    profile["debugReadWriteHostPath"] = profile["sharedReadOnlyHostPath"] + "/runtime/debug-homes"
-    homes = profile.setdefault("debugHomeImages", [])
-    if image not in homes:
-        homes.append(image)
+profile.pop("debugReadOnlyHostPath", None)
+profile["debugReadWriteHostPath"] = profile["sharedReadOnlyHostPath"] + "/runtime/debug-homes"
+for key in ("trustedToolImages", "mountedToolRuntimeImages", "debugHomeImages"):
+    images = profile.setdefault(key, [])
+    if image not in images:
+        images.append(image)
+
+guest = profile.setdefault("guest", {})
+for key in ("agent", "debug", "workspace", "command"):
+    guest[key] = sample["guest"][key]
+guest.pop("debugHome", None)
+env = guest.setdefault("env", {})
+env["CELLBOX_WORKLOAD_RELEASES"] = "/var/lib/cellbox/shared/harness"
+env["CELLBOX_WORKLOAD_SETUP"] = "true"
+env["CELLBOX_RELEASE_TOOLS"] = "cocell_tool,cocell_archive_restore"
+if os.environ.get("CELLBOX_GUEST_UPDATE_PUBLIC_KEY"):
+    env["CELLBOX_GUEST_UPDATE_PUBLIC_KEY"] = os.environ["CELLBOX_GUEST_UPDATE_PUBLIC_KEY"]
+env.pop("COCELL_LAUNCHER_SHARED_DIRECTORY", None)
+guest.setdefault("credentialSources", {})["cocell_tool_runtime"] = "/var/lib/cellbox/shared/runtime/tool-configs/{boxId}.json"
+# All CoCell protected entrypoints are part of the mounted Harness release.
+guest["tools"] = [*sample["guest"]["tools"], {
+    "id": "cocell_tool",
+    "executable": "/opt/cellbox/tools/cocell-proxy",
+    "args": ["--dynamic", "-"],
+    "passThroughArgs": True,
+    "credentialEnv": {"COCELL_TOOL_RUNTIME": "cocell_tool_runtime"},
+    "workspaceRead": True,
+    "workspaceWrite": False,
+}]
 json.dump({} if profile == before else {"api": {"config": config}}, sys.stdout)

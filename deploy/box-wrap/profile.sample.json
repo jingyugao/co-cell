@@ -11,7 +11,7 @@
     "workspace": "/home/agent/workspace",
     "agent": { "uid": 11000, "gid": 11000 },
     "debug": { "uid": 0, "gid": 0 },
-    "command": ["/usr/local/bin/node", "/opt/product/cocell/launcher.mjs"],
+    "command": ["/opt/cellbox/bin/cellbox-container-agent", "mounted-workload"],
     "env": {},
     "tools": [
       {

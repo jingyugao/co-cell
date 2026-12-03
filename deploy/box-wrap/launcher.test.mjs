@@ -1,23 +1,29 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { parseConfig, startLauncher } from './launcher.mjs';
 import { attachReleaseSkills } from './release-skills.mjs';
 
-test('upgrading release skills updates both harnesses and preserves personal skills', async () => {
+test('project and release upgrades keep CoCell skills installed alongside project and personal skills', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-release-skills-'));
   const home = join(root, 'home'), workspace = join(root, 'workspace');
   const directories = [join(home, '.agents/skills'), join(workspace, '.cocell/codex/skills'), join(workspace, '.cocell/claude/skills')];
   try {
     for (const directory of directories) await mkdir(join(directory, 'personal'), { recursive: true });
-    for (const [sha, names] of [['a', ['shared', 'removed', 'personal']], ['b', ['shared', 'added', 'personal']]]) {
-      const assets = join(root, 'versions', sha.repeat(64), 'assets');
-      for (const name of names) await mkdir(join(assets, 'skills', name), { recursive: true });
-      await attachReleaseSkills(assets, home, workspace);
+    for (const sha of ['a', 'b']) {
+      const release = join(root, 'harness/versions', sha.repeat(64));
+      const builtin = join(release, 'product/cocell/skills');
+      const assets = join(workspace, '.cocell/agent-versions', sha.repeat(64), 'assets');
+      for (const name of ['shared', 'co-cell-glab']) await mkdir(join(builtin, name), { recursive: true });
+      for (const name of sha === 'a' ? ['shared', 'removed', 'personal'] : ['added', 'personal']) {
+        await mkdir(join(assets, 'skills', name), { recursive: true });
+      }
+      await attachReleaseSkills({ release, assets, home, workspace });
       for (const directory of directories) {
-        assert.equal(await readlink(join(directory, 'shared')), join(assets, 'skills/shared'));
+        assert.equal(await readlink(join(directory, 'shared')), sha === 'a' ? join(assets, 'skills/shared') : join(builtin, 'shared'));
+        assert.equal(await readlink(join(directory, 'co-cell-glab')), join(builtin, 'co-cell-glab'));
         assert.equal((await stat(join(directory, 'personal'))).isDirectory(), true);
         await assert.rejects(readlink(join(directory, 'personal')), { code: 'EINVAL' });
         if (sha === 'b') {
@@ -31,12 +37,12 @@ test('upgrading release skills updates both harnesses and preserves personal ski
 
 test('external model metadata reaches App Server without replacing built-in models', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-model-catalog-'));
-  const workspace = join(root, 'workspace'), startupDirectory = join(root, 'startup');
+  const workspace = join(root, 'workspace'), sharedDirectory = join(root, 'shared');
   const report = join(root, 'report.json'), codex = join(root, 'codex.mjs');
   const original = { slug: 'template', base_instructions: 'You are an agent based on GPT-5.', experimental_supported_tools: [] };
   const stop = new AbortController(); let launched;
   try {
-    await mkdir(workspace); await mkdir(startupDirectory);
+    await mkdir(workspace); await mkdir(join(sharedDirectory, 'runtime'), { recursive: true });
     await writeFile(codex, `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
 if (process.argv[2] === 'debug') { console.log(JSON.stringify({ models: [${JSON.stringify(original)}] })); process.exit(0); }
@@ -45,10 +51,10 @@ const path = JSON.parse(argument.slice(argument.indexOf('=') + 1));
 writeFileSync(${JSON.stringify(report)}, JSON.stringify({path, catalog:JSON.parse(readFileSync(path)), metadata:process.env.CODEX_MODEL_METADATA_JSON}));
 process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);
 `, { mode: 0o755 });
-    await writeFile(join(startupDirectory, 'config.json'), JSON.stringify({ version: 1, appServerArgs: [], env: {
+    await writeFile(join(sharedDirectory, 'runtime', 'config.json'), JSON.stringify({ version: 1, appServerArgs: [], env: {
       CODEX_MODEL_METADATA_JSON: JSON.stringify({ 'external-model': { template: 'template', experimental_supported_tools: ['send_user_message_async'] } }),
     } }), { mode: 0o600 });
-    launched = startLauncher({ workspace, agentHome: join(root, 'agent'), startupDirectory, codex, signal: stop.signal,
+    launched = startLauncher({ workspace, agentHome: join(root, 'agent'), sharedDirectory, codex, signal: stop.signal,
       acpHost: async () => { throw new Error('ACP port unavailable'); }, log: () => {} });
     await until(async () => Boolean(await stat(report).catch(() => null)));
     const result = JSON.parse(await readFile(report, 'utf8'));
@@ -122,8 +128,9 @@ setInterval(() => {}, 1000);
 test('provisioning waits, starts once on loopback, keeps Codex history, and stops cleanly', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-launcher-'));
   const workspace = join(root, 'workspace');
-  const startupDirectory = join(root, 'startup');
+  const sharedDirectory = join(root, 'shared');
   await mkdir(workspace);
+  await mkdir(join(sharedDirectory, 'runtime'), { recursive: true });
   const report = join(workspace, 'report.json');
   const fakeCodex = join(workspace, 'fake-codex.mjs');
   await writeFile(fakeCodex, `#!/usr/bin/env node
@@ -138,10 +145,10 @@ setInterval(() => {}, 1000);
   process.env.CELLBOX_TOKEN = 'internal-token';
   process.env.VIRTUAL_ENV = '/opt/project-venv';
   try {
-    const launched = startLauncher({ agentHome: join(root, 'agent'), workspace, startupDirectory, codex: fakeCodex, pollMs: 20,
+    const launched = startLauncher({ agentHome: join(root, 'agent'), workspace, sharedDirectory, codex: fakeCodex, pollMs: 20,
       signal: stop.signal, log: () => {} });
-    const configPath = join(startupDirectory, 'config.json');
-    await until(async () => (await stat(startupDirectory).catch(() => null)) !== null);
+    const configPath = join(sharedDirectory, 'runtime', 'config.json');
+    await until(async () => (await stat(join(workspace, '.cocell', 'codex')).catch(() => null)) !== null);
     assert.equal(await stat(report).catch(() => null), null);
     await writeFile(configPath, JSON.stringify({ version: 1, appServerArgs: ['-c', 'model="test"', '-c', 'sandbox_mode="workspace-write"'],
       env: { APP_TEST_REPORT: report, OPENAI_API_KEY: 'test-secret' } }), { mode: 0o600 });
@@ -155,9 +162,9 @@ setInterval(() => {}, 1000);
     assert.equal(await readlink(join(root, 'agent', '.codex')), first.env.CODEX_HOME);
     assert.equal(first.env.OPENAI_API_KEY, 'test-secret');
     assert.equal(first.env.CELLBOX_TOKEN, undefined);
-    assert.equal(first.env.PATH, process.env.PATH);
+    assert.equal(first.env.PATH, join(sharedDirectory, 'tools/current/bin') + ':' + process.env.PATH);
     assert.equal(first.env.VIRTUAL_ENV, '/opt/project-venv');
-    assert.equal(await stat(configPath).catch(() => null), null);
+    assert((await stat(configPath)).isFile(), 'the shared startup configuration stays published');
     assert.equal((await stat(join(workspace, '.cocell', 'codex'))).mode & 0o777, 0o700);
     await writeFile(configPath, JSON.stringify({ version: 1, appServerArgs: [], env: {} }), { mode: 0o600 });
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -176,22 +183,22 @@ setInterval(() => {}, 1000);
 test('rejects an insecure config file and remote listener overrides', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-launcher-'));
   const workspace = join(root, 'workspace');
-  const startupDirectory = join(root, 'startup');
+  const sharedDirectory = join(root, 'shared');
   await mkdir(workspace);
   const stop = new AbortController();
   try {
-    const configDir = startupDirectory;
+    const configDir = join(sharedDirectory, 'runtime');
     await mkdir(configDir, { recursive: true });
     const configPath = join(configDir, 'config.json');
-    await writeFile(configPath, JSON.stringify({ version: 1, appServerArgs: [], env: {} }));
-    await chmod(configPath, 0o640);
-    await assert.rejects(startLauncher({ agentHome: join(root, 'agent'), workspace, startupDirectory, codex: '/does/not/matter', pollMs: 10,
-      signal: stop.signal, log: () => {} }), /mode 0600/);
+    await writeFile(join(root, 'config.json'), JSON.stringify({ version: 1, appServerArgs: [], env: {} }));
+    await symlink(join(root, 'config.json'), configPath);
+    await assert.rejects(startLauncher({ agentHome: join(root, 'agent'), workspace, sharedDirectory, codex: '/does/not/matter', pollMs: 10,
+      signal: stop.signal, log: () => {} }), { code: 'ELOOP' });
     const existingHome = join(root, 'agent', '.codex');
     await rm(existingHome);
     await mkdir(existingHome);
     await writeFile(join(existingHome, 'config.toml'), 'existing configuration');
-    await assert.rejects(startLauncher({ agentHome: join(root, 'agent'), workspace, startupDirectory,
+    await assert.rejects(startLauncher({ agentHome: join(root, 'agent'), workspace, sharedDirectory,
       signal: stop.signal, log: () => {} }), /existing configuration/);
     assert.equal(await readFile(join(existingHome, 'config.toml'), 'utf8'), 'existing configuration');
     assert.throws(() => parseConfig(JSON.stringify({ version: 1,
@@ -204,10 +211,10 @@ test('rejects an insecure config file and remote listener overrides', async () =
   }
 });
 
-test('starts the npm Codex entrypoint when workload PATH cannot find Node', async () => {
+test('keeps the image PATH ahead of the Harness Node fallback', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-launcher-path-'));
   const workspace = join(root, 'workspace');
-  const startupDirectory = join(root, 'startup');
+  const sharedDirectory = join(root, 'shared');
   const report = join(root, 'report.json');
   const fakeCodex = join(root, 'codex.mjs');
   const originalPath = process.env.PATH;
@@ -215,18 +222,18 @@ test('starts the npm Codex entrypoint when workload PATH cannot find Node', asyn
   let launched;
   try {
     await mkdir(workspace);
-    await mkdir(startupDirectory);
+    await mkdir(join(sharedDirectory, 'runtime'), { recursive: true });
     await writeFile(fakeCodex, `#!/usr/bin/env node
 import { writeFileSync } from 'node:fs';
 writeFileSync(${JSON.stringify(report)}, JSON.stringify({ path: process.env.PATH }));
 process.on('SIGTERM', () => process.exit(0));
 setInterval(() => {}, 1000);
 `, { mode: 0o755 });
-    await writeFile(join(startupDirectory, 'config.json'), JSON.stringify({ version: 1, appServerArgs: [], env: {} }), { mode: 0o600 });
+    await writeFile(join(sharedDirectory, 'runtime', 'config.json'), JSON.stringify({ version: 1, appServerArgs: [], env: {} }), { mode: 0o600 });
     process.env.PATH = '/opt/project-tools/without-node';
-    launched = startLauncher({ agentHome: join(root, 'agent'), workspace, startupDirectory, codex: fakeCodex, signal: stop.signal, log: () => {} });
+    launched = startLauncher({ agentHome: join(root, 'agent'), workspace, sharedDirectory, codex: fakeCodex, signal: stop.signal, log: () => {} });
     await until(async () => (await stat(report).catch(() => null)) !== null);
-    assert.equal(JSON.parse(await readFile(report, 'utf8')).path, `${dirname(process.execPath)}:/opt/project-tools/without-node`);
+    assert.equal(JSON.parse(await readFile(report, 'utf8')).path, `${join(sharedDirectory, 'tools/current/bin')}:/opt/project-tools/without-node:${dirname(process.execPath)}`);
     stop.abort();
     assert.equal(await launched, 0);
   } finally {
@@ -240,17 +247,17 @@ setInterval(() => {}, 1000);
 test('unexpected Codex exit is reported as launcher failure', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-launcher-'));
   const workspace = join(root, 'workspace');
-  const startupDirectory = join(root, 'startup');
+  const sharedDirectory = join(root, 'shared');
   await mkdir(workspace);
   const fakeCodex = join(workspace, 'fake-codex.mjs');
   try {
     await writeFile(fakeCodex, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
-    const configDir = startupDirectory;
+    const configDir = join(sharedDirectory, 'runtime');
     await mkdir(configDir, { recursive: true });
     await writeFile(join(configDir, 'config.json'), JSON.stringify({ version: 1,
       appServerArgs: [], env: {} }), { mode: 0o600 });
     const logs = [];
-    assert.equal(await startLauncher({ agentHome: join(root, 'agent'), workspace, startupDirectory, codex: fakeCodex, pollMs: 10,
+    assert.equal(await startLauncher({ agentHome: join(root, 'agent'), workspace, sharedDirectory, codex: fakeCodex, pollMs: 10,
       signal: new AbortController().signal, log: message => logs.push(message) }), 1);
     assert.ok(logs.some(message => message.includes('exited (code 0')));
   } finally {

@@ -1,39 +1,20 @@
-import { readFile } from 'node:fs/promises';
-import { gzipSync } from 'node:zlib';
-import { HttpError } from '../../util/errors.js';
+import type { CellboxTemplateRevision } from '../../packages/sandbox/src/providers/cellbox/client.js';
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-/** No downloads: the source or user's command supplies Node.js, Codex and project tools. */
-export async function prepareImageRequest(url: string, userCommand?: string) {
-  const sources = [
-    ['deploy/box-wrap/profile-loader.sh', '/etc/profile.d/cocell-tools.sh'],
-    ['deploy/box-wrap/tool-path.sh', '/opt/product/cocell/tool-path.sh'],
-    ['deploy/box-wrap/login-path.mjs', '/opt/product/cocell/login-path.mjs'],
-    ['deploy/box-wrap/acp/host.mjs', '/opt/product/cocell/acp/host.mjs'],
-    ['deploy/box-wrap/acp/server.mjs', '/opt/product/cocell/acp/server.mjs'],
-    ['deploy/box-wrap/acp/questions.mjs', '/opt/product/cocell/acp/questions.mjs'],
-    ['deploy/box-wrap/tools/cocell-proxy', '/opt/cellbox/tools/cocell-proxy'],
-    ['deploy/box-wrap/oss-archive-restore.mjs', '/opt/product/cocell/oss-archive-restore.mjs'],
-    ['deploy/box-wrap/tools/cocell-archive-restore', '/opt/cellbox/tools/cocell-archive-restore'],
-  ];
-  const files = await Promise.all(sources.map(async ([source, path]) => ({ path,
-    content: await readFile(new URL(`../../${source}`, import.meta.url), 'utf8') })));
-  const payload = gzipSync(JSON.stringify(files)).toString('base64');
-  const wrapperRoot = '/var/lib/cellbox/shared/tool-wrap/current/deploy/box-wrap/';
-  const proxies = `/usr/local/bin/node -e ${quote(`const fs=require('node:fs'),path=require('node:path'),z=require('node:zlib');for(const f of JSON.parse(z.gunzipSync(Buffer.from('${payload}','base64')))){fs.mkdirSync(path.dirname(f.path),{recursive:true});fs.writeFileSync(f.path,f.content,{mode:0o755});}for(const name of ['protected-tool','tool-client']){const link='/opt/product/cocell/'+name+'.mjs';try{fs.unlinkSync(link);}catch(e){if(e.code!=='ENOENT')throw e;}fs.symlinkSync('${wrapperRoot}'+name+'.mjs',link);}`)}
-/usr/local/bin/node /opt/product/cocell/login-path.mjs
-mkdir -p /opt/cellbox/debug-bin
-printf '#!/bin/sh\nexec /usr/local/bin/node /opt/product/cocell/tool-client.mjs --dynamic \"$@\"\n' > /usr/local/bin/cocell
-chmod 0755 /usr/local/bin/cocell
-/usr/local/bin/node -e 'require("node:fs").writeFileSync("/opt/product/cocell/proxy-tool-ids.json",JSON.stringify(["cocell_tool"]))'`;
-  const launcher = await readFile(new URL('../../deploy/box-wrap/launcher.mjs', import.meta.url), 'utf8');
-  const install = `/usr/local/bin/node -e ${quote(`const fs=require('node:fs');fs.mkdirSync('/opt/product/cocell',{recursive:true});fs.writeFileSync('/opt/product/cocell/launcher.mjs',Buffer.from('${Buffer.from(launcher).toString('base64')}','base64'),{mode:0o755});fs.chmodSync('/opt/product/cocell/launcher.mjs',0o755);`)}
-test -x /usr/local/bin/codex
-/usr/local/bin/codex --version
-/usr/local/bin/node --check /opt/product/cocell/launcher.mjs`;
-  // Run the user script in its own shell so `exit` cannot bypass platform installation.
-  const buildCommand = `set -eu\n${userCommand ? `/bin/sh -ec ${quote(userCommand)}\n` : ''}${proxies}\n${install}`;
-  if (Buffer.byteLength(buildCommand) > 65536) throw new HttpError(400, '构建命令加上 CoCell 启动器后超过 64 KiB，请缩短命令');
-  return { url, platform: 'linux/amd64' as const, buildCommand,
-    runCommand: `docker run -w /home/agent/workspace --entrypoint /usr/local/bin/node ${quote(url)} /opt/product/cocell/launcher.mjs` };
+const entry = 'docker run -w /home/agent/workspace --entrypoint /opt/cellbox/bin/cellbox-container-agent';
+
+export function prepareImageRequest(url: string) {
+  return {
+    url,
+    platform: 'linux/amd64' as const,
+    runCommand: `${entry} ${quote(url)} mounted-workload`,
+  };
+}
+
+export function isMountedImageRevision(revision: CellboxTemplateRevision, profileId: string) {
+  const { baseImage, image, resolvedBaseImage, runCommand, buildCommand } = revision;
+  if (revision.profileId !== profileId || buildCommand || image !== resolvedBaseImage ||
+      !/^[^\s@]+@sha256:[a-f0-9]{64}$/.test(image)) return false;
+  // CoCell quotes image arguments. The deployment CLI omits quotes for simple digest references.
+  return runCommand === prepareImageRequest(baseImage).runCommand || runCommand === `${entry} ${baseImage} mounted-workload`;
 }

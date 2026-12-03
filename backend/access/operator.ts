@@ -184,7 +184,7 @@ export function installOperatorAccess(app: Hono, options: OperatorAccessOptions)
     const path = new URL(c.req.url).pathname;
     // Sandbox wrappers call these endpoints through the Kubernetes service host.
     // Runtime routes validate Box identity and project tool grants themselves.
-    if (c.req.method === 'POST' && path === '/api/tool-runtime/authorize') return next();
+    if (c.req.method === 'POST' && (path === '/api/tool-runtime/authorize' || path === '/api/tool-runtime/catalog')) return next();
     const requestHost = (c.req.header('host') ?? new URL(c.req.url).host).toLowerCase();
     if (requestHost !== host) {
       let target = resolvePreviewHost?.(requestHost);

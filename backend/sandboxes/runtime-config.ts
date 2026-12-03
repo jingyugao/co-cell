@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SandboxExtension, SandboxLifecycleContext } from '@co-cell/sandbox';
-import { CellboxError, type CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
+import type { CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import type { SecretService } from '../secrets/service.js';
 import type { ToolHomeRuntimeConfig } from '../../protocol/secret-types.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
@@ -50,9 +50,15 @@ export class SandboxRuntimeConfig {
           ? context.resourceKey.slice(8) : (await this.options.secrets?.repository.runtime(id))?.projectId);
         if (projectId) {
           const box = await this.options.provider.client.getBox(id,context.signal);
-          if (box.phase === 'running' || box.phase === 'staged') await this.options.agentRuntime.apply(
-            context.sandbox ?? await this.options.provider.connectForSetup(id),projectId,
-            Boolean(this.options.sharedDataRoot && box.capabilities.sharedDirectory),false,context.signal ?? AbortSignal.timeout(60_000));
+          if (box.phase === 'running' || box.phase === 'staged') {
+            const handle = context.sandbox ?? await this.options.provider.connectForSetup(id);
+            const signal = context.signal ?? AbortSignal.timeout(60_000);
+            if (context.action === 'create') {
+              const result = await handle.commands.run('node --version', { user: 'agent', timeoutMs: 5000, signal });
+              if (result.exitCode !== 0) throw new Error('Sandbox 镜像必须提供可在 PATH 上运行的 Node.js');
+            }
+            await this.options.agentRuntime.apply(handle, projectId, false, signal);
+          }
         }
       }
       if (context.action === 'destroy' && context.sandboxId) {
@@ -107,13 +113,7 @@ export class SandboxRuntimeConfig {
         && (context.action === 'create' || box.phase === 'staged' && ['activate', 'restore'].includes(context.action))) {
       const revision = await selectHarness(this.options.sharedDataRoot, boxId, undefined, true);
       // Ordinary creates are already running; staged restores start their selected release on activate.
-      if (revision && box.phase === 'running') {
-        try { await this.options.provider.client.updateWorkload(boxId, revision); }
-        catch (error) {
-          // Prepared images with an older Guest can still start their image-provided command.
-          if (!(error instanceof CellboxError) || error.code !== 'UNSUPPORTED_CAPABILITY') throw error;
-        }
-      }
+      if (box.phase === 'running') await this.options.provider.client.updateWorkload(boxId, revision, signal);
     }
     if (!box.capabilities.protectedTools) return;
     if (box.phase !== 'running' && box.phase !== 'staged') throw new Error(`Cannot configure Cellbox in phase ${box.phase}`);
@@ -150,7 +150,8 @@ export class SandboxRuntimeConfig {
           await this.options.secrets.registerRuntime(boxId, projectId, revision);
           assertActive(signal);
         }
-        const config: ToolHomeRuntimeConfig = { mode: 'home', boxId, url: this.options.toolBrokerUrl };
+        const catalogToken = this.options.secrets.runtimeCatalogToken(boxId);
+        const config: ToolHomeRuntimeConfig = { mode: 'home', boxId, url: this.options.toolBrokerUrl, catalogToken };
         slots = { cocell_tool_runtime: Buffer.from(JSON.stringify(config)) };
         // Publish durable source state even when the historical delivery digest
         // matches. The guest reloads this file after execution replacement.

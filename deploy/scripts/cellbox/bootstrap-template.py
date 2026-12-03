@@ -100,12 +100,9 @@ def main() -> int:
             raise RuntimeError("Configured CELLBOX_PROFILE is not available in Cellbox")
 
         capabilities = next(p for p in profiles if p.get("id") == profile).get("capabilities", {})
-        if capabilities.get("mountedReleaseTools"):
-            run_command = f"docker run -w /home/agent/workspace --entrypoint /opt/cellbox/bin/cellbox-container-agent {shlex.quote(image)} mounted-workload"
-        elif os.environ.get("COCELL_MOUNTED_BASE_IMAGE"):
-            raise RuntimeError("Configured profile must support mountedReleaseTools before importing a bare base image")
-        else:
-            run_command = f"docker run --entrypoint /usr/local/bin/node {shlex.quote(image)} /opt/product/cocell/launcher.mjs"
+        if not all(capabilities.get(name) for name in ("mountedGuest", "mountedWorkloadSetup", "mountedReleaseTools", "mountedDebugHome")):
+            raise RuntimeError("Configured profile must support mounted Guest, workload setup, release tools and credential HOME")
+        run_command = f"docker run -w /home/agent/workspace --entrypoint /opt/cellbox/bin/cellbox-container-agent {shlex.quote(image)} mounted-workload"
 
         if create:
             # This POST is deliberately submitted once. An interrupted response is an unknown outcome;

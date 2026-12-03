@@ -59,7 +59,7 @@ test('native observer seeds history, emits only new deltas, and releases its lea
     async close() { closes++; },
   } as unknown as AppServerReader;
   const runtime = new ContainerCodexRuntime({
-    paths: { root: '/workspace/.cocell', runtime: '/workspace/.cocell/runtime', codexHome: '/workspace/.codex', node: '/usr/bin/node' },
+    paths: { root: '/workspace/.cocell', node: '/usr/bin/node' },
     prepareRemote: async () => false,
     sandboxes: {} as any,
     provider: {} as any,

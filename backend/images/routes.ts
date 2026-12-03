@@ -7,7 +7,6 @@ import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/clien
 const auth = z.object({ username: z.string().min(1).max(1024), password: z.string().min(1).max(8192) }).strict();
 const text = (max: number) => z.string().trim().min(1).max(max);
 const repositorySchema = z.object({ name: text(100), category: text(100), repository: text(2048),
-  buildCommand: z.string().refine(value => !value.includes('\0') && Buffer.byteLength(value) <= 65536, '构建命令最多 64 KiB，不能包含 NUL').optional(),
   registryAuthRequired: z.boolean().optional() }).strict();
 const tag = text(128).regex(/^[\w][\w.-]{0,127}$/, '无效的上游 Tag');
 

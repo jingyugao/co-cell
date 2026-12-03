@@ -1,7 +1,7 @@
 import type { DynamicToolExecution } from './tool-types.js';
 export type ProxyTool = string;
-/** Stable across resume; carries no credential content or authentication token. */
-export interface ToolHomeRuntimeConfig { mode: 'home'; boxId: string; url: string }
+/** Stored in the Guest's private credential slot and stable across resume. */
+export interface ToolHomeRuntimeConfig { mode: 'home'; boxId: string; url: string; catalogToken?: string }
 /** Generic tools use their native HOME defaults when no path override is configured. */
 export interface ToolAuthorization {
   tool: ProxyTool; args: string[]; home: string; path?: string; execution: DynamicToolExecution;

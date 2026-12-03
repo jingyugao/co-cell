@@ -1,10 +1,4 @@
 {
-  "codexVersion": "0.170.0",
-  "codex": {
-    "file": "codex.tgz",
-    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.170.0.tgz",
-    "integrity": "sha512-dwoughgqjiik++CFaNkjQ5y6pJO6LUzu5P1z8Hy4LUeJ+aIYcX/QO1P5rOQnHmBG4agOM7Y+hc4LtVo/a4GFiw=="
-  },
   "codexLinuxX64": {
     "file": "codex-linux-x64.tgz",
     "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz",
@@ -19,12 +13,5 @@
     "file": "claude-agent-acp-linux-x64.tar.gz",
     "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.0/claude-agent-acp-linux-x64.tar.gz",
     "sha256": "fb4b81b5aa630a917b6b0ad602dccf21a71ea88e3f59d7737da0acf7e11578ca"
-  },
-  "resticVersion": "0.18.1",
-  "restic": {
-    "file": "restic",
-    "url": "https://github.com/restic/restic/releases/download/v0.18.1/restic_0.18.1_linux_amd64.bz2",
-    "sha256": "01143daba61a1dc8afb0cb3d03ba83e6b118f55b6b146b27473a09efc3df13d6"
-  },
-  "systemPackages": ["bzip2", "ca-certificates", "curl", "git", "openssh-client"]
+  }
 }

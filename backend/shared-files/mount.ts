@@ -6,7 +6,7 @@ import { loadAgentDocs } from './agent-docs.js';
 
 /** Publish once on service startup; Sandboxes read the directory directly. */
 export async function publishSharedDirectory(root: string, legacyRoot: string,
-  config: { version: number; appServerArgs: string[]; env: Record<string, string> }) {
+  config: { version: number; appServerArgs: string[]; env: Record<string, string> }, apiProxyOrigin: string) {
   await mkdir(root, { recursive: true, mode: 0o755 });
   await mkdir(join(root, 'docs'), { recursive: true, mode: 0o755 });
   await mkdir(join(root, 'runtime'), { recursive: true, mode: 0o755 });
@@ -31,17 +31,21 @@ export async function publishSharedDirectory(root: string, legacyRoot: string,
     }
     await writeFile(marker, '', { mode: 0o644 });
   }
-  const destination = join(root, 'runtime', 'config.json');
   await writeFile(join(root, 'AGENTS.md'), '', { flag: 'wx', mode: 0o644 }).catch(error => {
     if (error.code !== 'EEXIST') throw error;
   });
   const bytes = JSON.stringify(config);
   if (Buffer.byteLength(bytes) > 64 * 1024) throw new Error('Shared startup config exceeds 64 KiB');
+  await publishRuntimeFile(join(root, 'runtime', 'config.json'), bytes);
+  await publishRuntimeFile(join(root, 'runtime', 'api-proxy-origin'), apiProxyOrigin + '\n');
+}
+
+async function publishRuntimeFile(destination: string, bytes: string) {
   if (await readFile(destination, 'utf8').catch(error => {
     if (error.code === 'ENOENT') return null;
     throw error;
   }) === bytes) return;
-  const temp = join(root, 'runtime', `.config-${randomUUID()}.tmp`);
+  const temp = destination + '.' + randomUUID();
   try {
     await writeFile(temp, bytes, { flag: 'wx', mode: 0o644 });
     await chmod(temp, 0o644);

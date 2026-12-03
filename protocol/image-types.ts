@@ -74,7 +74,6 @@ export interface AddImageRepositoryInput {
   name: string;
   category: string;
   repository: string;
-  buildCommand?: string;
   registryAuthRequired?: boolean;
 }
 export interface RegistryTagsPage { tags: string[]; next?: string }

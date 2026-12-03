@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, cp, copyFile, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, copyFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 assert(process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux', 'Only deploy on a disposable GitHub Linux runner');
@@ -19,12 +19,25 @@ assert(cellbox && process.env.RUNNER_TEMP && process.env.CELLBOX_RUNSC_PATH && p
   'The Cellbox runtime paths must be exported by setup-k3s.sh');
 const work = join(process.env.RUNNER_TEMP, 'cocell-ci');
 await mkdir(work, { recursive: true, mode: 0o700 });
+const sharedDirectory = { enabled: true, hostPath: `/var/lib/cocell-ci-shared-${process.env.GITHUB_RUN_ID}`, nodeName };
+const mountsFile = join(work, 'mounts.json');
+await writeFile(mountsFile, JSON.stringify({ sharedDirectory }));
+exec('sudo', ['install', '-d', '-m', '755', '-o', '1000', '-g', '1000', sharedDirectory.hostPath, join(sharedDirectory.hostPath, 'runtime')]);
+exec('sudo', ['install', '-d', '-m', '700', '-o', '1000', '-g', '1000', join(sharedDirectory.hostPath, 'runtime/debug-homes')]);
+const harness = 'deploy/scripts/cellbox/harness_release.py';
+const bundle = join(work, 'cocell-harness.tar.gz');
+exec('uv', ['run', '--no-project', 'python', harness, 'prepare'], { stdio: 'inherit' });
+const harnessDigest = exec('uv', ['run', '--no-project', 'python', harness, 'pack', '--output', bundle]).trim();
+assert(/^[a-f0-9]{64}$/.test(harnessDigest), 'Harness build did not produce a digest');
+const uv = exec('which', ['uv']).trim();
+exec('sudo', [uv, 'run', '--no-project', 'python', harness, 'publish', bundle, '--sha256', harnessDigest,
+  '--shared-root', sharedDirectory.hostPath], { stdio: 'inherit' });
 const credentials = { token: randomBytes(32).toString('hex'), masterKey: randomBytes(32).toString('base64'),
   databasePassword: randomBytes(24).toString('hex'), storagePassword: randomBytes(24).toString('hex') };
 for (const value of Object.values(credentials)) console.log('::add-mask::' + value);
 await writeFile(join(work, 'credentials.json'), JSON.stringify(credentials), { mode: 0o600 });
 
-// The disposable node and BuildKit use a per-run HTTP registry. Docker pushes
+// The disposable node and image importer use a per-run HTTP registry. Docker pushes
 // through localhost; the server and containerd reach the same host registry by node IP.
 const registryName = `cocell-ci-registry-${process.env.GITHUB_RUN_ID}`;
 exec('docker', ['run', '-d', '--name', registryName, '--network', 'host', '--restart', 'no', 'registry:2']);
@@ -41,13 +54,7 @@ const build = args => exec('docker', ['build', ...args], { stdio: 'inherit' });
 build(['-f', 'deploy/web/Dockerfile', '-t', images.web, '.']);
 build(['-f', join(cellbox, 'images/cellbox-server.Dockerfile'), '-t', images.server, join(cellbox, 'dist/release')]);
 const sandboxContext = join(work, 'sandbox'); await mkdir(sandboxContext);
-await copyFile(join(cellbox, 'dist/release/cellbox-container-agent'), join(sandboxContext, 'cellbox-container-agent'));
-await copyFile('deploy/box-wrap/launcher.mjs', join(sandboxContext, 'launcher.mjs'));
-await cp('deploy/box-wrap/acp', join(sandboxContext, 'acp'), { recursive: true });
-await copyFile('deploy/box-wrap/install-retain-hooks.mjs', join(sandboxContext, 'install-retain-hooks.mjs'));
-await copyFile('deploy/box-wrap/runtime-packages.json', join(sandboxContext, 'runtime-packages.json'));
-const codexVersion = JSON.parse(await readFile('package.json', 'utf8')).dependencies['@openai/codex'];
-build(['-f', join(process.cwd(), 'deploy/ci/Sandbox.Dockerfile'), '--build-arg', `CODEX_VERSION=${codexVersion}`, '-t', images.sandbox, sandboxContext]);
+build(['-f', join(process.cwd(), 'deploy/ci/UserImage.Dockerfile'), '-t', images.sandbox, sandboxContext]);
 const localSandboxImage = `localhost:5000/cocell-ci/sandbox:${suffix}`;
 exec('docker', ['tag', images.sandbox, localSandboxImage]);
 exec('docker', ['push', localSandboxImage], { stdio: 'inherit' });
@@ -112,18 +119,22 @@ const cellboxValues = { server: { image: images.server, imagePullPolicy: 'Never'
   storage: { hostPath: `/var/lib/cellbox-data-${process.env.GITHUB_RUN_ID}` },
   api: { replicas: 1, namespace, config: { clientId: 'cocell-ci', startupTimeoutSeconds: 180, dataDir: '/var/lib/cellbox-data',
   profiles: [{ id: 'cocell-ci', provider: 'resumable-k8s-pod', image: sandboxImage, namespace, nodeName, cpu: 1, memoryMiB: 1024,
-    guest: { workspace: '/home/agent/workspace', agent: { uid: 11000, gid: 11000 }, debug: { uid: 11001, gid: 11001 },
-      command: ['/usr/local/bin/node', '/opt/product/cocell/launcher.mjs'], env: {}, tools: [] } }] } },
+    clients: ['cocell-ci'] }] } },
   controller: { criDirectory: '/run/k3s/containerd', criSocket: '/run/k3s/containerd/containerd.sock',
     runsc: process.env.CELLBOX_RUNSC_PATH, shim: process.env.CELLBOX_SHIM_PATH },
-  buildkit: { enabled: true, repository: `${nodeIP}:5000/cocell-ci/template`, registryHost: `${nodeIP}:5000`, registryHTTP: true },
+  buildkit: { enabled: false, registryHost: `${nodeIP}:5000`, registryHTTP: true },
   objectStorage: { endpoint: `http://minio.${namespace}.svc.cluster.local:9000`, bucket: 'cocell-ci', credentialsSecret: 'ci-storage' },
 };
+const profile = JSON.parse(exec('uv', ['run', '--no-project', 'python', 'deploy/scripts/cellbox/patch-cocell-profile.py',
+  'cocell-ci', sandboxImage, 'deploy/box-wrap/profile.sample.json'], {
+  input: JSON.stringify(cellboxValues), env: { ...process.env, COCELL_MOUNTS_CONFIG: mountsFile },
+}));
+cellboxValues.api.config = profile.api.config;
 const webValues = { image: { repository: 'docker.io/cocell-ci/web', tag: suffix, pullPolicy: 'Never' }, existingSecret: 'co-cell-runtime',
   cellbox: { apiUrl: `http://cellbox-api.${namespace}.svc.cluster.local:8090`, clientId: 'cocell-ci', profile: 'cocell-ci' },
   publicUrl: 'http://127.0.0.1:3001', config: { codexModel: process.env.COCELL_E2E_MODEL, openaiBaseUrl: process.env.OPENAI_BASE_URL ?? '',
     codexModelMetadata: JSON.parse(process.env.CODEX_MODEL_METADATA_JSON || '{}') },
-  persistence: { size: '1Gi' },
+  persistence: { size: '1Gi' }, sharedDirectory,
 };
 const checkDirectory = await mkdtemp(join(cellbox, '.cocell-config-check-'));
 try {
@@ -134,10 +145,10 @@ try {
 const cellboxValuesFile = join(work, 'cellbox-values.json'); await writeFile(cellboxValuesFile, JSON.stringify(cellboxValues), { mode: 0o600 });
 exec('helm', ['upgrade', '--install', 'cellbox', join(cellbox, 'charts/cellbox'), '--kube-context', context,
   '-n', namespace, '-f', cellboxValuesFile, '--wait', '--timeout', '5m'], { stdio: 'inherit' });
-const bootstrapOutput = exec('python3', ['deploy/scripts/cellbox/bootstrap-template.py', sandboxImage], { env: {
+const bootstrapOutput = exec('uv', ['run', '--no-project', 'python', 'deploy/scripts/cellbox/bootstrap-template.py', sandboxImage], { env: {
   ...process.env, COCELL_KUBE_CONTEXT: context, COCELL_CELLBOX_NAMESPACE: namespace, CELLBOX_PROFILE: 'cocell-ci',
   CELLBOX_CLIENT_ID: 'cocell-ci', COCELL_CELLBOX_CREATE_TEMPLATE: '1', COCELL_CELLBOX_TEMPLATE_NAME: `cocell-ci-${suffix}`,
-  COCELL_SANDBOX_IMAGE_TAG: `ci-${suffix}`,
+  COCELL_SANDBOX_IMAGE_TAG: `v0.0.${process.env.GITHUB_RUN_ID}`,
 } });
 const revisionId = /^CELLBOX_REVISION_ID=(.+)$/m.exec(bootstrapOutput)?.[1];
 assert(revisionId, 'Template build did not produce a revision selector');
@@ -152,4 +163,4 @@ await mkdir('tmp/integration/ci', { recursive: true });
 await writeFile('tmp/integration/ci/deployment.json', JSON.stringify({ commit: exec('git', ['rev-parse', 'HEAD']).trim(),
   cellboxCommit: exec('git', ['-C', cellbox, 'rev-parse', 'HEAD']).trim(), minioCommit, nodeName, images, sandboxImage,
   runtimeVersion: exec(process.env.CELLBOX_RUNSC_PATH, ['--version']).trim(),
-  ...(templateId ? { templateId } : {}), revisionId }, null, 2));
+  ...(templateId ? { templateId } : {}), revisionId, harnessDigest }, null, 2));

@@ -16,6 +16,14 @@ SPEC.loader.exec_module(bootstrap)
 
 
 IMAGE = "registry.example/cocell@sha256:" + "a" * 64
+PROFILE = {
+    "id": "profile-small",
+    "capabilities": {"mountedGuest": True, "mountedWorkloadSetup": True, "mountedReleaseTools": True, "mountedDebugHome": True},
+}
+MOUNTED_GUEST_COMMAND = (
+    "docker run -w /home/agent/workspace "
+    f"--entrypoint /opt/cellbox/bin/cellbox-container-agent {IMAGE} mounted-workload"
+)
 
 
 class BootstrapTemplateTests(unittest.TestCase):
@@ -56,7 +64,7 @@ class BootstrapTemplateTests(unittest.TestCase):
             def request(_base, path, _client, method="GET", payload=None):
                 calls.append((path, method, payload))
                 if path == "/v1/profiles":
-                    return 200, [{"id": "profile-small"}]
+                    return 200, [PROFILE]
                 if path == "/v1/templates/template-system":
                     return 200, {"id": "template-system"}
                 if path == "/v1/templates/template-system/revisions" and method == "POST":
@@ -77,7 +85,7 @@ class BootstrapTemplateTests(unittest.TestCase):
                 "baseImage": IMAGE,
                 "profileId": "profile-small",
                 "warmSlots": 1,
-                "runCommand": f"docker run --entrypoint /usr/local/bin/node {IMAGE} /opt/product/cocell/launcher.mjs",
+                "runCommand": MOUNTED_GUEST_COMMAND,
             })
             self.assertTrue(selector.is_file())
             self.assertEqual(json.loads(selector.read_text()), {
@@ -96,7 +104,7 @@ class BootstrapTemplateTests(unittest.TestCase):
             def request(_base, path, _client, method="GET", payload=None):
                 calls.append((path, method, payload))
                 if path == "/v1/profiles":
-                    return 200, [{"id": "profile-small"}]
+                    return 200, [PROFILE]
                 if path == "/v1/templates/template-system":
                     return 200, {"id": "template-system"}
                 if path == "/v1/templates/template-system/revisions" and method == "POST":
@@ -116,13 +124,12 @@ class BootstrapTemplateTests(unittest.TestCase):
     def test_new_template_uses_same_default_and_revision_warm_slots(self):
         os.environ["CELLBOX_TEMPLATE_ID"] = ""
         os.environ["COCELL_CELLBOX_CREATE_TEMPLATE"] = "1"
-        os.environ["COCELL_MOUNTED_BASE_IMAGE"] = IMAGE
         calls = []
 
         def request(_base, path, _client, method="GET", payload=None):
             calls.append((path, method, payload))
             if path == "/v1/profiles":
-                return 200, [{"id": "profile-small", "capabilities": {"mountedReleaseTools": True}}]
+                return 200, [PROFILE]
             if path == "/v1/templates" and method == "POST":
                 return 201, {"id": "template-created"}
             if path == "/v1/templates/template-created/revisions" and method == "POST":
@@ -139,8 +146,7 @@ class BootstrapTemplateTests(unittest.TestCase):
         revision_posts = [call for call in calls if call[0] == "/v1/templates/template-created/revisions"]
         self.assertEqual(template_posts[0][2]["defaultWarmSlots"], 1)
         self.assertEqual(revision_posts[0][2]["warmSlots"], 1)
-        self.assertEqual(revision_posts[0][2]["runCommand"],
-                         f"docker run -w /home/agent/workspace --entrypoint /opt/cellbox/bin/cellbox-container-agent {IMAGE} mounted-workload")
+        self.assertEqual(revision_posts[0][2]["runCommand"], MOUNTED_GUEST_COMMAND)
 
     def test_explicit_zero_disables_warm_slots_for_new_template_and_revision(self):
         os.environ["CELLBOX_TEMPLATE_ID"] = ""
@@ -149,7 +155,7 @@ class BootstrapTemplateTests(unittest.TestCase):
 
         def request(_base, path, _client, method="GET", payload=None):
             if path == "/v1/profiles":
-                return 200, [{"id": "profile-small"}]
+                return 200, [PROFILE]
             if path == "/v1/templates" and method == "POST":
                 self.assertEqual(payload["defaultWarmSlots"], 0)
                 return 201, {"id": "template-created"}

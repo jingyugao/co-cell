@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-test('CoCell profile enables automatic import trust and migrates native tools to one dispatcher', async () => {
+test('CoCell profile mounts the Guest and admits only Harness entrypoints for source images', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-auto-trust-'));
   try {
     const mounts = join(root, 'mounts.json');
@@ -29,6 +29,9 @@ test('CoCell profile enables automatic import trust and migrates native tools to
       env: { ...process.env, COCELL_MOUNTS_CONFIG: mounts, COCELL_DEBUG_READ_ONLY_HOST_PATH: '', COCELL_DEBUG_READ_WRITE_HOST_PATH: '', COCELL_DEBUG_HOME_VERSION: '1', COCELL_MOUNTED_BASE_IMAGE: '', ...env } }));
     const patched = update(values), profile = patched.api.config.profiles[0];
     assert.equal(profile.autoTrustImportedImages, true);
+    assert.equal(profile.mountGuest, true);
+    assert.equal(profile.image, image);
+    assert.deepEqual(profile.guest.command, ['/opt/cellbox/bin/cellbox-container-agent', 'mounted-workload']);
     assert.equal(profile.debugReadWriteHostPath, '/operator/shared/runtime/debug-homes');
     assert.deepEqual(patched.api.config.profiles[1], peer);
     const dispatchers = profile.guest.tools.filter(tool => tool.executable === '/opt/cellbox/tools/cocell-proxy');
@@ -38,16 +41,8 @@ test('CoCell profile enables automatic import trust and migrates native tools to
     assert.equal(dispatchers[0].passThroughArgs, true);
     assert.equal(dispatchers[0].workspaceRead, true);
     assert.equal(dispatchers[0].workspaceWrite, false);
-    assert(profile.guest.tools.some(tool => tool.id === 'operator-backup'));
-    assert(profile.guest.tools.some(tool => tool.id === 'cocell_archive_restore'), 'Cellbox archive restore must remain registered');
-    assert(profile.guest.tools.some(tool => tool.id === 'other-archive-tool'), 'unrelated tools must remain registered');
-    assert.equal(profile.guest.tools.some(tool => tool.id === 'cocell_archive_backup'), false,
-      'the removed CoCell backup payload must not remain registered');
+    assert.deepEqual(profile.guest.tools.map(tool => tool.id), ['cocell_archive_restore', 'cocell_tool']);
+    assert.equal(profile.guest.env.CELLBOX_RELEASE_TOOLS, 'cocell_tool,cocell_archive_restore');
     assert.deepEqual(update({ api: { ...values.api, config: patched.api.config } }), {}, 'An identical profile must not trigger another rollout');
-    const imported = update(patched, { COCELL_MOUNTED_BASE_IMAGE: image, COCELL_DEBUG_HOME_VERSION: '' }).api.config.profiles[0];
-    assert.equal(imported.image, profile.image);
-    assert.deepEqual(imported.guest.command, profile.guest.command);
-    assert.equal(imported.debugReadWriteHostPath, profile.debugReadWriteHostPath);
-    assert.equal(imported.guest.env.CELLBOX_RELEASE_TOOLS, 'cocell_tool,cocell_archive_restore');
   } finally { await rm(root, { recursive: true, force: true }); }
 });

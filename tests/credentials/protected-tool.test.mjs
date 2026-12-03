@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { restoreCredentialOwnership, runProtectedTool, ToolAuthorizationError } from '../../deploy/box-wrap/protected-tool.mjs';
 
 const execution = overrides => ({ executable: 'fixture-tool', args: ['--configured'], env: {}, timeoutMs: 2000, ...overrides });
@@ -116,29 +115,24 @@ test('unsupported runtime modes fail before authorization or dynamic execution',
 });
 
 
-test('installed CLI launchers and dynamic wrappers resolve the same current catalog tool', async () => {
+test('CoCell CLI routes native tools and their catalog through the protected Guest command', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-launcher-catalog-'));
   try {
-    const catalog = join(root, 'catalog.json'), allowed = join(root, 'allowed.json'), agent = join(root, 'agent'), client = join(root, 'client.mjs');
-    await writeFile(catalog, JSON.stringify({ tools: [{ name: 'glab' }, { name: 'new-cli' }] }));
-    await writeFile(allowed, JSON.stringify(['cocell_tool']));
+    const agent = join(root, 'agent'), client = join(root, 'client.mjs');
     await writeFile(agent, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)))`, { mode: 0o755 });
-    let source = await readFile(new URL('../../deploy/box-wrap/tool-client.mjs', import.meta.url), 'utf8');
-    source = source.replace('../../util/tool-working-directory.mjs', pathToFileURL(new URL('../../util/tool-working-directory.mjs', import.meta.url).pathname).href)
-      .replaceAll('/var/lib/cellbox/shared/tools/current/catalog.json', catalog)
-      .replaceAll('/opt/product/cocell/proxy-tool-ids.json', allowed)
-      .replaceAll('/opt/cellbox/bin/cellbox-container-agent', agent);
+    const source = (await readFile(new URL('../../deploy/box-wrap/tool-client.mjs', import.meta.url), 'utf8'))
+      .replace('../../util/tool-working-directory.mjs', new URL('../../util/tool-working-directory.mjs', import.meta.url).href)
+      .replace('/opt/cellbox/bin/cellbox-container-agent', agent);
     await writeFile(client, source);
     const invoke = args => spawnSync(process.execPath, [client, ...args], { cwd: root, encoding: 'utf8' });
     for (const [name, args] of [['glab', ['auth', 'status']], ['new-cli', ['--help']]]) {
-      const dynamic = invoke(['--dynamic', name, ...args]);
-      const installed = invoke([`cocell_${name.replaceAll('-', '_')}`, ...args]);
-      assert.equal(dynamic.status, 0, dynamic.stderr); assert.equal(installed.status, 0, installed.stderr);
-      assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(dynamic.stdout));
-      assert.deepEqual(JSON.parse(installed.stdout).slice(0, 3), ['tool', 'cocell_tool', name]);
+      const result = invoke([name, ...args]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).slice(0, 3), ['tool', 'cocell_tool', name]);
     }
-    assert.equal(invoke(['cocell_removed', 'auth', 'status']).status, 2);
-    await writeFile(catalog, JSON.stringify({ tools: [{ name: 'new-cli' }, { name: 'new_cli' }] }));
-    assert.equal(invoke(['cocell_new_cli', '--help']).status, 2, 'ambiguous catalog names must fail closed');
+    const catalog = invoke(['tool', 'list']);
+    assert.equal(catalog.status, 0, catalog.stderr);
+    assert.deepEqual(JSON.parse(catalog.stdout), ['tool', 'cocell_tool', '@catalog']);
+    assert.equal(invoke(['invalid/tool']).status, 2);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -25,6 +25,11 @@ export function installSecretRoutes(app: Hono, secrets: SecretService, projectEx
   app.get('/api/projects/:id/tool-role', async c => c.json(await secrets.roles.state(project(c.req.param('id')))));
   app.put('/api/projects/:id/tool-role', async c => c.json(await secrets.roles.assign(project(c.req.param('id')), assignment.parse(await c.req.json()).roleId)));
   const boxId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,54}$/);
+  app.post('/api/tool-runtime/catalog', async c => {
+    const input = z.object({ boxId }).strict().parse(await c.req.json());
+    const token = c.req.header('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? '';
+    return c.json(await secrets.runtimeToolCatalog(input.boxId, token));
+  });
   app.post('/api/tool-runtime/authorize', async c => {
     const input = z.object({ boxId, tool, args: z.array(z.string().max(8192)).max(32) }).strict().parse(await c.req.json());
     return c.json(await secrets.authorize(input.boxId, input.tool, input.args));

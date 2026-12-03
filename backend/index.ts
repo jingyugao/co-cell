@@ -26,10 +26,10 @@ import { createProjectFileReader } from './workspaces/project-file-reader.js';
 import { DirectModelProvider } from './models/direct-provider.js';
 import { initializeTracing } from './infra/diagnostics/tracing.js';
 import { ImageCatalog } from './images/service.js';
+import { isMountedImageRevision } from './images/build-command.js';
 import { createServer } from 'node:http';
 import { loadEnvFile } from 'node:process';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { Codex, appServerArgs } from '../packages/agentcore/src/index.mjs';
 import { getRequestListener } from '@hono/node-server';
 import { CellboxSandboxProvider } from '../packages/sandbox/src/providers/cellbox/index.js';
@@ -54,7 +54,7 @@ import { SecretService } from './secrets/service.js';
 import { DynamicTools } from './tools/service.js';
 import { SharedFiles } from './shared-files/service.js';
 import { publishSharedDirectory } from './shared-files/mount.js';
-import { publishToolWrappers } from './shared-files/tool-wrappers.js';
+import { requireHarnessRelease } from './shared-files/harness.js';
 import { loadSharedMountConfig } from './shared-files/config.js';
 
 try { loadEnvFile(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
@@ -100,24 +100,29 @@ const cocellPublicUrl = process.env.COCELL_PUBLIC_URL || `http://127.0.0.1:${por
 const appServerArguments=appServerArgs(modelConfig, configOverrides).slice(1);
 const appServerEnv = {...(apiKey ? {CODEX_API_KEY:apiKey} : {}),
   ...(process.env.CODEX_MODEL_METADATA_JSON ? { CODEX_MODEL_METADATA_JSON: process.env.CODEX_MODEL_METADATA_JSON } : {})};
-const sharedDirectory = await loadSharedMountConfig();
-if (!sharedDirectory) throw new Error('CoCell tool wrappers require the shared persistent directory');
-const sharedDataRoot = resolve(sharedDirectory ? '/app/shared' : (process.env.SHARED_DATA_DIRECTORY || 'data'));
+if (!await loadSharedMountConfig()) throw new Error('CoCell requires the shared directory for the mounted Harness');
+const sharedDataRoot = '/app/shared';
+await requireHarnessRelease(sharedDataRoot);
 const webState = createWebStateStore(mysqlUrl);
 const apiResources = webState.apiResources(secretCrypto);
 const resourceProxy = createResourceProxy(apiResources, createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE));
-if (sharedDirectory) {
-  const publish = async () => {
-    await publishSharedDirectory(sharedDataRoot, resolve('data'), { version: 1, appServerArgs: appServerArguments, env: appServerEnv });
-    await publishToolWrappers(sharedDataRoot);
-  };
-  if (coordinator) await coordinator.run('cocell-shared-startup-config', publish);
-  else await publish();
-}
 for(const name of ['CELLBOX_API_URL','CELLBOX_PROFILE','COCELL_ACCESS_TOKEN'])if(!process.env[name])throw new Error(name+' is required for Cellbox Kubernetes mode');
 if(process.env.COCELL_ACCESS_TOKEN!.length<32)throw new Error('COCELL_ACCESS_TOKEN must contain at least 32 bytes');
 const cellboxProvider=new CellboxSandboxProvider({baseUrl:process.env.CELLBOX_API_URL!,clientId:process.env.CELLBOX_CLIENT_ID,profileId:process.env.CELLBOX_PROFILE!,kind:'k8s-resumable',workspace:'/home/agent/workspace',templateId:process.env.CELLBOX_TEMPLATE_ID,revisionId:process.env.CELLBOX_REVISION_ID});
 await cellboxProvider.initialize();
+const boxProfile = (await cellboxProvider.client.listProfiles()).find(profile => profile.id === process.env.CELLBOX_PROFILE);
+if (!boxProfile?.capabilities.mountedGuest || !boxProfile.capabilities.mountedWorkloadSetup ||
+    !boxProfile.capabilities.mountedReleaseTools || !boxProfile.capabilities.mountedDebugHome)
+  throw new Error('Cellbox profile must support mounted Guest, Harness setup and tool credentials');
+const sandboxImageIdentity = await cellboxProvider.currentImageIdentity();
+if (!sandboxImageIdentity.revisionId) throw new Error('Cellbox did not resolve a default image revision');
+const defaultRevision = await cellboxProvider.client.getTemplateRevision(sandboxImageIdentity.revisionId);
+if (defaultRevision.status !== 'active' || !isMountedImageRevision(defaultRevision, boxProfile.id))
+  throw new Error('The default CoCell revision must use an immutable user image with the mounted Guest');
+const publish = () => publishSharedDirectory(sharedDataRoot, resolve('data'),
+  { version: 1, appServerArgs: appServerArguments, env: appServerEnv }, brokerOrigin.origin);
+if (coordinator) await coordinator.run('cocell-shared-startup-config', publish);
+else await publish();
 const agents = new AgentProfiles(sharedDataRoot,coordinator,agentOssPublisher());
 await agents.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
@@ -134,28 +139,27 @@ const applyAgent = async (projectId:string) => {
   const box = await cellboxProvider.client.getBox(project.sandbox.id);
   if (box.phase !== 'running') throw new HttpError(409,'请先恢复项目 Sandbox');
   return agentRuntime.apply(await cellboxProvider.connectForSetup(box.id), projectId,
-    sharedDirectory && box.capabilities.sharedDirectory === true, true, AbortSignal.timeout(60_000), project.workingDirectory);
+    true, AbortSignal.timeout(60_000), project.workingDirectory);
 };
 let manager: SessionManager;
 let closeNativeSandboxConnections = async (_id: string): Promise<void> => {};
 const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator);
-const secrets = new SecretService(webState.secretRepository, tools);
-if (sharedDirectory) await secrets.mountHomes(sharedDataRoot);
+const secrets = new SecretService(webState.secretRepository, tools, process.env.COCELL_ACCESS_TOKEN);
+await secrets.mountHomes(sharedDataRoot);
 const appServerReader: AppServerReader = new AppServerReader(id => cellboxRuntime.appServer(id),
   error => { void runtimeLog.write({ event: 'sandbox.access_release_failed', error }); }, multiApi ? 0 : undefined);
-const cellboxRuntime=new CellboxRuntimeIntegration({agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,appServerArgs:appServerArguments,
+const cellboxRuntime=new CellboxRuntimeIntegration({agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,
   extensions: [{ name: 'native-app-server-connections', pre: async context => {
     if (context.sandboxId && ['pause', 'checkpoint', 'destroy'].includes(context.action))
       await closeNativeSandboxConnections(context.sandboxId);
   } }, appServerReader.extension],
-  env:appServerEnv, sharedDirectory, ...(sharedDirectory ? { sharedDataRoot } : {}),
+  sharedDataRoot,
   secrets, toolBrokerUrl, logger: runtimeLog,
 });
 const provider = cellboxProvider;
 const inventory = new CellboxSandboxInventory(cellboxProvider);
 const sandboxImage = process.env.CELLBOX_PROFILE!;
 const sandboxWorkingDirectory = '/home/agent/workspace';
-const sandboxImageIdentity = await cellboxProvider.currentImageIdentity();
 const appServer = (id: string) => cellboxRuntime.appServer(id);
 const localWorkingDirectory=resolve(process.env.CODEX_WORKSPACE||process.cwd());
 const defaults:Settings={executionMode:'sandbox',workingDirectory:sandboxWorkingDirectory,model:process.env.CODEX_MODEL||DEFAULT_MODEL,modelReasoningEffort:'medium',sandboxMode:'danger-full-access',webSearchMode:'cached',networkAccessEnabled:true};
@@ -195,13 +199,11 @@ const runtime = new ContainerCodexRuntime({ agents:agentRuntime, sandboxes: proj
   hindsightHookConfig: project => retainHooks && project && project.name.trim().toLowerCase() !== 'system' ? retainHooks.config(project.id) : { disabled: true },
   resolveProject: async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
   logger: runtimeLog, baseUrl: process.env.OPENAI_BASE_URL, modelConfig, configOverrides,
-  sharedDataDirectory: pathToFileURL(`${sharedDataRoot}/`),
-  ...(sharedDirectory ? { sharedFilesMounted: (id: string) => cellboxRuntime.usesSharedDirectory(id) } : {}),
   appServer, appServerReader, paths:CELLBOX_PRODUCT_PATHS, prepareRemote:(handle,target,signal,info)=>cellboxRuntime.prepare(handle,target,signal,info),
   upgradeHarness:async (id, revision)=>{
     const applied = await cellboxRuntime.upgradeHarness(id, revision);
     const projectId = await agentRuntime.boundProject(id);
-    if (projectId) await agentRuntime.apply(await cellboxProvider.connectForSetup(id),projectId,true,false,AbortSignal.timeout(60_000));
+    if (projectId) await agentRuntime.apply(await cellboxProvider.connectForSetup(id),projectId,false,AbortSignal.timeout(60_000));
     return applied;
   },
   remoteArchives:cellboxRuntime.remoteArchives,
@@ -283,7 +285,7 @@ const previewSubdomains=process.env.COCELL_PREVIEW_SUBDOMAINS==='1';
 const publicHost=new URL(publicUrl).host;
 const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean);
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
-  inventory, new SharedFiles(sharedDataRoot, sharedDirectory, coordinator), notifications,
+  inventory, new SharedFiles(sharedDataRoot, true, coordinator), notifications,
   { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, workflows, apiResources, agents, applyAgent, projectDefects);
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);

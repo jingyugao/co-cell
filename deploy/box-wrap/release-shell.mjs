@@ -11,8 +11,8 @@ export async function installReleaseShell(home, root) {
   const literal = "'" + root.replaceAll("'", "'\\''") + "'";
   const script = [
     'COCELL_HARNESS_BIN=' + literal + '/bin',
-    'case ":$PATH:" in *":$COCELL_HARNESS_BIN:"*) ;; *) PATH="$COCELL_HARNESS_BIN:' +
-      '$COCELL_HARNESS_BIN/../codex/bin:$COCELL_HARNESS_BIN/../codex/codex-path:$COCELL_HARNESS_BIN/../claude:$PATH";; esac',
+    'case ":$PATH:" in *":$COCELL_HARNESS_BIN:"*) ;; *) PATH="$PATH:$COCELL_HARNESS_BIN:' +
+      '$COCELL_HARNESS_BIN/../codex/bin:$COCELL_HARNESS_BIN/../codex/codex-path:$COCELL_HARNESS_BIN/../claude";; esac',
     'if [ -d /var/lib/cellbox/shared/tools/current/bin ]; then',
     '  case "$PATH" in /var/lib/cellbox/shared/tools/current/bin:*) ;; *) PATH="/var/lib/cellbox/shared/tools/current/bin:$PATH";; esac',
     'fi', 'export PATH COCELL_HARNESS_BIN', '',

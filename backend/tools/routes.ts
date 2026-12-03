@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { TOOL_NAME_PATTERN } from '../../util/tool-secrets.js';
 import { HttpError } from '../../util/errors.js';
+import { MAX_TOOL_PACKAGE_BASE64 } from './packages.js';
 import type { DynamicTools } from './service.js';
 import type { SecretService } from '../secrets/service.js';
 import { MAX_TOOL_TIMEOUT_MS } from '../../util/dynamic-tool-config.mjs';
@@ -42,7 +43,7 @@ export function installToolRoutes(app: Hono, tools: DynamicTools, secrets?: Secr
   });
   app.get('/api/tool-packages', async c => c.json(await tools.packages.list()));
   app.post('/api/tool-packages', async c => {
-    const body = z.object({ files: z.array(z.object({ path: z.string().min(1).max(512), content: z.string().max(45 * 1024 * 1024),
+    const body = z.object({ files: z.array(z.object({ path: z.string().min(1).max(512), content: z.string().max(MAX_TOOL_PACKAGE_BASE64),
       encoding: z.enum(['utf8', 'base64']), executable: z.boolean() }).strict()).min(1).max(128) }).strict().parse(await c.req.json());
     return c.json(await tools.packages.upload(body), 201);
   });

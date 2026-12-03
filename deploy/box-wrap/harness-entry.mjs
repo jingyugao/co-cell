@@ -7,6 +7,9 @@ import { startLauncher } from './launcher.mjs';
 import { startAcpHost } from './acp/host.mjs';
 
 const native = path => fileURLToPath(new URL(path, import.meta.url));
+const release = native('.').replace(/\/$/, '');
+const home = '/home/agent';
+const workspace = '/home/agent/workspace';
 const shutdown = new AbortController();
 process.once('SIGTERM', () => shutdown.abort());
 process.once('SIGINT', () => shutdown.abort());
@@ -14,11 +17,12 @@ process.once('SIGINT', () => shutdown.abort());
 const selected = await readlink('/home/agent/workspace/.cocell/agent-assets').catch(error => {
   if (error.code !== 'ENOENT' && error.code !== 'EINVAL') throw error;
 });
-const assets = selected && /^\/var\/lib\/cellbox\/shared\/agents\/versions\/[0-9a-f]{64}\/assets$/.test(selected)
+const installedAgent = /^\/home\/agent\/workspace\/\.cocell\/agent-versions\/[a-f0-9]{64}\/assets$/;
+const assets = selected && (installedAgent.test(selected) || /^\/var\/lib\/cellbox\/shared\/agents\/versions\/[0-9a-f]{64}\/assets$/.test(selected))
   && (await stat(selected).catch(error => { if (error.code !== 'ENOENT') throw error; }))?.isDirectory()
   ? selected : native('./assets');
-await installReleaseShell('/home/agent', native('.').replace(/\/$/, ''));
-await attachReleaseSkills(assets, '/home/agent');
+await installReleaseShell(home, release);
+await attachReleaseSkills({ release, assets, home, workspace });
 process.exitCode = await startLauncher({
   assets,
   signal: shutdown.signal,

@@ -5,7 +5,8 @@ import { dirname, join, parse, resolve } from 'node:path';
 import type { ToolPackage, ToolPackageInput } from '../../protocol/tool-types.js';
 import { HttpError } from '../../util/errors.js';
 
-export const MAX_TOOL_PACKAGE_BYTES = 32 * 1024 * 1024;
+export const MAX_TOOL_PACKAGE_BYTES = 64 * 1024 * 1024;
+export const MAX_TOOL_PACKAGE_BASE64 = Math.ceil(MAX_TOOL_PACKAGE_BYTES / 3) * 4;
 const metadataFile = '.cocell-package.json';
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 export const packageVersionPattern = /^[a-f0-9]{64}$/;
@@ -115,7 +116,7 @@ export class ToolPackages {
       if (file.encoding === 'base64' && bytes.toString('base64') !== file.content ||
           file.encoding === 'utf8' && bytes.toString('utf8') !== file.content) throw new HttpError(400, '工具包文件编码无效');
       size += bytes.length;
-      if (size > MAX_TOOL_PACKAGE_BYTES) throw new HttpError(413, '工具包最多 32 MiB');
+      if (size > MAX_TOOL_PACKAGE_BYTES) throw new HttpError(413, '工具包最多 64 MiB');
       return { path: file.path, content: bytes.toString('base64'), executable: file.executable };
     }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     const paths = new Set<string>();

@@ -3,7 +3,7 @@ import { CellboxClient, CellboxError } from '../../packages/sandbox/src/provider
 import type { ManagedImage, AddImageRepositoryInput, RegistryAuth, SyncImageVersionInput, ProjectImageSelection, ImageVersionUsage, DefaultImageSelection } from '../../protocol/image-types.js';
 import type { Project } from '../../protocol/types.js';
 import type { ImageCatalogStore, ImageRecord, ImageVersionRecord } from './store.js';
-import { prepareImageRequest } from './build-command.js';
+import { isMountedImageRevision, prepareImageRequest } from './build-command.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import { DockerRegistryClient, normalizeRepository, registryImageReference, type ImageRegistry } from './registry.js';
 import { compareImageVersions } from '../../util/image-versions.js';
@@ -117,9 +117,7 @@ export class ImageCatalog {
           version: revision.version, userVersion: revision.userVersion, source: revision.resolvedBaseImage, image: revision.image,
           status: 'succeeded', createdAt: revision.createdAt,
           deprecatedAt: revision.status === 'retired' ? local?.deprecatedAt ?? revision.updatedAt : undefined,
-          projectReady: Boolean(owner) || selected?.revisionId === revision.id
-            || ((selected?.templateId ?? this.options.defaultTemplateId) === template.id
-              && Boolean(revision.runCommand?.includes('/opt/product/cocell/launcher.mjs'))),
+          projectReady: isMountedImageRevision(revision, this.profileId),
           buildCommand: revision.buildCommand, runCommand: revision.runCommand,
           isDefault: selected?.templateId === template.id && selected.revisionId === revision.id,
         };
@@ -155,7 +153,8 @@ export class ImageCatalog {
         const template = await this.client.getTemplate(selected.templateId);
         all.unshift({ id: `cellbox:${template.id}`, templateId: template.id, name: template.name, category: '系统', origin: 'profile',
           versions: [{ id: revision.id, templateId: template.id, revisionId: revision.id, version: revision.version,
-            source: revision.resolvedBaseImage, image: revision.image, status: 'succeeded', createdAt: revision.createdAt, isDefault: true }] });
+            source: revision.resolvedBaseImage, image: revision.image, status: 'succeeded', createdAt: revision.createdAt, isDefault: true,
+            projectReady: isMountedImageRevision(revision, this.profileId) }] });
       } catch { /* Keep the configured selection visible as unresolved in its consumers. */ }
     }
     return all.map(image => ({ ...image, versions: image.versions.map(version => ({ ...version,
@@ -169,10 +168,9 @@ export class ImageCatalog {
     if ([...this.records.values()].some(image => !image.deletedAt && (image.templateId || image.templateStatus) && image.repository === repository)) throw new HttpError(409, '该镜像仓库已添加，请进入仓库同步版本');
     if ([...this.records.values()].some(image => !image.deletedAt && (image.templateId || image.templateStatus)
       && image.name === input.name.trim() && image.category === input.category.trim())) throw new HttpError(409, '同类型仓库名称已存在');
-    await prepareImageRequest(registryImageReference(repository, 'latest'), input.buildCommand);
     const record: ImageRecord = { id: randomUUID(), name: input.name.trim(), category: input.category.trim(), repository,
       origin: 'managed', versions: [], templateStatus: 'submitting', registryAuthRequired: Boolean(input.registryAuthRequired),
-      ...(input.buildCommand ? { buildCommand: input.buildCommand } : {}) } as ImageRecord;
+    } as ImageRecord;
     await this.save(record);
     try {
       const template = await this.client.createTemplate({ name: record.name, description: `CoCell image repository: ${repository}` });
@@ -202,20 +200,20 @@ export class ImageCatalog {
     await this.loadRecords();
     const stored = this.repository(imageId);
     if (input.registryAuth) throw new HttpError(422, 'UNSUPPORTED: Cellbox template build does not accept per-request registry credentials');
-    if (stored.registryAuthRequired) throw new HttpError(422, 'UNSUPPORTED: 私有仓库构建凭据需配置在 Cellbox 部署侧；当前版本不支持请求级凭据');
+    if (stored.registryAuthRequired) throw new HttpError(422, 'UNSUPPORTED: 私有仓库导入凭据需配置在 Cellbox 部署侧；当前版本不支持请求级凭据');
     const digest = await this.registry.resolveTag(stored.repository!, input.tag);
-    const prepared = await prepareImageRequest(registryImageReference(stored.repository!, digest), stored.buildCommand);
+    const prepared = prepareImageRequest(registryImageReference(stored.repository!, digest));
     const record = structuredClone(stored);
     const version: ImageVersionRecord = { id: randomUUID(), userVersion: input.tag, version: input.tag,
       templateId: stored.templateId, source: registryImageReference(stored.repository!, input.tag), upstreamDigest: digest,
-      status: 'submitting', createdAt: new Date().toISOString(), projectReady: true, buildCommand: stored.buildCommand,
+      status: 'submitting', createdAt: new Date().toISOString(), projectReady: true,
       runCommand: prepared.runCommand };
     record.versions.unshift(version);
     await this.save(record);
     try {
       const operation = await this.client.createTemplateRevision(stored.templateId!, {
         userVersion: input.tag, baseImage: prepared.url, profileId: this.profileId,
-        buildCommand: prepared.buildCommand, runCommand: prepared.runCommand, platform: 'linux/amd64',
+        runCommand: prepared.runCommand, platform: 'linux/amd64',
       });
       version.operationId = operation.id;
       version.status = operation.status === 'succeeded' ? 'running' : statusOf(operation);
@@ -245,6 +243,7 @@ export class ImageCatalog {
     if (version.projectReady === false) throw new HttpError(409, '此 Cellbox revision 尚未配置 CoCell 启动器，不能用于 CoCell 项目');
     const remote = await this.client.getTemplateRevision(version.revisionId);
     if (remote.status !== 'active') throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
+    if (!isMountedImageRevision(remote, this.profileId)) throw new HttpError(409, '请选择使用挂载式 Guest 的基础镜像版本');
     return { imageId: image.id, imageName: image.name, category: image.category, versionId: version.id,
       version: version.version, templateId: remote.templateId, revisionId: remote.id, image: remote.image };
   }
@@ -276,6 +275,8 @@ export class ImageCatalog {
     if (!image || !version) {
       const remote = await this.client.getTemplateRevision(selected.revisionId);
       const template = await this.client.getTemplate(selected.templateId);
+      if (remote.status !== 'active' || !isMountedImageRevision(remote, this.profileId))
+        throw new HttpError(409, '系统默认镜像需要使用挂载式 Guest');
       return { selection: { imageId: `cellbox:${template.id}`, imageName: template.name, category: '系统', versionId: remote.id,
         version: remote.version, templateId: remote.templateId, revisionId: remote.id, image: remote.image }, release: async () => {} };
     }

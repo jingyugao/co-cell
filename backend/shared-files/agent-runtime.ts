@@ -5,13 +5,12 @@ import type { SandboxHandle } from '@co-cell/sandbox';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
-const script = readFile(new URL('./apply-agent.cjs', import.meta.url), 'utf8');
 const shared = '/var/lib/cellbox/shared';
 const workspace = '/home/agent/workspace';
 export function guestNode(boxId: string, fallback: string) {
-  // Prepared images provide Node directly. Bare images get it from the selected release.
+  // Platform scripts use the selected Harness Node independently of the project PATH.
   const harness = shared + '/harness';
-  return `node_bin=${quote(fallback)}; if [ ! -x "$node_bin" ]; then rev=$(cat ${quote(harness + '/boxes/' + boxId)} 2>/dev/null || cat ${quote(harness + '/current')}) && node_bin=${quote(harness + '/versions/')}"$rev/bin/node"; fi; "$node_bin"`;
+  return `node_bin=${quote(fallback)}; if rev=$(cat ${quote(harness + '/boxes/' + boxId)} 2>/dev/null || cat ${quote(harness + '/current')} 2>/dev/null); then candidate=${quote(harness + '/versions/')}"$rev/bin/node"; if [ -x "$candidate" ]; then node_bin="$candidate"; fi; fi; "$node_bin"`;
 }
 
 interface BoxAgent {
@@ -59,7 +58,6 @@ export class AgentRuntime {
   async apply(
     handle: SandboxHandle,
     projectId: string,
-    mounted: boolean,
     latest: boolean,
     signal: AbortSignal,
     codexCwd?: string,
@@ -74,40 +72,34 @@ export class AgentRuntime {
           ? previous.revision
           : (await this.profiles.get(agentId)).revision;
       const local = this.profiles.assets(revision);
-      const remote = mounted
-        ? shared + '/agents/versions/' + revision + '/assets'
-        : workspace + '/.cocell/agent-versions/' + revision + '/assets';
+      const remote = workspace + '/.cocell/agent-versions/' + revision + '/assets';
       const run = async (command: string) => {
         const result = await handle.commands.run(command, { user: 'agent', timeoutMs: 30_000, signal });
         if (result.exitCode !== 0) throw Error('无法应用 Agent 配置：' + result.stderr.slice(-400));
       };
-      if (!mounted) {
-        const staged = posix.dirname(remote) + '.' + randomUUID();
-        const done = await handle.commands.run('if test -d ' + quote(remote) + '; then echo ready; fi', {
-          user: 'agent',
-          signal,
-          timeoutMs: 5000,
-        });
-        if (done.stdout.trim() !== 'ready') {
-          try {
-            await run('mkdir -p ' + quote(staged + '/assets/docs') + ' ' + quote(staged + '/assets/skills'));
-            for (const f of await assetFiles(local)) {
-              const dest = staged + '/assets/' + f.path;
-              await run('mkdir -p ' + quote(posix.dirname(dest)));
-              await handle.files.write(dest, Uint8Array.from(f.bytes).buffer, { user: 'agent', signal });
-              if (f.executable) await run('chmod 755 ' + quote(dest));
-            }
-            await run('mv ' + quote(staged) + ' ' + quote(posix.dirname(remote)));
-          } finally {
-            await handle.commands.run('rm -rf ' + quote(staged), { user: 'agent', timeoutMs: 5000 }).catch(() => {});
+      const staged = posix.dirname(remote) + '.' + randomUUID();
+      const done = await handle.commands.run('if test -d ' + quote(remote) + '; then echo ready; fi', {
+        user: 'agent',
+        signal,
+        timeoutMs: 5000,
+      });
+      if (done.stdout.trim() !== 'ready') {
+        try {
+          await run('mkdir -p ' + quote(staged + '/assets/docs') + ' ' + quote(staged + '/assets/skills'));
+          for (const f of await assetFiles(local)) {
+            const dest = staged + '/assets/' + f.path;
+            await run('mkdir -p ' + quote(posix.dirname(dest)));
+            await handle.files.write(dest, Uint8Array.from(f.bytes).buffer, { user: 'agent', signal });
+            if (f.executable) await run('chmod 755 ' + quote(dest));
           }
+          await run('mv ' + quote(staged) + ' ' + quote(posix.dirname(remote)));
+        } finally {
+          await handle.commands.run('rm -rf ' + quote(staged), { user: 'agent', timeoutMs: 5000 }).catch(() => {});
         }
       }
       await run(
         guestNode(id, this.node) +
-          ' -e ' +
-          quote(await script) +
-          ' ' +
+          ' "${node_bin%/bin/node}/apply-agent.mjs" ' +
           [remote, workspace, '/home/agent'].map(quote).join(' '),
       );
       const changed =

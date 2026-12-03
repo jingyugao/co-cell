@@ -4,7 +4,6 @@ import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
 import type { SandboxImageIdentity, SandboxState } from '../../protocol/sandbox-types.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
-import { createHash, randomUUID } from 'node:crypto';
 import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeTurnOptions } from '../../packages/agentcore/src/index.mjs';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, posix } from 'node:path';
@@ -18,7 +17,6 @@ import type { CompactionContent, CompactionSelector, Session, SubagentConversati
 import type { NativeSessionConnection } from '../../protocol/native-app-server.js';
 import { parseNativeCompaction, type NativeHistory } from './native-history.mjs';
 import { AppServerReader, type AppServerEndpoint } from './app-server-reader.js';
-import { loadAgentDocs } from '../shared-files/agent-docs.js';
 import { INITIALIZE_PROJECT_FOLLOWUP, PROJECT_FOLLOWUP_FILE, projectFollowupDocument, type FollowupProject } from '../projects/followup.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 import { HttpError } from '../../util/errors.js';
@@ -81,7 +79,7 @@ export type NativeTurnObservation = { type: 'snapshot'; turn: Turn } | { type: '
 export type { AppServerEndpoint } from './app-server-reader.js';
 export interface ContainerRuntimeOptions {
   agents?: AgentRuntime;
-  paths: { root: string; runtime: string; codexHome: string; node: string };
+  paths: { root: string; node: string };
   prepareRemote: (sandbox: SandboxHandle, target: WorkspaceTarget, signal: AbortSignal, info?: SandboxInfo) => Promise<boolean>;
   acquireRemoteUsage?: (sandboxId: string, initializationDirectory?: string, info?: SandboxInfo) => Promise<() => Promise<void>>;
   remoteArchives?: import('../archives/remote.js').RemoteArchives;
@@ -94,8 +92,6 @@ export interface ContainerRuntimeOptions {
   hindsightHookConfig?: (project?: FollowupProject) => { disabled: true } | { apiUrl: string; apiToken: string; bankId: string };
   resolveProject?: (id: string) => Promise<FollowupProject | undefined>;
   configOverrides?: string[];
-  sharedDataDirectory?: URL;
-  sharedFilesMounted?: (sandboxId: string) => boolean;
   logger?: RuntimeLog;
   upgradeHarness?: (id: string, revision?: string) => Promise<string>;
   appServer?: (sandboxId: string) => Promise<AppServerEndpoint>;
@@ -105,9 +101,6 @@ export interface ContainerRuntimeOptions {
 type Preparation = {
   preparing?: Promise<void>;
   hindsightConfig?: string;
-  sharedDocPaths?: Set<string>;
-  sharedDocDigests?: Map<string, string>;
-  agentInstructionsDigest?: string;
 };
 type Entry = {
   sandbox: SandboxHandle;
@@ -119,7 +112,6 @@ type Entry = {
 export class TurnObserverDetached extends Error {
   constructor() { super('Web observer detached'); this.name = 'TurnObserverDetached'; }
 }
-const SHARED_DATA = new URL('../../data/', import.meta.url);
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const checkAbort = (signal: AbortSignal) => { if (signal.aborted) throw new DOMException('任务已停止', 'AbortError'); };
 const waitFor = (delayMs: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -156,9 +148,6 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
   get remoteArchives() { return this.options.remoteArchives; }
   private get root() { return this.options.paths.root; }
-  private get runtimeDirectory() { return this.options.paths.runtime; }
-  private get codexHome() { return this.options.paths.codexHome; }
-  private get sharedDocs() { return this.codexHome + '/docs'; }
   private get node() { return this.options.paths.node; }
 
   async currentImageIdentity(target?: WorkspaceTarget): Promise<SandboxImageIdentity> {
@@ -218,14 +207,6 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     return result;
   }
 
-  private async writeAtomic(entry: Entry, path: string, content: string | ArrayBuffer, signal: AbortSignal) {
-    const staging = path + '.' + randomUUID() + '.tmp';
-    try {
-      await entry.sandbox.files.write(staging, content, { user: 'user', signal });
-      await entry.sandbox.files.rename(staging, path, { user: 'user', signal });
-    } finally { await entry.sandbox.files.remove(staging, { user: 'user' }).catch(() => { }); }
-  }
-
   // Serialize application-owned installation/sync only. Codex workers run concurrently.
   private async prepare<T>(entry: Entry, signal: AbortSignal, action: () => Promise<T>): Promise<T> {
     let started = false;
@@ -267,8 +248,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       try {
         if (this.options.agents) {
           await this.options.prepareRemote(entry.sandbox, session, signal, entry.info);
-          await this.options.agents.apply(entry.sandbox, session.projectId,
-            Boolean(this.options.sharedFilesMounted?.(entry.sandbox.sandboxId)), false, signal);
+          await this.options.agents.apply(entry.sandbox, session.projectId, false, signal);
         }
         if (this.options.hindsightHookConfig) {
           try {
@@ -297,51 +277,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
           `${nodeCommand} -e ${quote(INITIALIZE_PROJECT_FOLLOWUP)} ${quote(path)} ${quote(projectFollowupDocument(project))}`, executionSignal);
         if (result.exitCode !== 0) throw new Error('无法初始化项目跟进文件');
       }
-      if (this.options.agents && project) {
-        await this.options.agents.apply(entry.sandbox, project.id, Boolean(this.options.sharedFilesMounted?.(entry.sandbox.sandboxId)),
-          false, executionSignal, refreshCodex ? target.settings.workingDirectory : undefined);
-        return;
-      }
-      if (this.options.sharedFilesMounted?.(entry.sandbox.sandboxId)) return;
-      // Older instances without the directory mount still receive snapshots.
-      const sharedData = this.options.sharedDataDirectory ?? SHARED_DATA;
-      const sharedDocs = await loadAgentDocs(new URL('docs/', sharedData));
-      if (fresh) {
-        entry.preparation.sharedDocPaths = undefined;
-        entry.preparation.sharedDocDigests = undefined;
-        entry.preparation.agentInstructionsDigest = undefined;
-      }
-      const agents = await readFile(new URL('AGENTS.md', sharedData), 'utf8').catch(error => {
-        if (error.code === 'ENOENT') return '';
-        throw error;
-      });
-      const digest = createHash('sha256').update(agents).digest('hex');
-      if (entry.preparation.agentInstructionsDigest !== digest) {
-        await this.writeAtomic(entry, this.codexHome + '/AGENTS.md', agents, executionSignal);
-        entry.preparation.agentInstructionsDigest = digest;
-      }
-      checkAbort(executionSignal);
-      // On first preparation, replace the previous shared document snapshot.
-      const docDirectories = new Set([this.sharedDocs, ...sharedDocs.map(file => posix.dirname(`${this.sharedDocs}/${file.path}`))]);
-      const clearPrevious = entry.preparation.sharedDocPaths ? '' : `rm -rf ${quote(this.sharedDocs)} && `;
-      const currentPaths = new Set(sharedDocs.map(file => file.path));
-      const previousPaths = entry.preparation.sharedDocPaths;
-      const currentDigests = new Map(sharedDocs.map(file => [file.path,
-        createHash('sha256').update(new Uint8Array(file.contents)).digest('hex')]));
-      if (!previousPaths || sharedDocs.some(file => !previousPaths.has(file.path))) {
-        await this.command(entry, `sh -c ${quote(`${clearPrevious}mkdir -p ${[...docDirectories].map(quote).join(' ')}`)}`, executionSignal);
-      }
-      for (const file of sharedDocs) {
-        checkAbort(executionSignal);
-        if (entry.preparation.sharedDocDigests?.get(file.path) === currentDigests.get(file.path)) continue;
-        await this.writeAtomic(entry, `${this.sharedDocs}/${file.path}`, file.contents, executionSignal);
-      }
-      for (const path of entry.preparation.sharedDocPaths ?? []) {
-        if (!currentPaths.has(path)) await entry.sandbox.files.remove(`${this.sharedDocs}/${path}`, { user: 'user', signal: executionSignal });
-      }
-      entry.preparation.sharedDocPaths = currentPaths;
-      entry.preparation.sharedDocDigests = currentDigests;
-      return;
+      if (this.options.agents && project)
+        await this.options.agents.apply(entry.sandbox, project.id, false, executionSignal, refreshCodex ? target.settings.workingDirectory : undefined);
     });
   }
 
@@ -1005,12 +942,6 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     const signal = AbortSignal.timeout(timeoutMs);
     const info = await abortable(this.options.provider.getInfo(sandbox.id), signal);
     if (info.state !== 'running') throw new HttpError(502, 'Sandbox 尚未就绪');
-    if (!this.options.sharedFilesMounted?.(sandbox.id)) {
-      const handle = await abortable(this.options.provider.connectForSetup
-        ? this.options.provider.connectForSetup(sandbox.id)
-        : this.options.provider.connect(sandbox.id, { timeoutMs, signal }), signal);
-      await abortable(handle.commands.run(`test -d ${quote(sandbox.workingDirectory)} && test -d ${quote(this.codexHome)}`, { timeoutMs, signal }), signal);
-    }
     if (!this.options.appServer) throw new HttpError(503, 'Sandbox App Server 未配置');
     await this.reader.waitUntilReady(sandbox.id, signal, timeoutMs);
     sandbox.status = 'ready';

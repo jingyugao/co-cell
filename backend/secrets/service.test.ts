@@ -77,7 +77,7 @@ export function fixture(initial: DynamicTool[] = [definition('sample')]) {
   const toolRepository = new MemoryTools(definitions);
   const root = join(tmpdir(), `cocell-dynamic-tools-${randomUUID()}`);
   const tools = new DynamicTools(toolRepository, root);
-  const service = new SecretService(repository, tools);
+  const service = new SecretService(repository, tools, 'runtime-catalog-test-key');
   const projectId = randomUUID();
   repository.projects.add(projectId);
   return { repository, scripts: toolRepository.scripts, definitions, service, projectId, tools, toolRoot: root };
@@ -133,6 +133,11 @@ test('named credentials are discovered by Load hooks and checked against project
     await service.roles.assign(projectId, role.id);
     await service.registerRuntime('ssh-box', projectId, 1);
 
+    const token = service.runtimeCatalogToken('ssh-box')!;
+    await assert.rejects(service.runtimeToolCatalog('ssh-box', service.runtimeCatalogToken('other-box')!), /无效的工具目录凭据/);
+    assert.deepEqual(await service.runtimeToolCatalog('ssh-box', token), [
+      { name: 'ssh', kind: 'tool-with-credential', credentials: ['prod'] },
+    ]);
     const auth = await service.authorize('ssh-box', 'ssh', ['prod', 'uptime']);
     assert.equal(auth.path, '.ssh/config');
     assert.deepEqual(auth.credentialPaths, ['.ssh']);

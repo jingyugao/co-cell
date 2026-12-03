@@ -42,7 +42,7 @@ export class DynamicTools {
   }
   private async validate(input: DynamicToolInput) {
     toolName(input.name);
-    if (['cocell', 'help', 'list', 'cellbox-container-agent'].includes(input.name))
+    if (['api', 'co-cell', 'help', 'tool', 'cellbox-container-agent'].includes(input.name))
       throw new HttpError(400, '此名称由内置工具保留，请使用其他工具名');
     if (input.credentialPath) credentialPath(input.credentialPath);
     if (input.credentialMode !== undefined && !['shared', 'named'].includes(input.credentialMode))
@@ -87,7 +87,6 @@ export class DynamicTools {
   }
   async execution(tool: DynamicToolInput): Promise<DynamicToolExecution> {
     const executable = tool.packageVersion ? await this.packages.executable(tool.packageVersion, tool.executable) : tool.executable;
-    if (executable === 'cocell' || executable === '/usr/local/bin/cocell') throw new HttpError(400, '工具入口不能指向调度器自身');
     try { return validateDynamicToolExecution({ executable, args: tool.args, env: tool.env, timeoutMs: tool.timeoutMs }); }
     catch (error) { throw new HttpError(400, (error as Error).message); }
   }
@@ -113,7 +112,7 @@ export class DynamicTools {
     const catalog = JSON.stringify(tools.map(({ name, description, instructions }) => ({ name, description, instructions })));
     const files = [{ path: 'catalog.json', content: catalog, mode: 0o644 }, ...tools.map(tool => ({
       path: `bin/${tool.name}`, mode: 0o755,
-      content: `#!/bin/sh\nexec /usr/local/bin/node /opt/product/cocell/tool-client.mjs --dynamic '${tool.name}' "$@"\n`,
+      content: `#!/bin/sh\nexec "${"$"}{COCELL_HARNESS_BIN:?CoCell Harness is unavailable}/co-cell" '${tool.name}' "$@"\n`,
     }))];
     const version = createHash('sha256').update(JSON.stringify(files)).digest('hex');
     const versions = join(this.root, 'versions');

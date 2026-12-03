@@ -70,11 +70,6 @@ its image digest. `make deploy-cocell-sandbox` submits one explicit template
 revision build and prints its selector. Save that revision for standalone
 `make deploy-co-cell`. `make deploy-all` passes the newly built revision to
 CoCell automatically; any unconfirmed build result stops the sequence.
-`make deploy-debug-mount` updates the server and Sandbox only.
-
-The old `deploy-cellbox-api`, `deploy-cellbox-controller`, and
-`deploy-cellbox-local-metadata` targets reject execution. Use the sibling
-Cellbox single-server chart; do not apply an old example API Deployment.
 Keep installation addresses, credentials, storage paths, and selectors in
 local configuration. See the [migration plan](tmp/docs/cellbox-migration-plan-2026-10-18.md)
 for data boundaries and validation before any operator-authorized rollout.

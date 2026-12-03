@@ -1,12 +1,9 @@
-#!/usr/local/bin/node
 import { execFile, spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readlink, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { startAcpHost } from './acp/host.mjs';
 
 const exec = promisify(execFile);
 
@@ -29,7 +26,7 @@ export function extendModelCatalog(catalog, metadata) {
 }
 
 const DEFAULT_WORKSPACE = '/home/agent/workspace';
-const DEFAULT_CODEX = '/usr/local/bin/codex';
+const SHARED_DIRECTORY = '/var/lib/cellbox/shared';
 const POLL_MS = 250;
 const MAX_CONFIG_BYTES = 64 * 1024;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -78,7 +75,7 @@ async function ensurePrivateDirectory(path) {
   await chmod(path, 0o700);
 }
 
-async function takeConfig(path, shared = false) {
+async function readConfig(path) {
   let file;
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -88,14 +85,9 @@ async function takeConfig(path, shared = false) {
   }
   try {
     const info = await file.stat();
-    if (!info.isFile() || (!shared && (info.uid !== process.getuid() || (info.mode & 0o777) !== 0o600))) {
-      throw new Error('provisioning config must be a regular agent-owned file with mode 0600');
-    }
+    if (!info.isFile()) throw new Error('provisioning config must be a regular file');
     if (info.size > MAX_CONFIG_BYTES) throw new Error('provisioning config is too large');
-    const config = parseConfig(await file.readFile({ encoding: 'utf8' }));
-    // Startup config lives outside workspace archives and is consumed once.
-    if (!shared) await unlink(path);
-    return config;
+    return parseConfig(await file.readFile({ encoding: 'utf8' }));
   } finally {
     await file.close();
   }
@@ -107,8 +99,7 @@ async function attachSharedFiles(codexHome, sharedDirectory, assets) {
     const published = assets && join(assets, name);
     const configured = assets?.startsWith('/var/lib/cellbox/shared/agents/versions/');
     const source = configured ? published : published && await lstat(published).catch(err => { if (err.code !== 'ENOENT') throw err; })
-      ? published : sharedDirectory && join(sharedDirectory, name);
-    if (!source) continue;
+      ? published : join(sharedDirectory, name);
     if (await readlink(destination).catch(error => {
       if (['ENOENT', 'EINVAL'].includes(error.code)) return null;
       throw error;
@@ -157,11 +148,10 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
   // withholding Cellbox control variables and Node process injection options.
   const imageEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('CELLBOX_') && !key.startsWith('COCELL_LAUNCHER_') && key !== 'NODE_OPTIONS'));
-  // Cellbox's default workload PATH excludes /usr/local/bin. Codex's npm
-  // entrypoint uses /usr/bin/env node, so include the Node running this launcher.
+  // Keep the image's Node first for commands spawned by the App Server.
   const paths = (imageEnv.PATH || '/usr/local/bin:/usr/bin:/bin').split(':');
   const nodeDirectory = dirname(process.execPath);
-  if (!paths.includes(nodeDirectory)) paths.unshift(nodeDirectory);
+  if (!paths.includes(nodeDirectory)) paths.push(nodeDirectory);
   const env = {
     ...imageEnv,
     PATH: paths.join(':'), HOME: agentHome, LANG: imageEnv.LANG || 'C.UTF-8',
@@ -169,7 +159,7 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
   };
   // parseConfig rejects PATH overrides; keep the shared tools path at the
   // front as a final guard if this function receives config from another caller.
-  if (sharedDirectory) env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
+  env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
   // Cellbox is the Sandbox boundary; Codex must not start its nested Linux sandbox.
   const args = ['app-server', ...config.appServerArgs, '-c', 'sandbox_mode="danger-full-access"',
     '--listen', 'ws://127.0.0.1:4500'];
@@ -216,23 +206,20 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
   });
 }
 
-export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex = DEFAULT_CODEX,
-  agentHome = '/home/agent',
-  startupDirectory = '/home/agent/.cocell-startup', sharedDirectory = process.env.COCELL_LAUNCHER_SHARED_DIRECTORY,
+export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex,
+  agentHome = '/home/agent', sharedDirectory = SHARED_DIRECTORY,
   assets, pollMs = POLL_MS, signal, acpHost, log = message => console.error(`cocell launcher: ${message}`) } = {}) {
   if (!signal) throw new Error('an AbortSignal is required');
   const cocellDir = join(workspace, '.cocell');
-  const runtimeDir = startupDirectory;
   const codexHome = join(cocellDir, 'codex');
   await ensurePrivateDirectory(cocellDir);
-  if (!sharedDirectory) await ensurePrivateDirectory(runtimeDir);
   await ensurePrivateDirectory(codexHome);
-  if (sharedDirectory || assets) await attachSharedFiles(codexHome, sharedDirectory, assets);
+  await attachSharedFiles(codexHome, sharedDirectory, assets);
   await attachCodexHome(agentHome, codexHome);
-  const configPath = sharedDirectory ? join(sharedDirectory, 'runtime', 'config.json') : join(runtimeDir, 'config.json');
-  log(sharedDirectory ? 'reading shared startup config' : 'waiting for provisioning config');
+  const configPath = join(sharedDirectory, 'runtime', 'config.json');
+  log('reading shared startup config');
   while (!signal.aborted) {
-    const config = await takeConfig(configPath, Boolean(sharedDirectory));
+    const config = await readConfig(configPath);
     if (config) {
       let host;
       if (acpHost) {
@@ -245,17 +232,4 @@ export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex = DEF
     await delay(pollMs, signal);
   }
   return 0;
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const shutdown = new AbortController();
-  process.on('SIGINT', () => shutdown.abort());
-  process.on('SIGTERM', () => shutdown.abort());
-  try {
-    process.exitCode = await startLauncher({ signal: shutdown.signal, acpHost: startAcpHost });
-  } catch (error) {
-    // Config and environment values may be secret; only controlled error text is emitted.
-    console.error(`cocell launcher: ${error.message}`);
-    process.exitCode = 1;
-  }
 }

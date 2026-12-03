@@ -40,6 +40,7 @@ import { installSecretRoutes } from './secrets/routes.js';
 import { installToolRoutes } from './tools/routes.js';
 import { installPwaAssets } from './infra/http/pwa.js';
 import { installFileFavoriteRoutes } from './file-favorites/routes.js';
+import { MAX_TOOL_PACKAGE_BASE64 } from './tools/packages.js';
 import type { FileFavoriteRepository } from './file-favorites/repository.js';
 
 export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, workflows?: WorkflowService, apiResources?: ApiResourceStore, agents?: AgentProfiles, applyAgent?: (id:string) => Promise<string>, projectDefects?: ProjectDefects) {
@@ -85,7 +86,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   });
   const regularBodyLimit = bodyLimit({ maxSize: 12 * 1024 * 1024, onError: c => c.json({ error: '请求过大，图片最大 10 MB' }, 413) });
   const pageLoadBodyLimit = bodyLimit({ maxSize: 48 * 1024, onError: c => c.json({ error: '请求过大' }, 413) });
-  const packageBodyLimit = bodyLimit({ maxSize: 48 * 1024 * 1024, onError: c => c.json({ error: '工具包请求过大，文件总量最大 32 MiB' }, 413) });
+  const packageBodyLimit = bodyLimit({ maxSize: MAX_TOOL_PACKAGE_BASE64 + 1024 * 1024, onError: c => c.json({ error: '工具包请求过大，文件总量最大 64 MiB' }, 413) });
   app.use('/api/*', (c, next) => c.req.method === 'POST' && c.req.path === '/api/tool-packages'
     ? packageBodyLimit(c, next)
     : c.req.method === 'POST' && c.req.path === '/api/diagnostics/page-load'

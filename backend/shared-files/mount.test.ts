@@ -22,7 +22,7 @@ test('mounted shared files migrate once, retain edits/deletions and publish read
     assert.equal(await loadSharedMountConfig(mounts), true);
     await writeFile(mounts, JSON.stringify({ sharedDirectory: { enabled: true, hostPath: '/', nodeName: '' } }));
     await assert.rejects(loadSharedMountConfig(mounts), /hostPath and nodeName/);
-    await publishSharedDirectory(shared, legacy, config);
+    await publishSharedDirectory(shared, legacy, config, 'http://cocell.example');
     assert.equal(await readFile(join(shared, 'AGENTS.md'), 'utf8'), 'instructions');
     assert.equal(await stat(join(shared, 'private.json')).catch(() => null), null);
     assert.equal((await stat(join(shared, 'docs', 'old.txt'))).mode & 0o777, 0o644);
@@ -31,10 +31,12 @@ test('mounted shared files migrate once, retain edits/deletions and publish read
     await files.delete(old.path, old.version);
     await files.write('docs/nested/new.txt', 'new content');
     assert.equal((await stat(join(shared, 'docs', 'nested', 'new.txt'))).mode & 0o777, 0o644);
-    await publishSharedDirectory(shared, legacy, { ...config, env: { CODEX_API_KEY: 'second' } });
+    await publishSharedDirectory(shared, legacy, { ...config, env: { CODEX_API_KEY: 'second' } }, 'http://cocell.example:3001');
     assert.equal(await stat(join(shared, 'docs', 'old.txt')).catch(() => null), null);
     assert.equal((await files.read('docs/nested/new.txt')).content, 'new content');
     assert.equal(JSON.parse(await readFile(join(shared, 'runtime', 'config.json'), 'utf8')).env.CODEX_API_KEY, 'second');
+    assert.equal(await readFile(join(shared, 'runtime', 'api-proxy-origin'), 'utf8'), 'http://cocell.example:3001\n');
+    assert.equal((await stat(join(shared, 'runtime', 'api-proxy-origin'))).mode & 0o777, 0o644);
     await assert.rejects(files.read('runtime/config.json'), /路径须为/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -106,8 +108,8 @@ test('project Agent changes invalidate native skill discovery until the running 
       assert.equal(cwd, '/home/agent/workspace');
       if (++calls === 1) throw Error('Codex not ready');
     });
-    const handle = { sandboxId: 'box-1', commands: { run: async () => ({ exitCode: 0 }) } } as unknown as Parameters<typeof runtime.apply>[0];
-    const apply = (cwd?: string) => runtime.apply(handle, 'project-1', true, false, AbortSignal.timeout(2000), cwd);
+    const handle = { sandboxId: 'box-1', commands: { run: async () => ({ exitCode: 0, stdout: 'ready' }) } } as unknown as Parameters<typeof runtime.apply>[0];
+    const apply = (cwd?: string) => runtime.apply(handle, 'project-1', false, AbortSignal.timeout(2000), cwd);
     await apply();
     await assert.rejects(apply('/home/agent/workspace'), /Codex not ready/);
     await apply('/home/agent/workspace');

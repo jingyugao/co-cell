@@ -110,19 +110,38 @@ function executionDetails(execution, home, credential) {
   return { executable: execution.executable, args: execution.args, env, timeoutMs: execution.timeoutMs };
 }
 
-/** Authorize access, then execute against native files in the mounted HOME. */
-export async function runProtectedTool(tool, inputArgs, options = {}) {
-  if (!/^[A-Za-z][A-Za-z0-9_.\-]{0,63}$/.test(tool)) throw new Error('Invalid protected tool name');
-  const invocation = await decodeWorkingDirectory(inputArgs, options.agentHome);
-  inputArgs = invocation.args;
-  options = { ...options, ...(invocation.cwd ? { cwd: invocation.cwd } : {}) };
-  const config = options.config ?? JSON.parse(await readFile(process.env.COCELL_TOOL_RUNTIME, 'utf8'));
+async function runtimeConfig(config) {
+  config ??= JSON.parse(await readFile(process.env.COCELL_TOOL_RUNTIME, 'utf8'));
   if (config?.mode !== 'home') throw new Error(`Unsupported tool runtime mode '${String(config?.mode)}'; rebuild the Sandbox with mounted HOME credentials`);
   const boxId = toolRuntimeBoxId(config.boxId);
   if (!boxId) throw new Error('Invalid Box identity');
   const base = new URL(config.url);
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || base.pathname !== '/')
     throw new Error('Invalid broker origin');
+  return { base, boxId, catalogToken: config.catalogToken };
+}
+
+export async function listProtectedTools() {
+  const { base, boxId, catalogToken } = await runtimeConfig();
+  if (!/^[a-f0-9]{64}$/.test(catalogToken ?? '')) throw new Error('Tool catalog is not provisioned');
+  const response = await fetch(new URL('/api/tool-runtime/catalog', base), {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4000),
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + catalogToken },
+    body: JSON.stringify({ boxId }),
+  });
+  if (!response.ok) throw await authorizationError(response);
+  for (const { name, credentials } of await response.json()) {
+    console.log([name, credentials?.join(', ')].filter(Boolean).join('\t'));
+  }
+}
+
+/** Authorize access, then execute against native files in the mounted HOME. */
+export async function runProtectedTool(tool, inputArgs, options = {}) {
+  if (!/^[A-Za-z][A-Za-z0-9_.\-]{0,63}$/.test(tool)) throw new Error('Invalid protected tool name');
+  const invocation = await decodeWorkingDirectory(inputArgs, options.agentHome);
+  inputArgs = invocation.args;
+  options = { ...options, ...(invocation.cwd ? { cwd: invocation.cwd } : {}) };
+  const { base, boxId } = await runtimeConfig(options.config);
   const response = await (options.fetch ?? fetch)(new URL('/api/tool-runtime/authorize', base), {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4000),
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxId, tool, args: inputArgs }),
@@ -136,7 +155,7 @@ export async function runProtectedTool(tool, inputArgs, options = {}) {
     throw new Error('Invalid tool authorization');
   const home = options.homeRoot ?? setup.home;
   // Native tools may spawn each other. This PATH bypasses agent-side wrappers.
-  const env = { PATH: `${options.binaryRoot ?? '/opt/cellbox/debug-bin'}:/usr/local/bin:/usr/bin:/bin`,
+  const env = { PATH: [options.binaryRoot, '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':'),
     HOME: home, LANG: 'C.UTF-8', XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share') };
   const credential = setup.path === undefined ? undefined : join(home, setup.path);
   const execution = executionDetails(setup.execution, home, credential);

@@ -37,7 +37,7 @@ function fixture(batch = false) {
   } } as unknown as CellboxSandboxProvider;
   const secrets = { repository, homes: {}, publishHome: async () => { publications++; }, registerRuntime: async (_id: string, projectId: string, gen: number) => {
     assert.equal(projectId, 'project-one'); registeredGeneration = gen; return `runtime-${gen}`;
-  } } as unknown as SecretService;
+  }, runtimeCatalogToken: () => undefined } as unknown as SecretService;
   const options = { provider, secrets, toolBrokerUrl: 'http://broker.example.test' };
   const lifecycle = () => new SandboxLifecycle([new SandboxRuntimeConfig(options).extension]);
   const reconcile = (host = lifecycle()) => host.run({ action: 'reconcile', resourceKey: 'project:project-one', sandboxId: 'box-one' }, async () => {});
@@ -187,6 +187,9 @@ test('ordinary Box creation starts the published Harness and retries retain the 
       const dir = join(root, 'harness', 'versions', revision);
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, 'launch'), '', { mode: 0o755 });
+      await mkdir(join(dir, 'protected'));
+      await writeFile(join(dir, 'protected/setup'), '', { mode: 0o755 });
+      await writeFile(join(dir, 'apply-agent.mjs'), '');
     }
     const provider = { client: {
       getBox: async () => ({ phase: 'running', capabilities: { workloadReleases: true } }),

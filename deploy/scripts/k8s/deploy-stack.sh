@@ -12,12 +12,8 @@ case "${1:-}" in
     revision_id="$(jq -er '. as $selector | select(($selector.templateId | type) == "string" and ($selector.revisionId | type) == "string") | .revisionId | select(length > 0)' "$selector")"
     CELLBOX_TEMPLATE_ID='' CELLBOX_REVISION_ID="$revision_id" make deploy-co-cell
     ;;
-  debug)
-    make deploy-cellbox-server
-    make deploy-cocell-sandbox
-    ;;
   *)
-    echo "usage: $0 {all|debug}" >&2
+    echo "usage: $0 all" >&2
     exit 2
     ;;
 esac

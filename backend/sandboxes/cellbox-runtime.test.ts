@@ -12,57 +12,41 @@ import type { CellboxArchive, CellboxSandboxProvider, CellboxVolumeBackup } from
 import { CodexAppServerClient } from '../../packages/agentcore/src/index.mjs';
 import type { SecretService } from '../secrets/service.js';
 import type { RemoteArchiveRef } from '../../protocol/remote-archive-types.js';
-import { CELLBOX_PRODUCT_PATHS, CellboxRuntimeIntegration } from './cellbox-runtime.js';
+import { CellboxRuntimeIntegration } from './cellbox-runtime.js';
 
 const target = { id: 'project-1', projectId: 'project-1', settings: { workingDirectory: '/home/agent/workspace/project-1' },
   updatedAt: new Date().toISOString(), sandbox: { id: 'box-1', template: 'k8s', status: 'ready' as const,
     workingDirectory: '/home/agent/workspace/project-1' } };
 const result = { stdout: '', stderr: '', exitCode: 0 };
+const mounted = { mountedGuest: true, mountedWorkloadSetup: true, mountedReleaseTools: true, mountedDebugHome: true };
 
-test('mounted startup does no remote config transfer or default-directory preparation; old boxes still work', async () => {
+test('mounted startup prepares only custom directories and rejects Boxes missing the mount', async () => {
   const { handle, commands, files } = fakeHandle();
-  let mounted = true;
+  let capabilities = mounted;
   const { provider } = fakeProvider();
   provider.client.getBox = async () => ({ phase: 'running', generation: 1,
-    capabilities: { sharedDirectory: mounted } }) as Awaited<ReturnType<typeof provider.client.getBox>>;
-  const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'k8s', appServerArgs: [], env: {}, sharedDirectory: true });
+    capabilities }) as Awaited<ReturnType<typeof provider.client.getBox>>;
+  const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'k8s' });
   const rootTarget = { ...target, settings: { workingDirectory: '/home/agent/workspace' } };
   await runtime.prepare(handle, rootTarget, AbortSignal.timeout(5_000));
-  assert.equal(runtime.usesSharedDirectory('box-1'), true);
   assert.equal(commands.length, 0);
   assert.equal(files.size, 0);
   await runtime.prepare(handle, target, AbortSignal.timeout(5_000));
   assert.equal(commands.length, 1);
   assert(commands[0].command.includes('Unsafe project directory'));
-  mounted = false;
-  await runtime.prepare(handle, rootTarget, AbortSignal.timeout(5_000));
-  assert.equal(runtime.usesSharedDirectory('box-1'), false);
-  assert(commands.some(call => call.command.includes('Startup config was not consumed')));
+  capabilities = { ...mounted, mountedGuest: false };
+  await assert.rejects(runtime.prepare(handle, rootTarget, AbortSignal.timeout(5_000)), /挂载式 Guest/);
+  assert.equal(files.size, 0);
   await runtime.close();
 });
 
 function fakeHandle() {
   const commands: Array<{ command: string; options: Record<string, unknown> }> = [];
   const files = new Map<string, { bytes: Buffer; mode?: number }>();
-  let probeReady = false;
   const handle = {
     sandboxId: 'box-1', getHost: () => '127.0.0.1', setTimeout: async () => {},
     commands: { run: async (command: string, options: Record<string, unknown> = {}) => {
       commands.push({ command, options });
-      if (command.includes('.connect(4500,') && !command.includes('Startup config was not consumed')) {
-        if (!probeReady) throw Object.assign(new Error('not running'), { exitCode: 1 });
-      }
-      if (command.includes('chmod 600 -- ') && command.includes(' && mv -- ')) {
-        const temp = [...files.keys()].find(path => path.includes('/.config-'));
-        assert(temp, 'startup config was written before chmod and rename');
-        files.set(`${CELLBOX_PRODUCT_PATHS.startup}/config.json`, { bytes: files.get(temp)!.bytes, mode: 0o600 });
-        files.delete(temp);
-      }
-      if (command.includes('Startup config was not consumed')) {
-        assert(files.has(`${CELLBOX_PRODUCT_PATHS.startup}/config.json`));
-        files.delete(`${CELLBOX_PRODUCT_PATHS.startup}/config.json`); // Simulated workload consumption.
-        probeReady = true;
-      }
       return result;
     } },
     files: {
@@ -96,7 +80,7 @@ function fakeProvider(overrides: Record<string, unknown> = {}) {
       restoreBox: async () => { events.push('restore-submit'); return { id: 'op-restore', targetId: 'box-1',
         kind: 'restore', status: 'running', version: 1, createdAt: new Date().toISOString() }; },
       getBox: async () => { events.push('inspect-staged'); return { phase: 'staged', generation: 1,
-        capabilities: { protectedTools: true }, image: 'image@sha256:abc', imageId: 'image@sha256:abc' }; },
+        capabilities: { ...mounted, protectedTools: true }, image: 'image@sha256:abc', imageId: 'image@sha256:abc' }; },
       getArchive: async () => archive,
       downloadArchive: async (_id: string, maxBytes: number) => { assert.equal(maxBytes, 256 * 1024 * 1024); return archiveBytes; },
       deleteArchive: async () => {},
@@ -112,11 +96,11 @@ function fakeProvider(overrides: Record<string, unknown> = {}) {
   return { provider, events, credentialWrites, archive, archiveBytes };
 }
 
-test('revision selected images skip credentials and legacy archives restore with the pinned revision', async () => {
+test('preparing a mounted revision leaves credentials to lifecycle hooks and archive restore uses the pinned revision', async () => {
   const { handle } = fakeHandle();
   const fake = fakeProvider();
   fake.provider.client.getBox = async () => ({ phase: 'staged', generation: 1, image: 'image@sha256:abc',
-    capabilities: { protectedTools: false } }) as never;
+    capabilities: { ...mounted, protectedTools: true } }) as never;
   const imageSelection = { templateId: 'tpl-python', revisionId: 'rev-python', imageId: 'python', imageName: 'Python',
     category: '开发', versionId: 'v1', version: 'v1', image: 'image@sha256:abc' };
   fake.archive.portable = true;
@@ -126,8 +110,7 @@ test('revision selected images skip credentials and legacy archives restore with
     assert.equal(input.acceptImageChange, true);
     return { id: 'restore', targetId: 'box-1' } as never;
   };
-  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s', appServerArgs: [], env: {},
-    credentialSlots: { __ossAccessKey: 'oss_access' } });
+  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s' });
   try {
     await runtime.prepare(handle, { ...target, imageSelection }, AbortSignal.timeout(5000));
     assert.equal(fake.credentialWrites.length, 0);
@@ -150,7 +133,7 @@ test('startup reconciliation leaves paused sandboxes asleep and archive workflow
     pre: async context => { hooks.push(`pre:${context.action}`); },
     post: async context => { hooks.push(`post:${context.action}`); },
   }]);
-  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s', appServerArgs: [], env: {}, lifecycle });
+  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s', lifecycle });
   const originalBox = fake.provider.client.getBox;
   fake.provider.client.getBox = async () => ({ phase: 'suspended' }) as never;
   try {
@@ -169,7 +152,7 @@ test('startup reconciliation leaves paused sandboxes asleep and archive workflow
 
 test('App Server access uses the direct service URL without registering a lease or route', async () => {
   const { provider } = fakeProvider();
-  const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'k8s', appServerArgs: [], env: {} });
+  const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'k8s' });
   const endpoint = await runtime.appServer('box-1');
   assert.equal(endpoint.url, 'ws://cellbox.test/v1/boxes/box-1/services/4500/');
   assert.deepEqual(endpoint.headers, {});
@@ -200,7 +183,7 @@ test('runtime schedules a volume backup from retained mounts without requiring a
     return { ...operation, status: 'succeeded', result: { volumeId, backupId: snapshotId } } as never;
   };
   fake.provider.client.createBox = async () => { calls.push('create-box'); assert.fail('backup must not create a Box'); };
-  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s', appServerArgs: [], env: {} });
+  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s' });
   try {
     const operationCallbacks: string[] = [];
     const captured = await runtime.remoteArchives.capture({ ...target, sandbox: undefined, sandboxMounts: mounts }, 'capture-correlation', {
@@ -220,7 +203,7 @@ test('runtime schedules a volume backup from retained mounts without requiring a
 test('restore records candidate before waiting, activates after setup, and verifies bounded archive bytes', async () => {
   const { handle, commands } = fakeHandle();
   const fake = fakeProvider({ handle });
-  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s', appServerArgs: [], env: {} });
+  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s' });
   const ref: RemoteArchiveRef = { id: fake.archive.id, createdAt: fake.archive.createdAt,
     sizeBytes: fake.archive.size, sha256: fake.archive.sha256, imageId: fake.archive.imageId,
     sourceSandboxId: fake.archive.sourceBoxId, threadIds: [] };
@@ -232,7 +215,7 @@ test('restore records candidate before waiting, activates after setup, and verif
   assert.equal(candidate.image?.id, 'image@sha256:abc');
   await runtime.remoteArchives.activate(candidate);
   assert(fake.events.indexOf('connect-staged') < fake.events.indexOf('activate'));
-  assert(commands.some(call => call.command.includes('Startup config was not consumed')));
+  assert(commands.some(call => call.command.includes('Unsafe project directory')));
   const directory = await mkdtemp(join(tmpdir(), 'cellbox-runtime-test-'));
   try {
     const destination = join(directory, 'archive.tar.gz');
@@ -254,7 +237,7 @@ test('mounted OSS restore holds startup until extraction completes and provision
   const { handle, commands } = fakeHandle();
   const fake = fakeProvider({ handle });
   fake.provider.client.getBox = async () => ({ phase: 'staged', generation: 1,
-    capabilities: { protectedTools: true, sharedDirectory: true } }) as Awaited<ReturnType<typeof fake.provider.client.getBox>>;
+    capabilities: { ...mounted, protectedTools: true } }) as Awaited<ReturnType<typeof fake.provider.client.getBox>>;
   fake.provider.create = async (_profile, options) => {
     assert.equal(options?.metadata?.cellboxStaged, 'true');
     fake.events.push('create-staged');
@@ -270,8 +253,7 @@ test('mounted OSS restore holds startup until extraction completes and provision
     fake.events.push('extract');
     return result;
   };
-  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s', appServerArgs: [], env: {},
-    sharedDirectory: true,
+  const runtime = new CellboxRuntimeIntegration({ provider: fake.provider, profileId: 'k8s',
     credentialSlots: { __ossAccessKey: 'oss_access', __ossSecretKey: 'oss_secret' } });
   try {
     const ref: RemoteArchiveRef = { id: 'oss:archive', createdAt: new Date().toISOString(), sizeBytes: 1,
@@ -360,12 +342,12 @@ test('environment preparation and readiness retries never distribute credentials
   const { handle } = fakeHandle();
   const { provider, credentialWrites } = fakeProvider();
   const secrets = { registerRuntime: async () => { assert.fail('prepare must not register tool runtimes'); } } as unknown as SecretService;
-  const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'k8s', appServerArgs: [], env: {},
+  const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'k8s',
     secrets, toolBrokerUrl: 'http://broker.example.test' });
   const originalRun = handle.commands.run.bind(handle.commands);
   let fail = true;
   handle.commands.run = (async (command: string, runOptions?: { user?: string; signal?: AbortSignal; timeoutMs?: number }) => {
-    if (fail && command.includes('.connect(4500,')) { fail = false; throw new Error('preparation timed out'); }
+    if (fail && command.includes('Unsafe project directory')) { fail = false; throw new Error('preparation timed out'); }
     return originalRun(command, runOptions);
   }) as typeof handle.commands.run;
   try {

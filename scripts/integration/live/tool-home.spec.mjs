@@ -84,14 +84,17 @@ test('native tool HOME: deployed permission UI, revocation, checkpoint continuit
   };
   const findPod = async boxId => (await findWorkload(boxId)).status.podName;
   const guest = async (targetPod, code) => JSON.parse(await kubectl(['exec', targetPod, '--', '/usr/local/bin/node', '-e', code]));
-  const cli = (args, targetPod = pod) => guest(targetPod, `const {spawnSync}=require('node:child_process');const r=spawnSync('/usr/local/bin/cocell',${JSON.stringify(['kubectl', ...args])},{uid:11000,gid:11000,cwd:'/home/agent/workspace',env:{HOME:'/home/agent',PATH:'/usr/local/bin:/usr/bin:/bin'},encoding:'utf8',timeout:25000});console.log(JSON.stringify({status:r.status,stdout:r.stdout,stderr:r.stderr,error:r.error?.message}));`);
+  const runToolCli = (targetPod, tool, args) => guest(targetPod, `const {spawnSync}=require('node:child_process');const r=spawnSync('/bin/sh',['-c','. "$HOME/.cocell-release-path"; exec co-cell "$@"','sh',...${JSON.stringify([tool, ...args])}],{uid:11000,gid:11000,cwd:'/home/agent/workspace',env:{HOME:'/home/agent',PATH:'/usr/local/bin:/usr/bin:/bin'},encoding:'utf8',timeout:25000});console.log(JSON.stringify({status:r.status,stdout:r.stdout,stderr:r.stderr,error:r.error?.message}));`);
+  const cli = (args, targetPod = pod) => runToolCli(targetPod, 'kubectl', args);
   const home = '/home/debug';
   const kubectlPath = kubeDefinition.credentialPath;
   assert(credential.credentials?.length && mysqlCredential.credentials?.length, 'Native context/profile metadata is required');
   const kubeContext = process.env.COCELL_E2E_TOOL_KUBE_CONTEXT ?? credential.credentials[0], mysqlProfile = process.env.COCELL_E2E_TOOL_MYSQL_PROFILE ?? mysqlCredential.credentials[0];
   const fileState = (targetPod = pod) => guest(targetPod, `const fs=require('node:fs'),crypto=require('node:crypto');const p=${JSON.stringify(home + '/' + kubectlPath)};console.log(JSON.stringify(fs.existsSync(p)?{exists:true,sha256:crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')}:{exists:false}));`);
   const fileHash = (targetPod, path) => guest(targetPod, `const fs=require('node:fs'),crypto=require('node:crypto');const p=${JSON.stringify(path)};console.log(JSON.stringify(fs.existsSync(p)?{exists:true,sha256:crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')}:{exists:false}));`);
-  const nativeKubectl = (targetPod, args) => guest(targetPod, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const native=['/opt/cellbox/debug-bin/kubectl','/usr/local/bin/kubectl','/usr/bin/kubectl'].find(path=>fs.existsSync(path));const r=spawnSync(native,${JSON.stringify(args)},{cwd:'/home/agent/workspace',env:{HOME:'/home/debug',KUBECONFIG:${JSON.stringify(ownedTemporaryHomeFile)},PATH:'/usr/local/bin:/usr/bin:/bin'},encoding:'utf8',timeout:25000});console.log(JSON.stringify({status:r.status,stdout:r.stdout,stderr:r.stderr,error:r.error?.message}));`);
+  assert(kubeDefinition.packageVersion, 'Publish a mounted kubectl tool package for the live suite');
+  const nativePath = '/var/lib/cellbox/shared/tools/packages/' + kubeDefinition.packageVersion + '/' + kubeDefinition.executable;
+  const nativeKubectl = (targetPod, args) => guest(targetPod, `const {spawnSync}=require('node:child_process');const r=spawnSync(${JSON.stringify(nativePath)},${JSON.stringify(args)},{cwd:'/home/agent/workspace',env:{HOME:'/home/debug',KUBECONFIG:${JSON.stringify(ownedTemporaryHomeFile)},PATH:'/usr/local/bin:/usr/bin:/bin'},encoding:'utf8',timeout:25000});console.log(JSON.stringify({status:r.status,stdout:r.stdout,stderr:r.stderr,error:r.error?.message}));`);
   const dialog = page.getByRole('dialog', { name: `${env.name('native-home')} 工具权限`, exact: true });
   const catalog = await env.json('/api/tool-roles');
   const defaultRole = catalog.roles.find(item => item.id === catalog.defaultRoleId);
@@ -239,7 +242,7 @@ test('native tool HOME: deployed permission UI, revocation, checkpoint continuit
     assert.equal(resources.status, 0, resources.stderr);
     assert.match(resources.stdout, /^pod\//m);
     const args = [`--login-path=${mysqlProfile}`, '-e', 'SELECT 1'];
-    const mysql = await guest(pod, `const {spawnSync}=require('node:child_process');const r=spawnSync('/usr/local/bin/cocell',${JSON.stringify(['mysql', ...args])},{uid:11000,gid:11000,cwd:'/home/agent/workspace',env:{HOME:'/home/agent',PATH:'/usr/local/bin:/usr/bin:/bin'},encoding:'utf8',timeout:20000});console.log(JSON.stringify({status:r.status,stdout:r.stdout,stderr:r.stderr,error:r.error?.code}));`);
+    const mysql = await runToolCli(pod, 'mysql', args);
     assert.equal(mysql.status, 0, mysql.stderr || mysql.error);
     assert.equal(mysql.stdout.trim().split('\n').at(-1), '1');
     return { sandboxId: ready.sandbox.id, pod, credentialPreserved: true, kubectl: 'passed', mysql: 'passed' };

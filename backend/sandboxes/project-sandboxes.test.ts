@@ -174,8 +174,9 @@ test('pause and resume only submit Cellbox actions despite unavailable App Serve
     const url = new URL(String(input));
     calls.push(`${init?.method ?? 'GET'} ${url.pathname}`);
     assert.equal(new Headers(init?.headers).has('Idempotency-Key'), false);
-    assert.equal(init?.body, undefined);
     const kind = url.pathname.endsWith(':resume') ? 'resume' : 'suspend';
+    if (kind === 'resume') assert.deepEqual(JSON.parse(String(init?.body)), { waitPorts: [40000, 4500] });
+    else assert.equal(init?.body, undefined);
     assert.equal(init?.method, 'POST');
     assert.equal(url.pathname, `/v1/boxes/test-sandbox:${kind}`);
     return Response.json({ id: `operation-${kind}`, kind, targetId: 'test-sandbox', status: 'succeeded', version: 1, createdAt: new Date().toISOString() });
@@ -186,7 +187,6 @@ test('pause and resume only submit Cellbox actions despite unavailable App Serve
     sandbox: { id: 'test-sandbox', template: 'k8s', status: 'unavailable', workingDirectory: '/home/agent/workspace' } };
   const runtime = new ContainerCodexRuntime({ paths: runtimePaths, sandboxes: projects, provider, apiKey: '',
     appServer: async () => { assert.fail('no App Server readiness dependency'); },
-    sharedFilesMounted: () => { assert.fail('no mount preflight'); },
     prepareRemote: async () => { assert.fail('no environment preparation'); },
     acquireRemoteUsage: async () => { assert.fail('no remote usage dependency'); } });
   try {
@@ -293,7 +293,7 @@ test('rebuild preserves the durable ID on transport failure and creates a replac
   sandbox.files.rename = async () => {};
   sandbox.files.remove = async () => {};
   const runtime = new ContainerCodexRuntime({ paths: runtimePaths, prepareRemote: async () => false,
-    provider, apiKey: '', sandboxes: projects, sharedDataDirectory: new URL('file:///nonexistent-cocell-fixture/') });
+    provider, apiKey: '', sandboxes: projects });
   try {
     await assert.rejects(runtime.rebuild(target, async state => { saved.push(state); }), /Box lookup failed/);
     assert.equal(counts.create, 0);

@@ -1,13 +1,13 @@
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED_ENV = /^(?:HOME|PATH|PWD|CODEX_HOME|NODE_OPTIONS|XDG_.*|LD_.*|DYLD_.*|CELLBOX_.*|COCELL_.*)$/;
 const COMMAND_EXECUTABLE = /^[A-Za-z][A-Za-z0-9_.+-]{0,254}$/;
-const NATIVE_EXECUTABLE = /^\/(?:opt\/cellbox\/debug-bin|usr\/bin|usr\/local\/bin)\/[A-Za-z0-9._+-]+$/;
+const NATIVE_EXECUTABLE = /^\/(?:usr\/bin|usr\/local\/bin)\/[A-Za-z0-9._+-]+$/;
 const PACKAGE_EXECUTABLE = /^\/var\/lib\/cellbox\/shared\/tools\/packages\/[a-f0-9]{64}\/(?:[A-Za-z0-9._+-]+\/)*[A-Za-z0-9._+-]+$/;
 
 export const MAX_TOOL_TIMEOUT_MS = 60 * 60 * 1000;
 
 function validExecutable(path) {
-  if (typeof path !== 'string' || path.length > 4096 || path === 'cocell' || path === '/usr/local/bin/cocell' || path.includes('\\') ||
+  if (typeof path !== 'string' || path.length > 4096 || path === 'co-cell' || path.endsWith('/co-cell') || path.includes('\\') ||
       /[\u0000-\u001f\u007f]/.test(path) || path.split('/').some(part => part === '.' || part === '..')) return false;
   return COMMAND_EXECUTABLE.test(path) || NATIVE_EXECUTABLE.test(path) || PACKAGE_EXECUTABLE.test(path);
 }

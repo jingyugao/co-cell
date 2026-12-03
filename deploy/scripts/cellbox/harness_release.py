@@ -14,14 +14,40 @@ import subprocess
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 PRODUCT = Path(__file__).resolve().parents[2] / "box-wrap"
 MAX_SIZE = 2 * 1024**3
+HARNESS_ARTIFACTS = ("codexLinuxX64", "claudeAcp", "hindsightHooks")
 
 
 def file_hash(path, algorithm="sha256"):
     with path.open("rb") as source:
         return hashlib.file_digest(source, algorithm)
+
+
+def matches_pin(path, pin):
+    if "integrity" in pin:
+        algorithm, digest = pin["integrity"].split("-", 1)
+        return base64.b64encode(file_hash(path, algorithm).digest()).decode() == digest
+    return file_hash(path).hexdigest() == pin["sha256"]
+
+
+def prepare(artifacts):
+    artifacts.mkdir(parents=True, exist_ok=True)
+    pins = json.loads((PRODUCT / "runtime-packages.json").read_text())
+    for name in HARNESS_ARTIFACTS:
+        pin = pins[name]
+        target = artifacts / pin["file"]
+        if target.is_file() and matches_pin(target, pin):
+            continue
+        with tempfile.TemporaryDirectory(dir=artifacts) as temp:
+            staged = Path(temp) / pin["file"]
+            with urlopen(pin["url"], timeout=60) as source, staged.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            if not matches_pin(staged, pin):
+                raise ValueError(f"Incorrect vendor artifact digest for {name}")
+            staged.replace(target)
 
 
 def copy_members(archive, destination, prefix="", only=None):
@@ -59,7 +85,7 @@ def script(path, contents):
 
 def product_assets(root, assets):
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs"):
+    for name in ("tool-client.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
@@ -67,15 +93,15 @@ def product_assets(root, assets):
         dest = root / "util" / name
         dest.parent.mkdir(exist_ok=True)
         shutil.copyfile(PRODUCT.parents[1] / "util" / name, dest)
-    (root / "product/cocell/proxy-tool-ids.json").write_text('["cocell_tool"]')
-    dispatch = 'root=${0%/*}/..\nexec "$root/bin/node" "$root/product/cocell/tool-client.mjs" --dynamic "$@"'
-    script(root / "bin/cocell", dispatch)
-    # Preserve the relative layout used by the same dispatcher in prepared images.
+    script(root / "bin/co-cell", 'root=${0%/*}/..\nexec "$root/bin/node" "$root/product/cocell/tool-client.mjs" "$@"')
     proxy = root / "cellbox/tools/cocell-proxy.mjs"
     proxy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PRODUCT / "tools/cocell-proxy", proxy)
-    for name, target in (("cocell-proxy", "cellbox/tools/cocell-proxy.mjs"), ("cocell-archive-restore", "product/cocell/oss-archive-restore.mjs")):
+    for name, target in (("cocell-proxy", "cellbox/tools/cocell-proxy.mjs"),
+                         ("cocell-archive-restore", "product/cocell/oss-archive-restore.mjs"),
+                         ("setup", "product/cocell/install-retain-hooks.mjs")):
         script(root / "protected" / name, 'root=${0%/*}/..\nexec "$root/bin/node" "$root/' + target + '" "$@"')
+    shutil.copytree(PRODUCT / "skills", root / "product/cocell/skills")
     if assets is None:
         return
     if not assets.is_dir():
@@ -121,22 +147,19 @@ def pack(artifacts, node, output, assets=None):
         for key, folder, prefix, only in [
             ("codexLinuxX64","codex","package/vendor/x86_64-unknown-linux-musl/",None),
             ("claudeAcp","claude","",{"claude-agent-acp","claude"}),
+            ("hindsightHooks", "hindsight", "package/", {"package.json", "dist/codex-stop-hook.js", "dist/claude-stop-hook.js"}),
         ]:
             pin = pins[key]
             source = artifacts / pin["file"]
-            if key == "codexLinuxX64":
-                valid = "sha512-" + base64.b64encode(file_hash(source, "sha512").digest()).decode() == pin["integrity"]
-            else:
-                valid = file_hash(source).hexdigest() == pin["sha256"]
-            if not valid:
+            if not matches_pin(source, pin):
                 raise ValueError(f"Incorrect vendor artifact digest for {key}")
             with tarfile.open(source, "r|gz") as archive:
                 copy_members(archive, root / folder, prefix, only)
         product_assets(root, assets)
-        for name in ("launcher.mjs", "harness-entry.mjs", "release-skills.mjs", "release-shell.mjs", "acp/host.mjs", "acp/server.mjs", "acp/questions.mjs"):
+        for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "release-skills.mjs", "release-shell.mjs", "acp/host.mjs", "acp/server.mjs", "acp/questions.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)
-        (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude:$PATH"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')
+        (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$PATH:$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')
         (root / "launch").chmod(0o755)
         # Stable content IDs also make publishing an unchanged release idempotent.
         with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as out:
@@ -241,6 +264,8 @@ def publish(source, digest, shared):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    fetch = commands.add_parser("prepare", help="Download and verify the pinned Harness inputs")
+    fetch.add_argument("--artifacts", type=Path, default=PRODUCT / "artifacts")
     build = commands.add_parser("pack")
     build.add_argument("--artifacts", type=Path, default=PRODUCT / "artifacts")
     build.add_argument("--node", type=Path, default=shutil.which("node"))
@@ -252,7 +277,9 @@ if __name__ == "__main__":
     install.add_argument("--shared-root", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o022)
-    if args.command == "pack":
+    if args.command == "prepare":
+        prepare(args.artifacts)
+    elif args.command == "pack":
         pack(args.artifacts, args.node, args.output, args.assets)
     else:
         publish(args.source, args.sha256, args.shared_root)

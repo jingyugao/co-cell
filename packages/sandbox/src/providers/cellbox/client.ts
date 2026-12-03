@@ -17,6 +17,8 @@ export interface CellboxCapabilities {
   pty: boolean; reconnectExec: boolean; freeze: boolean;
   suspend: 'none' | 'same-node-checkpoint'; archives: string; protectedTools: boolean;
   workloadReleases?: boolean;
+  mountedGuest?: boolean;
+  mountedWorkloadSetup?: boolean;
   mountedReleaseTools?: boolean;
   sharedDirectory?: boolean;
   persistentHome?: boolean;
@@ -281,8 +283,8 @@ export class CellboxClient {
   listBoxes(signal?: AbortSignal) { return this.request<CellboxBox[]>('GET', '/v1/boxes', { signal }); }
   listResourceBoxes(signal?: AbortSignal) { return this.request<CellboxBox[]>('GET', '/v1/boxes?observation=resource', { signal }); }
   listCheckpoints(signal?: AbortSignal) { return this.request<CellboxBox[]>('GET', '/v1/checkpoints', { signal }); }
-  updateWorkload(id: string, revision: string) {
-    return this.request<void>('PUT', `/v1/boxes/${this.id(id)}/workload`, { body: { revision }, response: 'empty', timeoutMs: 15000 });
+  updateWorkload(id: string, revision: string, signal?: AbortSignal) {
+    return this.request<void>('PUT', `/v1/boxes/${this.id(id)}/workload`, { body: { revision }, response: 'empty', timeoutMs: 15000, signal });
   }
   getBox(id: string, signal?: AbortSignal) { return this.request<CellboxBox>('GET', `/v1/boxes/${this.id(id)}`, { signal }); }
   listVolumes(signal?: AbortSignal) { return this.request<CellboxVolume[]>('GET', '/v1/volumes', { signal }); }

@@ -66,12 +66,11 @@ export default function RepositoryDetails({ image, busy, onBack, onSync, onDefau
     {image.templateStatus && image.templateStatus !== 'ready' && <p className="project-error" role="status">Template 状态：{image.templateStatus === 'unknown' ? '创建结果未知' : image.templateStatus === 'failed' ? '创建失败' : '提交中'}{image.error ? ` · ${image.error}` : ''}</p>}
     {managed && <>
       <section className="image-card image-import-form">
-        <h2>仓库配置</h2><p className="project-form-hint">每次同步都会向 Cellbox 提交一次新的 revision 构建。Tag 不变也会产生新构建，结果未知时不会自动重放。</p>
-        {image.buildCommand && <details><summary>构建命令</summary><pre>{image.buildCommand}</pre></details>}
-        <p className="project-form-hint">支持 linux/amd64。CoCell 会把上游镜像地址转换为 Cellbox 的 baseImage，并写入 CoCell 启动器。</p>
+        <h2>仓库配置</h2><p className="project-form-hint">每次同步都会向 Cellbox 导入一个新 revision。Tag 不变时也可重新导入，结果未知时不会自动重试。</p>
+        <p className="project-form-hint">支持基于 glibc 的 linux/amd64 镜像。镜像需包含 /bin/sh 和可在 PATH 上运行的 Node.js。Cellbox 按摘要运行源镜像，CoCell 在创建 Sandbox 时安装项目 Skill。</p>
         <label className="image-checkbox"><input type="checkbox" checked={privateRegistry} disabled={blocked || image.registryAuthRequired} onChange={event => setPrivateRegistry(event.target.checked)} />私有仓库认证</label>
         {privateRegistry && <div className="image-form-row"><label>仓库用户名<input autoComplete="off" maxLength={1024} value={username} disabled={blocked} onChange={event => setUsername(event.target.value)} /></label><label>仓库密码 / Token<input aria-label="仓库密码 / Token" type="password" autoComplete="new-password" maxLength={8192} value={password} disabled={blocked} onChange={event => setPassword(event.target.value)} /><small>仅用于当前页面查询上游 Tag，不保存。</small></label></div>}
-        {image.registryAuthRequired && <p className="project-error">Cellbox 当前不接受请求级 Registry 凭据，私有仓库构建暂不支持；需在 Cellbox 部署侧配置访问凭据。</p>}
+        {image.registryAuthRequired && <p className="project-error">Cellbox 当前不接受请求级 Registry 凭据，私有仓库导入暂不支持；需在 Cellbox 部署侧配置访问凭据。</p>}
         <div className="project-form-actions"><button className="secondary-button" disabled={blocked} onClick={() => void loadTags()}>{reading ? '查询中…' : queried ? '刷新上游版本' : '查询上游版本'}</button></div>
       </section>
       <section className="image-card">

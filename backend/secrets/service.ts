@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import type { ToolAuthorization, ToolCatalogEntry } from '../../protocol/secret-types.js';
 import { HttpError } from '../../util/errors.js';
@@ -16,7 +16,7 @@ export class SecretService {
   credentialFiles?: ToolCredentialFiles;
   readonly roles: ToolRoles;
   readonly scripts: ToolScripts;
-  constructor(readonly repository: SecretRepository, readonly tools: DynamicTools) {
+  constructor(readonly repository: SecretRepository, readonly tools: DynamicTools, private runtimeCatalogKey?: string) {
     this.roles = new ToolRoles(repository, () => this.toolCatalog(), action => tools.coordinate(action));
     this.scripts = new ToolScripts(tools.repository.scripts, action => tools.coordinate(action));
   }
@@ -43,10 +43,11 @@ export class SecretService {
     const revision = JSON.stringify([definition.version, roots, excludedPaths, context, load?.id, load?.version, save?.id, save?.version]);
     return { roots, excludedPaths, context, load, save, scriptVersion: parseInt(createHash('sha256').update(revision).digest('hex').slice(0, 12), 16) };
   }
-  async toolCatalog(): Promise<ToolCatalogEntry[]> {
+  async toolCatalog(allowed?: ReadonlySet<string>): Promise<ToolCatalogEntry[]> {
     const catalog: ToolCatalogEntry[] = [];
     // Hooks use bounded workers, so one catalog request must not flood the pool.
     for (const definition of await this.tools.list()) {
+      if (allowed && (!definition.enabled || !allowed.has(definition.name))) continue;
       const name = definition.name;
       if (definition.credentialMode !== 'named') {
         catalog.push({ name, kind: 'tool' });
@@ -62,6 +63,28 @@ export class SecretService {
       catalog.push({ name, kind: 'tool-with-credential', credentials: names ?? [] });
     }
     return catalog;
+  }
+  runtimeCatalogToken(boxId: string) {
+    return this.runtimeCatalogKey && createHmac('sha256', this.runtimeCatalogKey)
+      .update('cocell-tool-catalog:')
+      .update(boxId)
+      .digest('hex');
+  }
+  async runtimeToolCatalog(boxId: string, token: string): Promise<ToolCatalogEntry[]> {
+    const expected = this.runtimeCatalogToken(boxId);
+    if (!expected || !/^[a-f0-9]{64}$/.test(token) || !timingSafeEqual(Buffer.from(token), Buffer.from(expected)))
+      throw new HttpError(403, '无效的工具目录凭据');
+    const identity = await this.repository.runtime(boxId);
+    if (!identity) throw new HttpError(404, 'Box 未绑定项目');
+    const state = await this.roles.state(identity.projectId);
+    const grants = new Map(state.permissions.filter(permission => permission.enabled).map(permission => [permission.tool, permission]));
+    const entries = await this.toolCatalog(new Set(grants.keys()));
+    return entries.flatMap<ToolCatalogEntry>(entry => {
+      const grant = grants.get(entry.name)!;
+      if (entry.kind === 'tool') return grant.credentials === undefined ? [entry] : [];
+      const credentials = entry.credentials.filter(name => grant.credentials?.includes(name));
+      return credentials.length ? [{ ...entry, credentials }] : [];
+    });
   }
   registerRuntime(boxId: string, projectId: string, generation: number) {
     return this.repository.registerRuntime(boxId, projectId, generation);

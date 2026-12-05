@@ -1,0 +1,20 @@
+.harness-page .projects-heading > div,
+.harness-release header > div {
+  min-width: 0;
+}
+
+.harness-release header button {
+  flex-shrink: 0;
+}
+
+.harness-release time {
+  color: #667259;
+  font-size: 11px;
+}
+
+.harness-release .image-version ul {
+  margin: 0;
+  color: #667259;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}

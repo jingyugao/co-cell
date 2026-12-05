@@ -2,7 +2,7 @@ import { mkdir, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { startClaudeAcpHost } from './server.mjs';
 
-export async function startAcpHost({ workspace, agentHome, sharedDirectory, port = 4501, signal, command = '/usr/local/bin/claude-agent-acp' }) {
+export async function startAcpHost({ workspace, agentHome, sharedDirectory, port = 4501, signal, command = '/usr/local/bin/claude-agent-acp', claude, agentModel }) {
   if (!workspace || !agentHome) throw new Error('Workspace and agent home are required');
   const productDirectory = join(resolve(workspace), '.cocell');
   const claudeHome = join(productDirectory, 'claude');
@@ -11,7 +11,7 @@ export async function startAcpHost({ workspace, agentHome, sharedDirectory, port
     try { await symlink(target, join(claudeHome, name)); }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
-  const runtime = await startClaudeAcpHost({ directory: join(resolve(workspace), '.cocell', 'claude-acp'), workspace, agentHome, sharedDirectory, port, command });
+  const runtime = await startClaudeAcpHost({ directory: join(resolve(workspace), '.cocell', 'claude-acp'), workspace, agentHome, sharedDirectory, port, command, claude, agentModel });
   const close = () => runtime.close();
   signal?.addEventListener('abort', close, { once: true });
   if (signal?.aborted) await close();

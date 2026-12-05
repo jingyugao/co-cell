@@ -354,7 +354,7 @@ test('restoring a saved session and idle refreshes keep a project paused; typing
 
 test('sending from a paused native session waits for its Codex handshake and reuses its thread', async ({ page, ui }) => {
   const session = ui.sessions.get('old-session');
-  await page.route('**/api/config', route => route.fulfill({ json: { defaults: session.settings,
+  await page.route('**/api/config**', route => route.fulfill({ json: { defaults: session.settings,
     sandbox: { enabled: true }, capabilities: { nativeWebSocket: true } } }));
   await page.route('**/api/sessions/old-session/connection', route => route.fulfill({ json: {
     session, threadId: session.threadId, websocketPath: '/native-wake-test', turnOptions: {}, threadOptions: {},
@@ -656,7 +656,7 @@ test('upgrade Harness submits once from a running conversation', async ({ page, 
 });
 
 test('Agent 管理编辑技能并为项目选择一个 Agent', async ({ page, ui }) => {
-  const profile = {id:'default',name:'默认 Agent',description:'',revision:'a'.repeat(64),remoteSkills:[]};
+  let profile = {id:'default',name:'默认 Agent',description:'',revision:'a'.repeat(64),remoteSkills:[],coCellSkillEnabled:true};
   const alternate = {...profile,id:'b'.repeat(36),name:'研发 Agent'};
   const files = new Map([['AGENTS.md','原有规则']]);
   const metadata = ([path, content]) => ({path,size:content.length,editable:true,version:profile.revision,updatedAt:'2026-01-01'});
@@ -671,6 +671,28 @@ test('Agent 管理编辑技能并为项目选择一个 Agent', async ({ page, ui
   });
   await page.goto('/#files');
   await expect(page.getByRole('heading',{name:'Agent 管理'})).toBeVisible();
+  await page.route('**/api/agents/default/cocell-skill', async route => {
+    expect(route.request().method()).toBe('PUT');
+    const input = route.request().postDataJSON();
+    expect(input).toEqual({ coCellSkillEnabled: false, expectedRevision: profile.revision });
+    profile = { ...profile, coCellSkillEnabled: input.coCellSkillEnabled, revision: 'b'.repeat(64) };
+    await route.fulfill({ json: profile });
+  });
+  const skill = page.getByRole('checkbox', { name: 'CoCell Skill', exact: true });
+  const configure = page.getByRole('button', { name: '配置 CoCell Skill', exact: true });
+  await configure.click();
+  await expect(skill).toBeChecked();
+  await skill.uncheck();
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'CoCell Skill 已保存' })).toBeVisible();
+  await configure.click();
+  await expect(skill).not.toBeChecked();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '新建 Agent', exact: true }).click();
+  await expect(skill).toBeChecked();
+  await page.getByRole('checkbox', { name: /复制「默认 Agent」/ }).check();
+  await expect(skill).not.toBeChecked();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
   await page.getByRole('button',{name:'新建 skill',exact:true}).click();
   await page.getByLabel('Skill 名称',{exact:true}).fill('review');
   await page.getByLabel('Skill 说明',{exact:true}).fill('Review a patch');
@@ -699,6 +721,7 @@ test('Agent 管理编辑技能并为项目选择一个 Agent', async ({ page, ui
   await page.goto('/#projects');
   const card = page.getByRole('article',{name:ui.projects.get('other').name,exact:true});
   const update = page.waitForRequest(r=>new URL(r.url()).pathname==='/api/projects/other' && r.method()==='PATCH');
+  await expect(card.getByRole('button', { name: '应用最新 Agent 配置' })).toHaveCount(0);
   await card.getByLabel('项目 Agent').selectOption(alternate.id);
   expect((await update).postDataJSON()).toEqual({agentProfileId:alternate.id});
 });

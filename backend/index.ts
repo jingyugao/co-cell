@@ -11,6 +11,8 @@ import { SystemTools } from './execution/system-tools.js';
 import { createBoxSource } from './resource-proxy/box-source.js';
 import { createResourceProxy } from './resource-proxy/proxy.js';
 import { ModelService } from './models/service.js';
+import { AgentModels } from './models/agent-models.js';
+import { AgentHarnessCredentials } from './shared-files/agent-harnesses.js';
 import { MemoryService } from './memory/service.js';
 import { ConversationMaterialsService } from './conversation-materials/service.js';
 import { ConversationMaterialCollector } from './conversation-materials/collector.js';
@@ -96,9 +98,9 @@ if (process.env.SANDBOX_PROVIDER && process.env.SANDBOX_PROVIDER !== 'cellbox') 
 const cellboxKind=process.env.CELLBOX_KIND??'k8s-resumable';
 if(cellboxKind!=='k8s-resumable')throw new Error('This CoCell Cellbox adapter requires CELLBOX_KIND=k8s-resumable');
 const cocellPublicUrl = process.env.COCELL_PUBLIC_URL || `http://127.0.0.1:${port}`;
-// Sandboxes connect directly to the configured model channel, including its key.
+// Catalog credentials are supplied per project. Keep the startup API key only for the login fallback.
 const appServerArguments=appServerArgs(modelConfig, configOverrides).slice(1);
-const appServerEnv = {...(apiKey ? {CODEX_API_KEY:apiKey} : {}),
+const appServerEnv = {...(apiKey && !process.env.OPENAI_BASE_URL ? {CODEX_API_KEY:apiKey} : {}),
   ...(process.env.CODEX_MODEL_METADATA_JSON ? { CODEX_MODEL_METADATA_JSON: process.env.CODEX_MODEL_METADATA_JSON } : {})};
 if (!await loadSharedMountConfig()) throw new Error('CoCell requires the shared directory for the mounted Harness');
 const sharedDataRoot = '/app/shared';
@@ -123,24 +125,14 @@ const publish = () => publishSharedDirectory(sharedDataRoot, resolve('data'),
   { version: 1, appServerArgs: appServerArguments, env: appServerEnv }, brokerOrigin.origin);
 if (coordinator) await coordinator.run('cocell-shared-startup-config', publish);
 else await publish();
-const agents = new AgentProfiles(sharedDataRoot,coordinator,agentOssPublisher());
+const agentCredentials = new AgentHarnessCredentials(secretCrypto);
+const agents = new AgentProfiles(sharedDataRoot,coordinator,agentOssPublisher(),agentCredentials);
 await agents.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);
   if (!project || project.removedAt) throw new HttpError(404,'项目不存在');
   return project.agentProfileId ?? 'default';
-}, CELLBOX_PRODUCT_PATHS.node, async (boxId, cwd, signal) => {
-  await appServerReader.read(boxId, client => client.request('skills/list', { cwds: [cwd], forceReload: true }), signal);
-});
-const applyAgent = async (projectId:string) => {
-  const project = await webState.getProject(projectId);
-  if (!project || project.removedAt) throw new HttpError(404,'项目不存在');
-  if (!project.sandbox) throw new HttpError(409,'项目尚未创建 Sandbox');
-  const box = await cellboxProvider.client.getBox(project.sandbox.id);
-  if (box.phase !== 'running') throw new HttpError(409,'请先恢复项目 Sandbox');
-  return agentRuntime.apply(await cellboxProvider.connectForSetup(box.id), projectId,
-    true, AbortSignal.timeout(60_000), project.workingDirectory);
-};
+}, CELLBOX_PRODUCT_PATHS.node, agentCredentials);
 let manager: SessionManager;
 let closeNativeSandboxConnections = async (_id: string): Promise<void> => {};
 const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator);
@@ -177,7 +169,8 @@ if (process.env.OPENAI_BASE_URL) {
   } catch (error) { runtimeLog.write({ event: 'models.discovery_failed', error }); }
 }
 const models = new ModelService(webState.modelRepository, secretCrypto, { endpoint: process.env.OPENAI_BASE_URL, apiKey, model: defaults.model, models: availableModels });
-const modelProvider = new DirectModelProvider(models);
+const agentModels = new AgentModels(models, agentCredentials, agentRuntime);
+const modelProvider = new DirectModelProvider(models, false, (session, boxId) => agentModels.selection(session, session.settings, 'resume', boxId));
 const autoCheckpointAfterMs = Number(process.env.SANDBOX_AUTO_CHECKPOINT_AFTER_MS ?? 60 * 60 * 1000);
 if (!Number.isFinite(autoCheckpointAfterMs) || autoCheckpointAfterMs <= 0) throw new Error('SANDBOX_AUTO_CHECKPOINT_AFTER_MS must be positive');
 const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.env.CELLBOX_PROFILE!, undefined,
@@ -185,7 +178,7 @@ const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.
 const projectSandboxes = new ProjectSandboxes(provider, sandboxImage, sandboxImageIdentity.templateId, cellboxRuntime.lifecycle,
   async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
   async target => (await imageCatalog.acquireLatestSelection(
-    target.imageSelection?.imageId, target.imageSelection?.templateId)).selection);
+    target.imageSelection?.imageId, target.imageSelection?.templateId)).selection, true);
 const systemTools = new SystemTools({ projects: () => webState.listProjects(), enter: id => manager.enterProject(id),
   execute: (id, tool, args) => cellboxProvider.client.runTool(id, tool, args, 40_000) });
 const notifications = new NotificationStore(webState.notificationRepository, process.env.NOTIFICATIONS_DATA_PATH ? resolve(process.env.NOTIFICATIONS_DATA_PATH) : undefined);
@@ -194,18 +187,23 @@ const retainHooks = hindsight && hindsightSync === 'true'
   ? new HookRetain(hindsight, process.env.COCELL_SECRET_MASTER_KEY!, brokerOrigin.origin, id => webState.getProject(id),
     (projectId, threadId) => webState.sessionIdForThread(projectId, threadId))
   : undefined;
-const runtime = new ContainerCodexRuntime({ agents:agentRuntime, sandboxes: projectSandboxes, provider, apiKey: apiKey || '',
-  resolveModel: session => modelProvider.threadOptions(session),
+const runtime = new ContainerCodexRuntime({ mountedHarness: true, agentRuntime, sandboxes: projectSandboxes, provider, apiKey: apiKey || '',
+  resolveModel: (session, box, signal) => modelProvider.threadOptions(session, box.sandboxId, async (provider, credential) => {
+    const path = '/tmp/.' + provider;
+    const command = `umask 077 && temp=$(mktemp ${path}.XXXXXX) && trap 'rm -f "$temp"' EXIT &&
+      printf '%s\n' "$COCELL_LEGACY_MODEL_CREDENTIAL" > "$temp" && mv -fT "$temp" ${path}`;
+    try {
+      const result = await box.commands.run(command, { user: 'agent', timeoutMs: 5000, signal,
+        envs: { COCELL_LEGACY_MODEL_CREDENTIAL: credential } });
+      if (result.exitCode === 0) return path;
+    } catch { signal.throwIfAborted(); }
+    throw new HttpError(502, '无法在 Sandbox 中准备旧模型渠道凭据');
+  }),
   hindsightHookConfig: project => retainHooks && project && project.name.trim().toLowerCase() !== 'system' ? retainHooks.config(project.id) : { disabled: true },
   resolveProject: async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
   logger: runtimeLog, baseUrl: process.env.OPENAI_BASE_URL, modelConfig, configOverrides,
   appServer, appServerReader, paths:CELLBOX_PRODUCT_PATHS, prepareRemote:(handle,target,signal,info)=>cellboxRuntime.prepare(handle,target,signal,info),
-  upgradeHarness:async (id, revision)=>{
-    const applied = await cellboxRuntime.upgradeHarness(id, revision);
-    const projectId = await agentRuntime.boundProject(id);
-    if (projectId) await agentRuntime.apply(await cellboxProvider.connectForSetup(id),projectId,false,AbortSignal.timeout(60_000));
-    return applied;
-  },
+  upgradeHarness: (id, revision) => cellboxRuntime.upgradeHarness(id, revision),
   remoteArchives:cellboxRuntime.remoteArchives,
   serviceAccess:(id:string,port:number)=>cellboxProvider.getServiceAccess(id,port) });
 const webDataDirectory = resolve(process.env.CODEX_WEB_DATA_DIR || 'data/web-state');
@@ -224,6 +222,7 @@ manager = new SessionManager(codex, webDataDirectory, defaults, webState, runtim
 const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session));
 manager.setClaudeRuntime(claude);
 manager.setModelService(models);
+manager.setAgentModels(agentModels);
 manager.setProjectFileReader(createProjectFileReader(cellboxProvider.client, (project, path, request) =>
   runtime.fileResponse({ id: project.id, projectId: project.id, settings: { workingDirectory: project.workingDirectory },
     sandbox: project.sandbox, sandboxMounts: project.sandboxMounts, updatedAt: project.updatedAt }, path, request)));
@@ -241,14 +240,16 @@ const projectDefects = new ProjectDefects(id => webState.getProject(id), manager
   (url, options) => readMeegleDefects(url, systemTools, process.env.MEEGLE_DEFECT_RELATION_ID || undefined,
     process.env.MEEGLE_DEFECT_WORK_ITEM_TYPE || undefined, options));
 const workflows = new WorkflowService(webState.workflowRepository, manager, new WorkflowValidationRunner(cellboxProvider.client),
-  id => models.workflowSelection(id), taskCoordinator, error => { void runtimeLog.write({ event: 'workflow.tick.failed', error: String(error) }); });
+  (id, project) => agentModels.workflowSelection(project.id, project.sandbox?.id, id), taskCoordinator,
+  error => { void runtimeLog.write({ event: 'workflow.tick.failed', error: String(error) }); });
 const reports = new ReportService({ repository: webState.reportRepository, state: webState, materials, collector: materialCollector,
-  runner: new ReportRunner({ state: webState, manager, models }), directory: resolve(sharedDataRoot, 'runtime/reports'), coordinator, logger: runtimeLog });
+  runner: new ReportRunner({ state: webState, manager, models, agentModels }), directory: resolve(sharedDataRoot, 'runtime/reports'), coordinator, logger: runtimeLog });
 const knowledge = new KnowledgeService({ coordinator, client: hindsight, hooks: retainHooks });
 // Project tables must exist before the Secret schema's foreign keys are created.
 const initializeSchemas = async () => { await webState.init(); await apiResources.init(); await webState.fileFavoriteRepository.init(); await notifications.init(); await tools.init(); await secrets.init(); await models.init(); await webState.memoryRepository.init(); await webState.materialsRepository.init(); await webState.reportRepository.init(); await webState.workflowRepository.init(); };
 if (coordinator) await coordinator.run('cocell-schema-init', initializeSchemas);
 else await initializeSchemas();
+await agents.migrateModels(models);
 await manager.init();
 memory.start();
 reports.start();
@@ -286,7 +287,7 @@ const publicHost=new URL(publicUrl).host;
 const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean);
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
   inventory, new SharedFiles(sharedDataRoot, true, coordinator), notifications,
-  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, workflows, apiResources, agents, applyAgent, projectDefects);
+  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, workflows, apiResources, agents, projectDefects, agentModels);
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);
 else { const { createServer: createViteServer } = await import('vite'); vite = await createViteServer({ server: { middlewareMode: true, ws:false, hmr:false }, appType: 'spa' }); }
@@ -313,7 +314,7 @@ const nativeRelay = createNativeRelay({ publicUrl, token: process.env.COCELL_ACC
   } }, { name: 'session-activity', observe: event => manager.observeNativeMessage(event) }],
   onError: error => { void runtimeLog.write({ event: 'app_server.observer_or_transport_failed', error }); },
 });
-closeNativeSandboxConnections = id => nativeRelay.closeSandbox(id);
+closeNativeSandboxConnections = nativeRelay.closeSandbox;
 const server = createServer((request, response) => {
   void (async () => {
     if (previewProxy && await previewProxy.handle(request, response)) return;

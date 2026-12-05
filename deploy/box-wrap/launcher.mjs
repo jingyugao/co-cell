@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readlink, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readFile, readlink, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -114,6 +114,25 @@ async function attachSharedFiles(codexHome, sharedDirectory, assets) {
   }
 }
 
+async function removeLegacyProviderTokens(codexHome) {
+  const file = join(codexHome, 'config.toml');
+  const previous = await readFile(file, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!previous?.includes('experimental_bearer_token')) return;
+  let legacyProvider = false;
+  const next = previous.split('\n').filter(line => {
+    if (/^\s*\[/.test(line)) legacyProvider = /^\s*\[model_providers\.["']?cocell_direct_[a-f0-9]{64}["']?\]\s*(?:#.*)?$/.test(line);
+    return !legacyProvider || !/^\s*experimental_bearer_token\s*=/.test(line);
+  }).join('\n');
+  if (next === previous) return;
+  const temporary = file + '.' + randomUUID();
+  try {
+    await writeFile(temporary, next, { flag: 'wx', mode: 0o600 });
+    await rename(temporary, file);
+  } finally { await rm(temporary, { force: true }); }
+}
+
 async function attachCodexHome(agentHome, codexHome) {
   await mkdir(agentHome, { recursive: true });
   const destination = join(agentHome, '.codex');
@@ -143,7 +162,7 @@ function delay(ms, signal) {
   });
 }
 
-async function runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log }) {
+async function runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log, codexOverrides }) {
   // Keep image-provided language environments (PATH, VIRTUAL_ENV, etc.) while
   // withholding Cellbox control variables and Node process injection options.
   const imageEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -161,7 +180,7 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
   // front as a final guard if this function receives config from another caller.
   env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
   // Cellbox is the Sandbox boundary; Codex must not start its nested Linux sandbox.
-  const args = ['app-server', ...config.appServerArgs, '-c', 'sandbox_mode="danger-full-access"',
+  const args = ['app-server', ...config.appServerArgs, ...codexOverrides, '-c', 'sandbox_mode="danger-full-access"',
     '--listen', 'ws://127.0.0.1:4500'];
   if (env.CODEX_MODEL_METADATA_JSON) {
     if (config.appServerArgs.some(value => /^\s*model_catalog_json\s*=/.test(value))) throw new Error('Use model metadata or an explicit model catalog, not both');
@@ -206,7 +225,7 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
   });
 }
 
-export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex,
+export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex, codexOverrides = [],
   agentHome = '/home/agent', sharedDirectory = SHARED_DIRECTORY,
   assets, pollMs = POLL_MS, signal, acpHost, log = message => console.error(`cocell launcher: ${message}`) } = {}) {
   if (!signal) throw new Error('an AbortSignal is required');
@@ -214,6 +233,7 @@ export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex,
   const codexHome = join(cocellDir, 'codex');
   await ensurePrivateDirectory(cocellDir);
   await ensurePrivateDirectory(codexHome);
+  await removeLegacyProviderTokens(codexHome);
   await attachSharedFiles(codexHome, sharedDirectory, assets);
   await attachCodexHome(agentHome, codexHome);
   const configPath = join(sharedDirectory, 'runtime', 'config.json');
@@ -226,7 +246,7 @@ export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex,
         try { host = await acpHost({ workspace, agentHome, sharedDirectory, signal }); }
         catch { log('Claude ACP host unavailable; continuing with Codex App Server'); }
       }
-      try { return await runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log }); }
+      try { return await runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log, codexOverrides }); }
       finally { await host?.close(); }
     }
     await delay(pollMs, signal);

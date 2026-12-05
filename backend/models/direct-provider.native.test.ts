@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Codex, CodexAppServerClient, type Thread } from '../../packages/agentcore/src/index.mjs';
@@ -55,22 +55,27 @@ test('native threads use channels directly and preserve history across endpoint 
       'model_providers.legacy': { name: 'legacy', base_url: `${upstreamUrl}/a/v1`, wire_api: 'responses', experimental_bearer_token: 'key-a', supports_websockets: false },
     } }), 'Remember the first message.');
     const session = { id: '11111111-1111-4111-8111-111111111111', settings: { model: 'gpt-6-sol' } } as Session;
-    const direct = await collect(codex.resumeThread(legacy, { ...common, ...await provider.threadOptions(session) }), 'Second message.');
+    const options = () => provider.threadOptions(session, undefined, async (id, credential) => {
+      const path = join(home, id);
+      await writeFile(path, credential + '\n', { mode: 0o600 });
+      return path;
+    });
+    const direct = await collect(codex.resumeThread(legacy, { ...common, ...await options() }), 'Second message.');
     assert.notEqual(direct, legacy, 'the loaded legacy thread must adopt the direct provider');
-    const unchanged = await collect(codex.resumeThread(direct, { ...common, ...await provider.threadOptions(session) }), 'Third message.');
+    const unchanged = await collect(codex.resumeThread(direct, { ...common, ...await options() }), 'Third message.');
     assert.equal(unchanged, direct, 'an unchanged channel must retain the native thread');
     channel = 'b';
     key = 'key-b';
-    const changed = await collect(codex.resumeThread(direct, { ...common, ...await provider.threadOptions(session) }), 'Fourth message.');
+    const changed = await collect(codex.resumeThread(direct, { ...common, ...await options() }), 'Fourth message.');
     assert.notEqual(changed, direct, 'a changed endpoint must adopt the new direct provider');
     key = 'rotated-key-b';
-    const rotated = await collect(codex.resumeThread(changed, { ...common, ...await provider.threadOptions(session) }), 'Fifth message.');
+    const rotated = await collect(codex.resumeThread(changed, { ...common, ...await options() }), 'Fifth message.');
     assert.notEqual(rotated, changed, 'a changed key must be adopted by the loaded thread');
     await codex.close(); await client.close();
     client = await CodexAppServerClient.spawn({ command: resolve('node_modules/.bin/codex'), args: ['app-server'], cwd: home,
       env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NO_PROXY: '127.0.0.1,localhost' } });
     codex = new Codex({ appServerClient: client });
-    const restored = await collect(codex.resumeThread(rotated, { ...common, ...await provider.threadOptions(session) }), 'After restart.');
+    const restored = await collect(codex.resumeThread(rotated, { ...common, ...await options() }), 'After restart.');
     assert.equal(restored, rotated, 'a restored direct thread must retain its conversation');
     assert.deepEqual(requests.map(request => [request.path, request.key]), [
       ['/a/v1/responses', 'Bearer key-a'], ['/a/v1/responses', 'Bearer key-a'], ['/a/v1/responses', 'Bearer key-a'],

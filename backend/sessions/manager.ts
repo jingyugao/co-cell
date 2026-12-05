@@ -1,4 +1,5 @@
-import type { ModelService } from '../models/service.js';
+import { generateSessionTitle, type ModelService } from '../models/service.js';
+import type { AgentModels } from '../models/agent-models.js';
 import { traced, traceEvent } from '@co-cell/sandbox';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -183,7 +184,9 @@ export class SessionManager {
   private claude?: ClaudeBoxClient;
   setClaudeRuntime(client: ClaudeBoxClient) { this.claude = client; }
   private models?: ModelService;
+  private agentModels?: AgentModels;
   setModelService(models: ModelService) { this.models = models; }
+  setAgentModels(models: AgentModels) { this.agentModels = models; }
   private projectFileReader?: import('../workspaces/project-file-reader.js').ProjectFileReader;
   setProjectFileReader(reader: import('../workspaces/project-file-reader.js').ProjectFileReader) { this.projectFileReader = reader; }
   setImageCatalog(catalog: ImageCatalog) { this.imageCatalog = catalog; }
@@ -556,7 +559,9 @@ export class SessionManager {
     const fallback = Array.from(prompt.slice(0, 4000).replace(/\s+/g, ' ')).slice(0, 60).join('').trimEnd();
     const initialTitle = fallback === session.title ? `「${fallback}」` : fallback;
     if (!await this.state.replaceSessionTitle!(id, threadId, session.title, initialTitle)) return;
-    const title = await this.models?.generateSessionTitle(session.settings, prompt);
+    const title = this.agentModels && session.settings.executionMode === 'sandbox'
+      ? await generateSessionTitle(await this.agentModels.selection(session, session.settings, 'resume'), prompt)
+      : await this.models?.generateSessionTitle(session.settings, prompt);
     if (title && title !== initialTitle && title !== session.title && !this.closing)
       await this.state.replaceSessionTitle!(id, threadId, initialTitle, title);
   }
@@ -1147,7 +1152,10 @@ export class SessionManager {
   }
 
   private async boundClaudeModel(session: Session) {
-    const selected = await this.claudeModels.claudeSelection(session.settings);
+    await this.claude?.prepare(session);
+    const selected = this.agentModels
+      ? (await this.agentModels.selection(session, session.settings, 'resume'))!
+      : await this.claudeModels.claudeSelection(session.settings);
     // Pin a legacy name-only session once its channel can be identified unambiguously.
     if (!session.settings.modelEntryId) {
       session.settings.modelEntryId = selected.modelEntryId;
@@ -2048,8 +2056,9 @@ export class SessionManager {
     const session = await this.readMetadata(id);
     if (!session.managedBy || session.threadId !== threadId) throw new HttpError(409, '工作台线程身份已变化');
     const sandboxPolicy = { type: session.managedBy.writable ? 'workspaceWrite' : 'readOnly', networkAccess: false };
+    const model = (await this.agentModels?.selection(session, session.settings, 'resume'))?.model ?? session.settings.model;
     const result = await this.sandbox!.nativeRequest!(session, 'turn/start', { threadId, sandboxPolicy, outputSchema,
-      input: [{ type: 'text', text: prompt, text_elements: [] }], model: session.settings.model }, guard);
+      input: [{ type: 'text', text: prompt, text_elements: [] }], model }, guard);
     if (!result.turn?.id) throw new HttpError(502, '工作台提交结果未知');
     return String(result.turn.id);
   }
@@ -2067,14 +2076,19 @@ export class SessionManager {
       const claude = input.agentKind === 'claude-code';
       if (claude && (!this.claude || executionMode !== 'sandbox'))
         throw new HttpError(409, 'Claude Code 需要支持 ACP 的 Sandbox');
-      const modelDefaults = claude ? await this.claudeModels.claudeDefaultSelection() : await this.models?.defaultSelection();
+      const agentModels = executionMode === 'sandbox' ? this.agentModels : undefined;
+      const agentConfig = await agentModels?.config(project?.id, project?.sandbox?.id);
+      const modelDefaults = agentConfig ? (claude ? agentConfig.claudeDefaults : agentConfig.defaults)
+        : claude ? await this.claudeModels.claudeDefaultSelection() : await this.models?.defaultSelection();
       if (claude && !modelDefaults && !input.settings?.model)
-        throw new HttpError(409, '请先在模型管理中配置 Claude Code 模型');
+        throw new HttpError(409, '请先在项目 Agent 中配置 Claude Code');
       const proposed = { ...this.defaults, ...modelDefaults,
         ...(executionMode !== this.defaults.executionMode ? { networkAccessEnabled: executionMode === 'sandbox' } : {}), ...input.settings,
         ...(project ? { executionMode: project.executionMode, workingDirectory: project.workingDirectory } : {}), };
       if (input.settings?.model !== undefined && !input.settings.modelEntryId) delete proposed.modelEntryId;
-      const selected = claude ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
+      const selected = agentModels ? await agentModels.selection({ projectId: project?.id, sandbox: project?.sandbox,
+        agentKind: input.agentKind }, proposed, 'new')
+        : claude ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
       const settings = await this.validateSettings({ ...proposed, ...(selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) });
       if (!project && settings.executionMode === 'sandbox') {
         project = await this.projects.create({ name: input.title ?? '新项目' }, settings);
@@ -2149,7 +2163,8 @@ export class SessionManager {
       !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort'].includes(key)))
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
-    if (changedModel) selected = session.agentKind === 'claude-code'
+    if (changedModel) selected = this.agentModels && session.settings.executionMode === 'sandbox'
+      ? await this.agentModels.selection(session, proposed, 'update') : session.agentKind === 'claude-code'
       ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
     const settings = input.settings ? await this.validateSettings({ ...proposed, ...(selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) }) : normalizeExecutionSettings(session.settings, session.managedBy);
     this.lookup(id);
@@ -2482,7 +2497,9 @@ export class SessionManager {
       }
     }
     if (this.active.has(id) || running()) throw new HttpError(409, '当前会话已有任务正在执行');
-    await this.models?.selection(session.settings);
+    if (this.agentModels && session.settings.executionMode === 'sandbox')
+      await this.agentModels.selection(session, session.settings, 'resume');
+    else await this.models?.selection(session.settings);
     if (session.projectId && session.settings.executionMode === 'sandbox') {
       await this.ensureProjectSandbox(session.projectId);
       if (this.closing) throw new HttpError(503, '服务正在关闭');

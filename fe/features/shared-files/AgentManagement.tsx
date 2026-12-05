@@ -3,6 +3,7 @@ import type { AgentProfile, RemoteSkill } from '../../../protocol/agent-profile-
 import type { ProjectSummary } from '../../../protocol/types';
 import { api } from '../../lib/api';
 import FileEditor from './SharedFilesPage';
+import AgentHarnessFields, { harnessDraft, harnessInput, harnessLabels } from './AgentHarnessFields';
 
 export default function AgentManagement({
   onMenu,
@@ -15,7 +16,7 @@ export default function AgentManagement({
 }) {
   const [agents, setAgents] = useState<AgentProfile[]>([]),
     [id, setId] = useState('default');
-  const [mode, setMode] = useState<'' | 'create' | 'rename' | 'import'>('');
+  const [mode, setMode] = useState<'' | 'create' | 'edit' | 'import' | 'skill'>('');
   const [name, setName] = useState(''),
     [description, setDescription] = useState(''),
     [copy, setCopy] = useState(false);
@@ -25,8 +26,14 @@ export default function AgentManagement({
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [dirty, setDirty] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [coCellSkillEnabled, setCoCellSkillEnabled] = useState(true);
+  const [skillRevision, setSkillRevision] = useState('');
+  const [harnesses, setHarnesses] = useState(() => harnessDraft());
   const [generation, reloadEditor] = useState(0);
   const agent = agents.find((a) => a.id === id);
+  const runtime = harnessInput(harnesses);
+  const runtimeChanged = JSON.stringify(runtime) !== JSON.stringify(harnessInput(harnessDraft(agent?.harnesses)));
   const used = projects.filter((p) => (p.agentProfileId ?? 'default') === id);
   async function refresh() {
     setAgents(await api<AgentProfile[]>('/api/agents'));
@@ -46,12 +53,16 @@ export default function AgentManagement({
     if (dirty) reloadEditor((n) => n + 1);
     setMode(next);
     setError('');
-    setName(next === 'rename' ? agent!.name : '');
-    setDescription(next === 'rename' ? agent!.description : '');
+    setNotice('');
+    setName(next === 'edit' ? agent!.name : '');
+    setDescription(next === 'edit' ? agent!.description : '');
+    setHarnesses(harnessDraft(next === 'edit' ? agent?.harnesses : undefined));
     setRepo('');
     setDir('');
     setRef('HEAD');
     setCopy(false);
+    setCoCellSkillEnabled(next === 'skill' ? agent?.coCellSkillEnabled ?? true : true);
+    setSkillRevision(agent?.revision ?? '');
   }
   async function mutate(action: () => Promise<AgentProfile>) {
     setBusy(true);
@@ -61,7 +72,10 @@ export default function AgentManagement({
       setAgents((old) => [...old.filter((a) => a.id !== saved.id), saved]);
       setId(saved.id);
       setMode('');
+      setHarnesses(harnessDraft());
       reloadEditor((n) => n + 1);
+      if (mode === 'skill') setNotice('CoCell Skill 已保存。');
+      if (mode === 'edit' && runtimeChanged) setNotice('运行配置已保存。');
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存失败');
     } finally {
@@ -74,6 +88,27 @@ export default function AgentManagement({
       body: JSON.stringify({ ...source, expectedRevision: agent!.revision }),
     });
   }
+  function updateAgent() {
+    if (mode === 'import') return importSkill({ name, repository, directory, ref });
+    if (mode === 'skill') return api<AgentProfile>('/api/agents/' + id + '/cocell-skill', {
+      method: 'PUT',
+      body: JSON.stringify({ coCellSkillEnabled, expectedRevision: skillRevision }),
+    });
+    return api<AgentProfile>(mode === 'create' ? '/api/agents' : '/api/agents/' + id, {
+      method: mode === 'create' ? 'POST' : 'PATCH',
+      body: JSON.stringify({
+        name,
+        description,
+        ...(mode === 'create' ? { harnesses: runtime, coCellSkillEnabled, ...(copy ? { copyFrom: id } : {}) }
+          : { expectedRevision: skillRevision, ...(runtimeChanged ? { harnesses: runtime } : {}) }),
+      }),
+    });
+  }
+  const skillOption = <label className="agent-skill-option">
+    <input type="checkbox" checked={coCellSkillEnabled} disabled={busy}
+      onChange={event => setCoCellSkillEnabled(event.target.checked)} />
+    <span>CoCell Skill</span>
+  </label>;
   return (
     <main className="main-pane shared-files-page">
       <header className="topbar">
@@ -81,7 +116,7 @@ export default function AgentManagement({
           ☰
         </button>
         <div className="breadcrumbs">
-          <span>工作空间</span>
+          <span>系统管理</span>
           <span>/</span>
           <strong>Agent 管理</strong>
         </div>
@@ -103,7 +138,9 @@ export default function AgentManagement({
                 if (discard()) {
                   setId(e.target.value);
                   setMode('');
+                  setHarnesses(harnessDraft());
                   setError('');
+                  setNotice('');
                 }
               }}
             >
@@ -116,8 +153,11 @@ export default function AgentManagement({
           </label>
           {agent && (
             <>
-              <button className="secondary-button" disabled={busy} onClick={() => start('rename')}>
-                编辑名称与说明
+              <button className="secondary-button" disabled={busy} onClick={() => start('edit')}>
+                编辑 Agent
+              </button>
+              <button className="secondary-button" disabled={busy} onClick={() => start('skill')}>
+                配置 CoCell Skill
               </button>
               <button className="secondary-button" disabled={busy} onClick={() => start('import')}>
                 导入 GitHub skill
@@ -126,6 +166,10 @@ export default function AgentManagement({
           )}
         </div>
         {agent?.description && <p>{agent.description}</p>}
+        {agent && !mode && <p className="agent-usage">{(['codex', 'claude-code'] as const).flatMap(kind => {
+          const entry = agent.harnesses?.[kind];
+          return entry ? [harnessLabels[kind] + ' · ' + entry.model] : [];
+        }).join('　') || '未配置运行端点'}</p>}
         {agent && <p className="agent-usage">使用项目 · {used.map((p) => p.name).join('、') || '暂无'}</p>}
         {error && (
           <p className="shared-files-error" role="alert">
@@ -133,7 +177,13 @@ export default function AgentManagement({
             <button
               onClick={() =>
                 void refresh()
-                  .then(() => setError(''))
+                  .then(() => {
+                    setError('');
+                    if (mode === 'skill' || mode === 'edit') {
+                      setMode('');
+                      setHarnesses(harnessDraft());
+                    }
+                  })
                   .catch((e) => setError(e.message))
               }
             >
@@ -141,26 +191,16 @@ export default function AgentManagement({
             </button>
           </p>
         )}
+        {notice && <p className="shared-files-message" role="status">{notice}</p>}
         {mode && (
           <form
             className="agent-config-form"
             onSubmit={(e) => {
               e.preventDefault();
-              void mutate(() =>
-                mode === 'import'
-                  ? importSkill({ name, repository, directory, ref })
-                  : api<AgentProfile>(mode === 'create' ? '/api/agents' : '/api/agents/' + id, {
-                      method: mode === 'create' ? 'POST' : 'PATCH',
-                      body: JSON.stringify({
-                        name,
-                        description,
-                        ...(mode === 'create' && copy ? { copyFrom: id } : {}),
-                      }),
-                    }),
-              );
+              void mutate(updateAgent);
             }}
           >
-            <label>
+            {mode !== 'skill' && <label>
               {mode === 'import' ? 'Skill 名称' : 'Agent 名称'}
               <input
                 value={name}
@@ -169,8 +209,10 @@ export default function AgentManagement({
                 pattern={mode === 'import' ? '[a-z0-9][a-z0-9\\-]{0,63}' : undefined}
                 onChange={(e) => setName(e.target.value)}
               />
-            </label>
-            {mode === 'import' ? (
+            </label>}
+            {mode === 'skill' ? (
+              skillOption
+            ) : mode === 'import' ? (
               <>
                 <label>
                   GitHub 仓库
@@ -203,17 +245,27 @@ export default function AgentManagement({
                 </label>
                 {mode === 'create' && agent && (
                   <label>
-                    <input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} />
+                    <input type="checkbox" checked={copy} onChange={(event) => {
+                      setCopy(event.target.checked);
+                      setCoCellSkillEnabled(event.target.checked ? agent.coCellSkillEnabled ?? true : true);
+                    }} />
                     复制「{agent.name}」的规则与 skills
                   </label>
                 )}
+                {mode === 'create' && skillOption}
+                <AgentHarnessFields draft={harnesses} disabled={busy} onChange={setHarnesses} />
+                {(mode === 'create' || runtimeChanged) && !runtime.codex && !runtime['claude-code'] &&
+                  <p className="agent-usage">请至少启用一个执行引擎。</p>}
               </>
             )}
             <div>
-              <button disabled={busy} className="primary-button">
+              <button disabled={busy || (mode === 'create' || mode === 'edit' && runtimeChanged) && !runtime.codex && !runtime['claude-code']} className="primary-button">
                 {busy ? '处理中…' : mode === 'import' ? '导入' : '保存'}
               </button>{' '}
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => setMode('')}>
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => {
+                setMode('');
+                setHarnesses(harnessDraft());
+              }}>
                 取消
               </button>
             </div>

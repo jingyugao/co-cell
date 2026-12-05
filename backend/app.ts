@@ -5,6 +5,7 @@ import { installApiResourceRoutes } from './resource-proxy/routes.js';
 import type { ApiResourceStore } from './resource-proxy/store.js';
 import { installModelRoutes } from './models/routes.js';
 import type { ModelService } from './models/service.js';
+import type { AgentModels } from './models/agent-models.js';
 import { installMemoryRoutes } from './memory/routes.js';
 import type { MemoryService } from './memory/service.js';
 import { installKnowledgeRoutes } from './knowledge/routes.js';
@@ -43,7 +44,7 @@ import { installFileFavoriteRoutes } from './file-favorites/routes.js';
 import { MAX_TOOL_PACKAGE_BASE64 } from './tools/packages.js';
 import type { FileFavoriteRepository } from './file-favorites/repository.js';
 
-export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, workflows?: WorkflowService, apiResources?: ApiResourceStore, agents?: AgentProfiles, applyAgent?: (id:string) => Promise<string>, projectDefects?: ProjectDefects) {
+export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, workflows?: WorkflowService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
   app.all('/internal/hindsight/*', c => c.body(null, 403));
@@ -103,9 +104,14 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
 
   app.get('/api/config', async c => {
     if (!models) return c.json(config);
-    const catalog = await models.sessionModelConfig();
+    const projectId = c.req.query('projectId');
+    const project = projectId ? manager.listProjects().find(item => item.id === projectId) : undefined;
+    if (projectId && !project) throw new HttpError(404, '项目不存在');
+    const catalog = agentModels && (!project || project.executionMode === 'sandbox')
+      ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id) : await models.sessionModelConfig();
     return c.json({ ...config, ...catalog, defaults: { ...config.defaults, ...catalog.defaults },
-      capabilities: { ...config.capabilities, claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
+      capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
+        claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
   });
   app.post('/api/diagnostics/page-load', async c => {
     let payload: unknown;
@@ -124,7 +130,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installWorkflowRoutes(app, workflows);
   installFileFavoriteRoutes(app, manager, fileFavorites);
   installProjectsRoutes(app, manager, operatorAccess?.previewSubdomains
-    ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents, applyAgent);
+    ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents);
   if (projectDefects) installProjectDefectRoutes(app, projectDefects);
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);

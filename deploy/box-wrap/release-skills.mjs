@@ -1,5 +1,5 @@
 // Install only release-owned links. Personal skills in the same directories survive upgrades.
-import { mkdir, readdir, readlink, rename, rm, symlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readlink, rename, rm, symlink } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -11,9 +11,15 @@ async function entries(directory) {
 }
 
 export async function attachReleaseSkills({ release, assets, home, workspace }) {
+  const disabled = await lstat(join(assets, 'cocell-skill-disabled')).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const sources = [join(assets, 'skills')];
+  // Project skills override same-name release skills.
+  if (!disabled) sources.unshift(join(release, 'product/cocell/skills'));
   const desired = new Map();
-  // The project can supply a same-name skill. All other CoCell skills stay installed.
-  for (const source of [join(release, 'product/cocell/skills'), join(assets, 'skills')]) {
+  for (const source of sources) {
     for (const entry of await entries(source)) {
       if (entry.isDirectory()) desired.set(entry.name, join(source, entry.name));
     }

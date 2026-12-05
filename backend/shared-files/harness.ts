@@ -8,7 +8,7 @@ async function readRevision(file: string) {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 }
 
-export async function requireHarnessRelease(shared: string, requested?: string) {
+export async function requireHarnessRelease(shared: string, requested?: string, agentRuntime = false) {
   const root = join(shared, 'harness');
   const revision = requested ?? await readRevision(join(root, 'current'));
   if (!revision) throw new Error('尚未发布 Harness');
@@ -17,6 +17,15 @@ export async function requireHarnessRelease(shared: string, requested?: string) 
   await access(join(release, 'launch'), constants.X_OK);
   await access(join(release, 'protected/setup'), constants.X_OK);
   await access(join(release, 'apply-agent.mjs'), constants.R_OK);
+  if (agentRuntime) {
+    try {
+      await access(join(release, 'agent-cli.mjs'), constants.R_OK);
+      await access(join(release, 'agent-cli/codex'), constants.X_OK);
+      await access(join(release, 'agent-cli/claude'), constants.X_OK);
+    } catch (error) {
+      throw new Error('所选 Harness 无法读取 Sandbox 已安装的 Agent 运行配置', { cause: error });
+    }
+  }
   return revision;
 }
 

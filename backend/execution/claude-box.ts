@@ -54,9 +54,12 @@ export class ClaudeBoxClient {
     await (await this.request(box, '/sessions/' + encodeURIComponent(session), { method: 'PUT' })).arrayBuffer();
   }
 
+  async prepare(session: Session) {
+    await this.prepareHooks?.(session);
+  }
+
   private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile',
     selected: ModelSelection, input: Record<string, unknown>) {
-    await this.prepareHooks?.(session);
     const effort = session.settings.claudeEffort;
     if (effort && effort !== 'default' && (await this.health(box)).supportsEffort !== true)
       throw new HttpError(409, '当前 Sandbox 镜像不支持设置 Claude 推理强度，请选择默认或升级镜像');
@@ -67,7 +70,8 @@ export class ClaudeBoxClient {
       ...(selected.apiKey && selected.authMode !== 'bearer' ? { ANTHROPIC_API_KEY: selected.apiKey }
         : { ANTHROPIC_AUTH_TOKEN: selected.apiKey || anonymousClaudeToken }) };
     return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, { method: 'POST',
-      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, model: selected.model, effort, env }) }, selected.apiKey);
+      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort,
+        ...(selected.installedAgent ? { installedAgent: true } : { model: selected.model, env }) }) }, selected.apiKey);
   }
 
   async submit(box: string, session: Session, selected: ModelSelection, id: string, prompt: string, images: string[]) {

@@ -1,0 +1,92 @@
+import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import type { AgentHarnessConfig, AgentHarnesses, AgentHarnessInput } from '../../protocol/agent-profile-types.js';
+import type { AgentKind } from '../../protocol/types.js';
+import type { SecretCrypto } from '../secrets/crypto.js';
+import { anthropicBaseUrl, validateEndpoint, type ModelSelection } from '../models/service.js';
+import { HttpError } from '../../util/errors.js';
+
+export const harnessKinds = ['codex', 'claude-code'] as const;
+
+export function harnessBaseUrl(kind: AgentKind, value: string): string {
+  const endpoint = new URL(validateEndpoint(value));
+  const path = endpoint.pathname.replace(/\/+$/, '');
+  const normalized = kind === 'codex' ? endpoint.origin + path.replace(/(?:\/responses)+$/i, '') : anthropicBaseUrl(endpoint.href);
+  if (normalized.length > 2048) throw new HttpError(400, 'Endpoint 规范化后不能超过 2048 字符');
+  return normalized;
+}
+
+const runtimeInput = z.object({
+  endpoint: z.string().trim().min(1).max(2048),
+  model: z.string().trim().min(1).max(200).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '模型名称无效'),
+  credential: z.string().trim().max(4096).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '凭据格式无效').nullable().optional(),
+}).strict();
+export const agentHarnessInput = z.object({
+  codex: runtimeInput.optional(),
+  'claude-code': runtimeInput.extend({ authMode: z.enum(['api-key', 'bearer']).optional() }).optional(),
+}).strict().refine(input => Boolean(input.codex || input['claude-code']), '至少启用一个执行引擎');
+
+type StoredHarness = Omit<AgentHarnessConfig, 'hasCredential'> & {
+  ciphertext?: string;
+  claudeModelAliases?: ModelSelection['claudeModelAliases'];
+};
+export interface StoredAgentHarnesses {
+  harnesses: AgentHarnesses<StoredHarness>;
+}
+export const agentCodexProvider = (entry: StoredHarness) =>
+  'cocell_agent_' + createHash('sha256').update(JSON.stringify([entry.endpoint, entry.ciphertext])).digest('hex');
+
+const context = 'agent-harness-credential-v1';
+
+export class AgentHarnessCredentials {
+  constructor(private readonly crypto: SecretCrypto) {}
+
+  configure(input: AgentHarnesses<AgentHarnessInput>, previous?: StoredAgentHarnesses): StoredAgentHarnesses {
+    const validated = agentHarnessInput.parse(input);
+    const harnesses: AgentHarnesses<StoredHarness> = {};
+    for (const kind of harnessKinds) {
+      const entry = validated[kind];
+      if (!entry) continue;
+      const old = previous?.harnesses[kind];
+      const { model, credential } = entry;
+      const endpoint = harnessBaseUrl(kind, entry.endpoint);
+      if (old?.ciphertext && credential !== null && !credential && new URL(endpoint).origin !== new URL(old.endpoint).origin)
+        throw new HttpError(400, 'Endpoint 来源已变更，请输入新凭据或清除已保存的凭据');
+      const ciphertext = credential === null ? undefined : credential
+        ? this.crypto.seal(kind, context, Buffer.from(credential)) : old?.ciphertext;
+      harnesses[kind] = { endpoint, model,
+        ...(kind === 'claude-code' ? { authMode: validated[kind]?.authMode ?? old?.authMode ?? 'api-key' } : {}),
+        ...(ciphertext ? { ciphertext } : {}),
+        ...(old?.claudeModelAliases ? { claudeModelAliases: old.claudeModelAliases } : {}) };
+    }
+    return { harnesses };
+  }
+
+  migrate(defaults: AgentHarnesses<ModelSelection>): StoredAgentHarnesses {
+    const harnesses: AgentHarnesses<StoredHarness> = {};
+    for (const kind of harnessKinds) {
+      const entry = defaults[kind];
+      if (!entry) continue;
+      const { model, endpoint, authMode, apiKey, claudeModelAliases } = entry;
+      harnesses[kind] = { model, endpoint: harnessBaseUrl(kind, endpoint), authMode, claudeModelAliases,
+        ...(apiKey ? { ciphertext: this.crypto.seal(kind, context, Buffer.from(apiKey)) } : {}) };
+    }
+    return { harnesses };
+  }
+
+  open(kind: AgentKind, entry: StoredHarness): string {
+    if (!entry.ciphertext) return '';
+    try { return this.crypto.open(kind, context, entry.ciphertext).toString('utf8'); }
+    catch { throw new HttpError(500, 'Agent 凭据无法解密，请重新配置'); }
+  }
+}
+
+export function publicHarnesses(runtime: StoredAgentHarnesses | undefined): AgentHarnesses<AgentHarnessConfig> | undefined {
+  if (!runtime) return;
+  const result: AgentHarnesses<AgentHarnessConfig> = {};
+  for (const kind of harnessKinds) {
+    const entry = runtime.harnesses[kind];
+    if (entry) result[kind] = { endpoint: entry.endpoint, model: entry.model, authMode: entry.authMode, hasCredential: Boolean(entry.ciphertext) };
+  }
+  return result;
+}

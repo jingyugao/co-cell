@@ -51,8 +51,12 @@ class CellboxRelease:
         runsc = controller.get("runsc") or "/usr/local/bin/runsc"
         if not isinstance(runsc, str):
             raise RuntimeError("Cellbox runtime preflight requires controller.runsc to be a path")
-        checks = (("flags",), ("help", "create"))
-        required_flags = ("-restore-page-loading", "-no-root-container")
+        # Cellbox restores checkpoints with --background-load and creates the
+        # deferred root container with -no-root-container. Check the actual
+        # subcommands used by the current adapter rather than the retired
+        # global restore-page-loading switch.
+        checks = (("help", "restore"), ("help", "create"))
+        required_flags = ("-background-load", "-no-root-container")
         for check, required_flag in zip(checks, required_flags):
             command = " ".join(check)
             args = self.kube("exec", "deployment/cellbox-server", "-c", "server", "--",

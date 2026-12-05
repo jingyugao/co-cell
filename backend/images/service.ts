@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CellboxClient, CellboxError } from '../../packages/sandbox/src/providers/cellbox/client.js';
 import type { ManagedImage, AddImageRepositoryInput, RegistryAuth, SyncImageVersionInput, ProjectImageSelection, ImageVersionUsage, DefaultImageSelection } from '../../protocol/image-types.js';
 import type { Project } from '../../protocol/types.js';
+import type { HarnessImport } from '../../protocol/harness-types.js';
 import type { ImageCatalogStore, ImageRecord, ImageVersionRecord } from './store.js';
 import { isMountedImageRevision, prepareImageRequest } from './build-command.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
@@ -30,6 +31,17 @@ export class ImageCatalog {
     private options: { defaultTemplateId?: string; defaultRevisionId?: string } = {}) {}
 
   async init() { await this.loadRecords(); }
+  listHarnessReleases() { return this.client.listHarnessReleases(this.profileId); }
+  async importHarnessRelease(image: string): Promise<HarnessImport> {
+    const { id, status } = await this.client.importHarnessRelease(this.profileId, image);
+    return { id, status };
+  }
+  async harnessImport(id: string): Promise<HarnessImport> {
+    const operation = await this.client.getOperation(id);
+    if (operation.kind !== 'harness-import') throw new HttpError(404, 'Harness 导入任务不存在');
+    return { id: operation.id, status: operation.status,
+      error: operation.error && redactCredentials(operation.error.message) };
+  }
   private async loadRecords() {
     const records = await this.store.listImages();
     this.records = new Map(records.map(image => [image.id, image]));

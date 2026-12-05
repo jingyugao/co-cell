@@ -38,7 +38,7 @@ export async function proxyProjectService(manager: Pick<SessionManager, 'project
 }
 
 export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
-  previewHosts?: { publicUrl: string; token: string }, images?: ImageCatalog, agents?: AgentProfiles, applyAgent?: (id:string) => Promise<string>) {
+  previewHosts?: { publicUrl: string; token: string }, images?: ImageCatalog, agents?: AgentProfiles) {
   app.post('/api/projects/:id/archive', async c => {
     const body = await c.req.text();
     let parsed: unknown;
@@ -117,10 +117,6 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
   app.all('/api/projects/:id/service/:port', service);
   app.all('/api/projects/:id/service/:port/*', service);
 
-  app.post('/api/projects/:id/agent/apply',async c => {
-    if (!applyAgent) throw new HttpError(503,'Agent 管理尚未初始化');
-    return c.json({revision:await applyAgent(c.req.param('id'))});
-  });
   const agentProfileId = z.string().max(64).refine(async id => { if (!agents) return id === 'default'; await agents.get(id); return true; },'Agent 不存在').optional();
   const projectSchema = z.object({ agentProfileId, name: z.string().trim().min(1).max(100), requirementUrl: z.string().trim().max(4096).url().refine(value => /^https?:\/\//i.test(value), '仅支持 HTTP 或 HTTPS 链接').nullable().optional() }).strict();
   app.get('/api/projects', async c => {

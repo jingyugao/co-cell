@@ -143,7 +143,6 @@ function ProjectCard({ agents, project, resumeTimeline, config, onRefresh, onUpd
 }) {
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [agentStatus, setAgentStatus] = useState('');
   const [showToolGrants, setShowToolGrants] = useState(false);
   const [error, setError] = useState('');
   const pending = useRef(false);
@@ -268,20 +267,8 @@ function ProjectCard({ agents, project, resumeTimeline, config, onRefresh, onUpd
     {agents.length > 0 && !completed && <div className="project-agent-control">
       <label>项目 Agent <select value={project.agentProfileId ?? 'default'} disabled={busy} onChange={event => {
         const agentProfileId = event.target.value;
-        void run('切换 Agent', async () => {
-          setAgentStatus('');
-          await onUpdate(project.id, { agentProfileId });
-          setAgentStatus('已切换，启动会话时使用新配置');
-        });
+        void run('切换 Agent', () => onUpdate(project.id, { agentProfileId }));
       }}>{agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-      {sandboxView.state === 'running' && !archived && <button className="secondary-button" disabled={busy} onClick={() =>
-        void run('应用 Agent 配置', async () => {
-          setAgentStatus('');
-          const result = await api<{ revision: string }>(`/api/projects/${project.id}/agent/apply`, { method: 'POST' });
-          setAgentStatus('已应用 ' + result.revision.slice(0, 8));
-        })
-      }>应用最新 Agent 配置</button>}
-      {agentStatus && <span role="status">{agentStatus}</span>}
     </div>}
     {completed ? <section className="project-action-group" aria-label="项目操作"><h3>项目操作</h3><div className="project-card-actions">
       <button className="primary-button" disabled={busy} onClick={() => void changeStatus()}>{busy ? '处理中…' : '恢复'}</button>

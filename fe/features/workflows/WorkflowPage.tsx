@@ -210,9 +210,6 @@ export default function WorkflowPage({ runId, projectId }: { runId?: string; pro
       void api<ProjectSummary[]>('/api/projects', { signal: controller.signal }).then(ps => {
         if (live) setProjects(ps.filter(p => p.executionMode === 'sandbox' && p.status === 'active'));
       }).catch(onFailure);
-      void api<AppConfig>('/api/config', { signal: controller.signal }).then(config => {
-        if (live) setModels(config.modelOptions ?? []);
-      }).catch(onFailure);
     }
     return () => {
       live = false;
@@ -220,6 +217,17 @@ export default function WorkflowPage({ runId, projectId }: { runId?: string; pro
       clearTimeout(timer);
     };
   }, [runId, projectId]);
+  useEffect(() => {
+    if (runId || !selectedProject) return;
+    const controller = new AbortController();
+    setModels([]);
+    setLeadModel('');
+    setWorkerModel('');
+    void api<AppConfig>('/api/config?projectId=' + encodeURIComponent(selectedProject), { signal: controller.signal })
+      .then(config => { if (!controller.signal.aborted) setModels(config.modelOptions ?? []); })
+      .catch(error => { if (!controller.signal.aborted) setError(errorMessage(error)); });
+    return () => controller.abort();
+  }, [runId, selectedProject]);
   async function submit(path: string, body: Record<string, unknown>, create = false) {
     if (mutation.current) return;
     mutation.current = true;

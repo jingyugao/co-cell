@@ -156,7 +156,10 @@ def pack(artifacts, node, output, assets=None):
             with tarfile.open(source, "r|gz") as archive:
                 copy_members(archive, root / folder, prefix, only)
         product_assets(root, assets)
-        for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "release-skills.mjs", "release-shell.mjs", "acp/host.mjs", "acp/server.mjs", "acp/questions.mjs"):
+        for executable, kind in (("codex", "codex"), ("claude", "claude-code")):
+            script(root / "agent-cli" / executable,
+                   'root=${0%/*}/..\nexec "$root/bin/node" "$root/agent-cli.mjs" ' + kind + ' "$@"')
+        for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs", "acp/host.mjs", "acp/server.mjs", "acp/questions.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)
         (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$PATH:$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')
@@ -183,6 +186,20 @@ def pack(artifacts, node, output, assets=None):
         finally:
             staged.unlink(missing_ok=True)
     print(file_hash(output).hexdigest())
+
+
+def build_image(bundle, image):
+    with tempfile.TemporaryDirectory(prefix="cocell-harness-image-") as temp:
+        context = Path(temp)
+        archive = context / "harness.tar.gz"
+        shutil.copyfile(bundle, archive)
+        revision = file_hash(archive).hexdigest()
+        subprocess.run([
+            "docker", "build", "--network=none", "--platform=linux/amd64",
+            "--file", str(PRODUCT / "Harness.Dockerfile"), "--tag", image,
+            "--build-arg", f"HARNESS_REVISION={revision}", str(context),
+        ], check=True)
+    print(revision)
 
 
 def prepare_protected_release(shared, dest):
@@ -270,6 +287,9 @@ if __name__ == "__main__":
     build.add_argument("--artifacts", type=Path, default=PRODUCT / "artifacts")
     build.add_argument("--node", type=Path, default=shutil.which("node"))
     build.add_argument("--assets", type=Path, default=os.environ.get("COCELL_HARNESS_ASSETS"), help="Directory containing release AGENTS.md, docs/, skills/<name>/SKILL.md and cli/*.js or *.mjs")
+    image = commands.add_parser("image", help="Build a standalone Harness image from a release archive")
+    image.add_argument("bundle", type=Path)
+    image.add_argument("--image", required=True, help="Docker image tag to build")
     build.add_argument("--output", type=Path, required=True)
     install = commands.add_parser("publish", help="Materialize a verified release and select it for new Boxes")
     install.add_argument("source", help="Path to a release .tar.gz or s3://bucket/key")
@@ -281,5 +301,7 @@ if __name__ == "__main__":
         prepare(args.artifacts)
     elif args.command == "pack":
         pack(args.artifacts, args.node, args.output, args.assets)
+    elif args.command == "image":
+        build_image(args.bundle, args.image)
     else:
         publish(args.source, args.sha256, args.shared_root)

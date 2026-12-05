@@ -1,4 +1,4 @@
-import { guestNode, type AgentRuntime } from '../shared-files/agent-runtime.js';
+import { guestNode } from '../shared-files/agent-runtime.js';
 import { proxyFetch } from 'httpxy';
 import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
@@ -78,7 +78,7 @@ export interface SandboxRuntime {
 export type NativeTurnObservation = { type: 'snapshot'; turn: Turn } | { type: 'event'; event: AgentEvent };
 export type { AppServerEndpoint } from './app-server-reader.js';
 export interface ContainerRuntimeOptions {
-  agents?: AgentRuntime;
+  mountedHarness?: boolean;
   paths: { root: string; node: string };
   prepareRemote: (sandbox: SandboxHandle, target: WorkspaceTarget, signal: AbortSignal, info?: SandboxInfo) => Promise<boolean>;
   acquireRemoteUsage?: (sandboxId: string, initializationDirectory?: string, info?: SandboxInfo) => Promise<() => Promise<void>>;
@@ -88,7 +88,7 @@ export interface ContainerRuntimeOptions {
   apiKey: string;
   baseUrl?: string;
   modelConfig?: Record<string, unknown>;
-  resolveModel?: (session: Session) => Promise<Pick<ThreadOptions, 'model' | 'modelProvider' | 'providerConfig'>>;
+  resolveModel?: (session: Session, sandbox: SandboxHandle, signal: AbortSignal) => Promise<Pick<ThreadOptions, 'model' | 'modelProvider' | 'providerConfig'>>;
   hindsightHookConfig?: (project?: FollowupProject) => { disabled: true } | { apiUrl: string; apiToken: string; bankId: string };
   resolveProject?: (id: string) => Promise<FollowupProject | undefined>;
   configOverrides?: string[];
@@ -241,44 +241,31 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
 
   async prepareClaudeHooks(session: Session) {
-    if (!session.projectId || !session.sandbox || (!this.options.agents && !this.options.hindsightHookConfig)) return;
-    const signal = AbortSignal.timeout(this.options.agents ? 60_000 : 5_000);
+    if (!session.projectId || !session.sandbox || !this.options.hindsightHookConfig) return;
+    const signal = AbortSignal.timeout(5_000);
     try {
       const entry = await this.acquire(session, false, undefined, signal);
       try {
-        if (this.options.agents) {
-          await this.options.prepareRemote(entry.sandbox, session, signal, entry.info);
-          await this.options.agents.apply(entry.sandbox, session.projectId, false, signal);
-        }
-        if (this.options.hindsightHookConfig) {
-          try {
-            const project = await this.options.resolveProject?.(session.projectId);
-            await this.prepare(entry, signal, () => this.configureHindsight(entry, project, signal));
-          } catch {
-            this.options.logger?.write({ event: 'knowledge.hook_config_failed', sandboxId: session.sandbox.id });
-          }
-        }
+        const project = await this.options.resolveProject?.(session.projectId);
+        await this.prepare(entry, signal, () => this.configureHindsight(entry, project, signal));
       } finally { await this.releaseEntry(entry); }
-    } catch (error) {
-      if (this.options.agents) throw error;
+    } catch {
       this.options.logger?.write({ event: 'knowledge.hook_config_failed', sandboxId: session.sandbox.id });
     }
   }
 
-  private async prepareEnvironment(target: WorkspaceTarget, entry: Entry, executionSignal: AbortSignal, refreshCodex = false) {
+  private async prepareEnvironment(target: WorkspaceTarget, entry: Entry, executionSignal: AbortSignal) {
     return this.prepare(entry, executionSignal, async () => {
       const fresh = await this.options.prepareRemote(entry.sandbox, target, executionSignal, entry.info);
       const project = await this.options.resolveProject?.(target.projectId ?? target.id);
       await this.configureHindsight(entry, project, executionSignal, fresh);
       if (project) {
         const path = posix.join(project.workingDirectory, PROJECT_FOLLOWUP_FILE);
-        const nodeCommand = this.options.agents ? guestNode(entry.sandbox.sandboxId, this.node) : quote(this.node);
+        const nodeCommand = this.options.mountedHarness ? guestNode(entry.sandbox.sandboxId, this.node) : quote(this.node);
         const result = await this.command(entry,
           `${nodeCommand} -e ${quote(INITIALIZE_PROJECT_FOLLOWUP)} ${quote(path)} ${quote(projectFollowupDocument(project))}`, executionSignal);
         if (result.exitCode !== 0) throw new Error('无法初始化项目跟进文件');
       }
-      if (this.options.agents && project)
-        await this.options.agents.apply(entry.sandbox, project.id, false, executionSignal, refreshCodex ? target.settings.workingDirectory : undefined);
     });
   }
 
@@ -297,10 +284,10 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     let connection: Awaited<ReturnType<AppServerReader['acquire']>> | undefined;
     let detached = false;
     try {
-      const modelOptions = await this.options.resolveModel?.(session);
       entry = await this.acquire(session, true, onSandbox, startupSignal);
       // Resolve the project's Agent before the native thread starts or resumes.
-      await this.prepareEnvironment(session, entry, startupSignal, true);
+      await this.prepareEnvironment(session, entry, startupSignal);
+      const modelOptions = await this.options.resolveModel?.(session, entry.sandbox, startupSignal);
       observer.signal.throwIfAborted();
       const images: string[] = [];
       if (turn.images.length) {
@@ -323,7 +310,12 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       const thread = session.threadId ? codex.resumeThread(session.threadId, options) : codex.startThread(options);
       const input = images.length ? [{ type: 'text' as const, text: turn.prompt }, ...images.map(path => ({ type: 'local_image' as const, path }))] : turn.prompt;
       const streamed = await thread.runStreamed(input, { signal });
-      for await (const event of streamed.events) yield event;
+      for await (const event of streamed.events) {
+        if (event.type === 'error') yield { ...event, message: 'Codex 请求失败，请检查 Sandbox 和模型服务' };
+        else if (event.type === 'turn.failed' && !event.cancelled)
+          yield { ...event, error: { message: 'Codex 请求失败，请检查 Sandbox 和模型服务' } };
+        else yield event;
+      }
     } catch (error) {
       detached = observer.signal.aborted || this.detachRequests.has(turn.id);
       if (detached) throw new TurnObserverDetached();
@@ -347,8 +339,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   async prepareNativeSession(session: Session, signal: AbortSignal, onSandbox: SaveSandbox) {
     const entry = await this.acquire(session, true, onSandbox, signal);
     try {
-      await this.prepareEnvironment(session, entry, signal, true);
-      const model = await this.options.resolveModel?.(session);
+      await this.prepareEnvironment(session, entry, signal);
+      const model = await this.options.resolveModel?.(session, entry.sandbox, signal);
       let effectiveModel = model?.model || session.settings.model;
       const threadOptions = { cwd: session.settings.workingDirectory, approvalPolicy: 'never', sandbox: session.managedBy ? session.settings.sandboxMode : 'danger-full-access',
         serviceTier: session.settings.fastMode ? 'fast' : 'default',
@@ -853,6 +845,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
 
   private sandboxObservation(sandbox: SandboxState, info?: SandboxInfo): SandboxState {
     if (!info) return { ...sandbox, status: 'unavailable' };
+    if (sandbox.creation) return { ...sandbox, status: 'starting' };
     const phase = info.metadata?.phase;
     // Disk capture holds a provider operation on a suspended box. That fence
     // prevents execution but does not change its paused runtime state.

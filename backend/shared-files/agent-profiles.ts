@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
-import type { AgentProfile, RemoteSkill } from '../../protocol/agent-profile-types.js';
+import type { AgentHarnesses, AgentHarnessInput, AgentProfile, RemoteSkill } from '../../protocol/agent-profile-types.js';
+import { AgentHarnessCredentials, publicHarnesses, type StoredAgentHarnesses } from './agent-harnesses.js';
+import type { ModelService } from '../models/service.js';
 import { SharedFiles } from './service.js';
 import { fetchGithubSkill, maxBytes, maxFiles, skillName, type AssetFile } from './github-skill.js';
 import { HttpError } from '../../util/errors.js';
@@ -18,6 +20,12 @@ const exists = async (path: string) =>
   );
 const digest = (b: Buffer | string) => createHash('sha256').update(b).digest('hex');
 const validId = /^(?:default|[a-f0-9-]{36})$/;
+const disabledSkillMarker = 'cocell-skill-disabled';
+type AgentRecord = Omit<AgentProfile, 'coCellSkillEnabled' | 'harnesses'>;
+const readRuntime = async (path: string): Promise<StoredAgentHarnesses | undefined> =>
+  readFile(path, 'utf8').then(JSON.parse, error => {
+    if (!missing(error)) throw error;
+  });
 export async function assetFiles(directory: string, normalizeModes = false) {
   const files: AssetFile[] = [];
   let bytes = 0;
@@ -49,6 +57,7 @@ export class AgentProfiles {
     private shared: string,
     private coordinator: SharedCoordinator = new MemoryCoordinator(),
     private publish?: (revision: string, files: AssetFile[]) => Promise<void>,
+    private credentials?: AgentHarnessCredentials,
   ) {
     this.root = join(shared, 'agents');
   }
@@ -63,13 +72,43 @@ export class AgentProfiles {
     if (!validId.test(id)) throw new HttpError(404, 'Agent 不存在');
     return join(this.root, 'profiles', id + '.json');
   }
-  async get(id: string): Promise<AgentProfile> {
+  private async readRecord(id: string): Promise<AgentRecord> {
+    let profile: AgentRecord;
     try {
-      return JSON.parse(await readFile(this.record(id), 'utf8'));
+      profile = JSON.parse(await readFile(this.record(id), 'utf8'));
     } catch (e) {
       if (missing(e)) throw new HttpError(404, 'Agent 不存在');
       throw e;
     }
+    return profile;
+  }
+  async get(id: string): Promise<AgentProfile> {
+    const profile = await this.readRecord(id);
+    return { ...profile, coCellSkillEnabled: await this.coCellSkillEnabled(profile.revision),
+      harnesses: publicHarnesses(await this.runtime(profile.revision)) };
+  }
+  private ownRuntime(revision: string) {
+    return readRuntime(join(dirname(this.assets(revision)), 'runtime.json'));
+  }
+  async runtime(revision: string): Promise<StoredAgentHarnesses | undefined> {
+    if (!await exists(this.assets(revision))) throw new HttpError(409, 'Agent revision 文件缺失');
+    return await this.ownRuntime(revision) ?? await readRuntime(join(this.root, 'legacy-runtime.json'));
+  }
+  async migrateModels(models: Pick<ModelService, 'agentMigrationDefaults'>) {
+    await this.lock('default', async () => {
+      const profile = await this.get('default');
+      if (await this.ownRuntime(profile.revision)) return;
+      const path = join(this.root, 'legacy-runtime.json');
+      let runtime = await readRuntime(path);
+      if (!runtime) {
+        runtime = this.credentials!.migrate(await models.agentMigrationDefaults());
+        await this.writeRecord(path, runtime, 0o600);
+      }
+      await this.save(profile, async () => {}, runtime);
+    });
+  }
+  async coCellSkillEnabled(revision: string): Promise<boolean> {
+    return !(await exists(join(this.assets(revision), disabledSkillMarker)));
   }
   async list(): Promise<AgentProfile[]> {
     const names = await readdir(join(this.root, 'profiles'));
@@ -85,15 +124,15 @@ export class AgentProfiles {
     await mkdir(join(this.root, 'versions'), { recursive: true });
     await this.lock('default', async () => {
       if (await exists(this.record('default'))) return;
-      const revision = await readFile(join(this.shared, 'harness/current'), 'utf8').catch((e) => {
-        if (missing(e)) return '';
-        throw e;
-      });
-      const bundled = /^[0-9a-f]{64}$/.test(revision.trim())
-        ? join(this.shared, 'harness/versions', revision.trim(), 'assets')
+      const revision = (await readFile(join(this.shared, 'harness/current'), 'utf8').catch(error => {
+        if (missing(error)) return '';
+        throw error;
+      })).trim();
+      const bundled = /^[a-f0-9]{64}$/.test(revision)
+        ? join(this.shared, 'harness/versions', revision, 'assets')
         : undefined;
       await this.save(
-        { id: 'default', name: '默认 Agent', description: '', revision: '', remoteSkills: [] },
+        { id: 'default', name: '默认 Agent', description: '', revision: '', remoteSkills: [], coCellSkillEnabled: true },
         async (assets) => {
           for (const name of ['AGENTS.md', 'docs', 'skills']) {
             const source =
@@ -104,9 +143,10 @@ export class AgentProfiles {
       );
     });
   }
-  create(name: string, description: string, source?: string) {
+  create(name: string, description: string, source?: string, coCellSkillEnabled?: boolean, harnesses?: AgentHarnesses<AgentHarnessInput>) {
     return this.lock('create', async () => {
       const previous = source ? await this.get(source) : undefined;
+      const runtime = harnesses && this.configureHarnesses(harnesses);
       return this.save(
         {
           id: randomUUID(),
@@ -114,8 +154,10 @@ export class AgentProfiles {
           description,
           revision: previous?.revision ?? '',
           remoteSkills: previous?.remoteSkills ?? [],
+          coCellSkillEnabled: coCellSkillEnabled ?? previous?.coCellSkillEnabled ?? true,
         },
         async () => {},
+        runtime,
       );
     });
   }
@@ -123,9 +165,41 @@ export class AgentProfiles {
     return new SharedFiles(this.assets(profile.revision), true, undefined, true);
   }
   edit(id: string, action: Mutation) {
-    return this.lock(id, async () => this.save(await this.get(id), action));
+    return this.lock(id, async () => {
+      const profile = await this.get(id);
+      return this.save(profile, action, await this.ownRuntime(profile.revision));
+    });
   }
-  private async save(profile: AgentProfile, action: Mutation) {
+  update(id: string, info: { name: string; description: string; expectedRevision?: string; harnesses?: AgentHarnesses<AgentHarnessInput> }) {
+    return this.lock(id, async () => {
+      const profile = await this.get(id);
+      if (info.expectedRevision !== undefined && profile.revision !== info.expectedRevision)
+        throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+      const runtime = info.harnesses ? this.configureHarnesses(info.harnesses, await this.runtime(profile.revision))
+        : await this.ownRuntime(profile.revision);
+      return this.save({ ...profile, name: info.name, description: info.description }, async () => {}, runtime);
+    });
+  }
+  private configureHarnesses(input: AgentHarnesses<AgentHarnessInput>, previous?: StoredAgentHarnesses) {
+    if (!this.credentials) throw new HttpError(503, 'Agent 凭据加密尚未初始化');
+    return this.credentials.configure(input, previous);
+  }
+  setCoCellSkill(id: string, enabled: boolean, expectedRevision: string) {
+    return this.edit(id, async (_, profile) => {
+      if (profile.revision !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+      profile.coCellSkillEnabled = enabled;
+    });
+  }
+  private async writeRecord(path: string, value: unknown, mode: number) {
+    const next = path + '.' + randomUUID();
+    try {
+      await writeFile(next, JSON.stringify(value), { flag: 'wx', mode });
+      await rename(next, path);
+    } finally {
+      await rm(next, { force: true });
+    }
+  }
+  private async save(profile: AgentProfile, action: Mutation, runtime?: StoredAgentHarnesses) {
     const temp = await mkdtemp(join(this.root, '.edit-')),
       assets = join(temp, 'assets');
     try {
@@ -135,6 +209,9 @@ export class AgentProfiles {
       for (const name of ['docs', 'skills']) await mkdir(join(assets, name), { recursive: true });
       if (!profile.revision && !(await exists(join(assets, 'AGENTS.md'))))
         await writeFile(join(assets, 'AGENTS.md'), '');
+      const marker = join(assets, disabledSkillMarker);
+      if (profile.coCellSkillEnabled) await rm(marker, { force: true });
+      else await writeFile(marker, 'disabled\n');
       const files = await assetFiles(assets, true);
       for (const skill of await readdir(join(assets, 'skills'), { withFileTypes: true })) {
         if (
@@ -144,10 +221,12 @@ export class AgentProfiles {
         )
           throw new HttpError(422, '每个 skill 需要 skills/<名称>/SKILL.md');
       }
-      const revision = digest(JSON.stringify(files.map((f) => [f.path, f.executable, digest(f.bytes)])));
+      const manifest = files.map((f) => [f.path, f.executable, digest(f.bytes)]);
+      const revision = digest(JSON.stringify(runtime ? { files: manifest, runtime } : manifest));
       const dest = dirname(this.assets(revision));
       await this.publish?.(revision, files);
       if (!(await exists(dest))) {
+        if (runtime) await writeFile(join(temp, 'runtime.json'), JSON.stringify(runtime), { mode: 0o600, flag: 'wx' });
         await chmod(temp, 0o755);
         try {
           await rename(temp, dest);
@@ -156,14 +235,9 @@ export class AgentProfiles {
         }
       }
       profile.revision = revision;
-      const record = this.record(profile.id),
-        next = record + '.' + randomUUID();
-      try {
-        await writeFile(next, JSON.stringify(profile), { flag: 'wx', mode: 0o644 });
-        await rename(next, record);
-      } finally {
-        await rm(next, { force: true });
-      }
+      const { coCellSkillEnabled: _enabled, harnesses: _harnesses, ...metadata } = profile;
+      await this.writeRecord(this.record(profile.id), metadata, 0o644);
+      profile.harnesses = publicHarnesses(runtime ?? await this.runtime(revision));
       return profile;
     } finally {
       await rm(temp, { recursive: true, force: true });

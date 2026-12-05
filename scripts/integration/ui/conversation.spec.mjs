@@ -90,7 +90,7 @@ test('Claude Code selection persists on creation and uses the session HTTP path'
   await ui.complete('paused');
   const project = ui.projects.get('paused');
   let createdInput;
-  await page.route('**/api/config', route => route.fulfill({ json: {
+  await page.route('**/api/config**', route => route.fulfill({ json: {
     defaults: { executionMode: 'sandbox', workingDirectory: project.workingDirectory, model: 'codex-model',
       modelReasoningEffort: 'medium', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true },
     sandbox: { provider: 'cellbox', enabled: true, image: 'default', workingDirectory: project.workingDirectory },
@@ -156,7 +156,7 @@ test('Claude Code retry after an uncertain response keeps the same submission ID
   const session = ui.sessions.get('old-session');
   session.agentKind = 'claude-code';
   const attempts = [];
-  await page.route('**/api/config', route => route.fulfill({ json: {
+  await page.route('**/api/config**', route => route.fulfill({ json: {
     defaults: session.settings,
     sandbox: { provider: 'cellbox', enabled: true, image: 'default', workingDirectory: session.settings.workingDirectory },
     codexVersion: 'fixture', claudeDefaults: { model: session.settings.model, modelEntryId: 'claude-a' }, claudeModelOptions: [], approvalPolicy: 'never', auth: 'api-key',
@@ -187,7 +187,7 @@ test('an idle Claude session can change its selected channel', async ({ page, ui
   session.settings.model = 'claude-sonnet';
   session.settings.modelEntryId = 'claude-a';
   let patch;
-  await page.route('**/api/config', route => route.fulfill({ json: {
+  await page.route('**/api/config**', route => route.fulfill({ json: {
     defaults: session.settings,
     sandbox: { provider: 'cellbox', enabled: true, image: 'default', workingDirectory: session.settings.workingDirectory },
     codexVersion: 'fixture', claudeDefaults: { model: 'claude-sonnet', modelEntryId: 'claude-a' },

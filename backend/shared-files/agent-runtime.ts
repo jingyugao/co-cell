@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import type { SandboxHandle } from '@co-cell/sandbox';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
+import { agentCodexProvider, harnessBaseUrl, harnessKinds, type AgentHarnessCredentials } from './agent-harnesses.js';
+import { HttpError } from '../../util/errors.js';
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 const shared = '/var/lib/cellbox/shared';
@@ -17,7 +19,8 @@ interface BoxAgent {
   projectId: string;
   agentId: string;
   revision: string;
-  refreshedCodexCwd?: string;
+  modelRuntime?: boolean;
+  installed?: true;
 }
 
 export class AgentRuntime {
@@ -25,7 +28,7 @@ export class AgentRuntime {
     private profiles: AgentProfiles,
     private projectAgent: (projectId: string) => Promise<string>,
     private node: string,
-    private reloadCodexSkills: (boxId: string, cwd: string, signal: AbortSignal) => Promise<void>,
+    private credentials: AgentHarnessCredentials,
   ) {}
   private pin(boxId: string) {
     if (!/^[\w-]{1,128}$/.test(boxId)) throw Error('Invalid Box ID');
@@ -52,66 +55,72 @@ export class AgentRuntime {
   async forget(boxId: string) {
     await this.profiles.lock('box:' + boxId, () => rm(this.pin(boxId), { force: true }));
   }
-  async boundProject(boxId: string) {
-    return (await this.selection(boxId))?.projectId;
+  async projectRuntime(projectId?: string, boxId?: string) {
+    if (boxId) {
+      const pin = await this.selection(boxId);
+      if (!pin?.installed && !pin?.modelRuntime) return {};
+      if (pin.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
+      return { runtime: await this.profiles.runtime(pin.revision), modelRuntime: true, installed: pin.installed };
+    }
+    const agentId = projectId ? await this.projectAgent(projectId) : 'default';
+    const { revision } = await this.profiles.get(agentId);
+    return { runtime: await this.profiles.runtime(revision) };
   }
-  async apply(
-    handle: SandboxHandle,
-    projectId: string,
-    latest: boolean,
-    signal: AbortSignal,
-    codexCwd?: string,
-  ) {
+
+  /** Runs on a new Box before activation and before publishing its project binding. */
+  async install(handle: SandboxHandle, projectId: string, signal: AbortSignal) {
     const id = handle.sandboxId;
     return this.profiles.lock('box:' + id, async () => {
+      const previous = await this.selection(id);
+      if (previous) {
+        if (previous.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
+        return previous.revision;
+      }
       const agentId = await this.projectAgent(projectId);
-      const pin = this.pin(id),
-        previous = await this.selection(id);
-      const revision: string =
-        !latest && previous?.agentId === agentId && previous.projectId === projectId
-          ? previous.revision
-          : (await this.profiles.get(agentId)).revision;
+      const { revision } = await this.profiles.get(agentId);
+      const runtime = await this.profiles.runtime(revision);
       const local = this.profiles.assets(revision);
       const remote = workspace + '/.cocell/agent-versions/' + revision + '/assets';
+      const launcher = guestNode(id, this.node) + ' "${node_bin%/bin/node}/apply-agent.mjs" ';
+      const support = await handle.commands.run(launcher + '--supports-cold-agent-install', { user: 'agent', timeoutMs: 5000, signal });
+      if (support.exitCode !== 0) throw new HttpError(409, '当前 Sandbox 的 Harness 不支持安装 Agent 配置');
       const run = async (command: string) => {
         const result = await handle.commands.run(command, { user: 'agent', timeoutMs: 30_000, signal });
-        if (result.exitCode !== 0) throw Error('无法应用 Agent 配置：' + result.stderr.slice(-400));
+        if (result.exitCode !== 0) throw new HttpError(502, '无法在 Sandbox 中安装 Agent 文件');
       };
       const staged = posix.dirname(remote) + '.' + randomUUID();
-      const done = await handle.commands.run('if test -d ' + quote(remote) + '; then echo ready; fi', {
-        user: 'agent',
-        signal,
-        timeoutMs: 5000,
-      });
-      if (done.stdout.trim() !== 'ready') {
-        try {
-          await run('mkdir -p ' + quote(staged + '/assets/docs') + ' ' + quote(staged + '/assets/skills'));
-          for (const f of await assetFiles(local)) {
-            const dest = staged + '/assets/' + f.path;
-            await run('mkdir -p ' + quote(posix.dirname(dest)));
-            await handle.files.write(dest, Uint8Array.from(f.bytes).buffer, { user: 'agent', signal });
-            if (f.executable) await run('chmod 755 ' + quote(dest));
-          }
-          await run('mv ' + quote(staged) + ' ' + quote(posix.dirname(remote)));
-        } finally {
-          await handle.commands.run('rm -rf ' + quote(staged), { user: 'agent', timeoutMs: 5000 }).catch(() => {});
+      try {
+        await run('mkdir -p ' + quote(staged + '/assets/docs') + ' ' + quote(staged + '/assets/skills'));
+        for (const f of await assetFiles(local)) {
+          const dest = staged + '/assets/' + f.path;
+          await run('mkdir -p ' + quote(posix.dirname(dest)));
+          await handle.files.write(dest, Uint8Array.from(f.bytes).buffer, { user: 'agent', signal });
+          if (f.executable) await run('chmod 755 ' + quote(dest));
         }
+        const destination = quote(posix.dirname(remote));
+        await run('rm -rf ' + destination + ' && mv -T ' + quote(staged) + ' ' + destination);
+      } finally {
+        await handle.commands.run('rm -rf ' + quote(staged), { user: 'agent', timeoutMs: 5000 }).catch(() => {});
       }
-      await run(
-        guestNode(id, this.node) +
-          ' "${node_bin%/bin/node}/apply-agent.mjs" ' +
-          [remote, workspace, '/home/agent'].map(quote).join(' '),
-      );
-      const changed =
-        previous?.revision !== revision || previous?.agentId !== agentId || previous?.projectId !== projectId;
-      const selection = { projectId, agentId, revision };
-      if (changed) await this.saveSelection(pin, selection);
-      // Native skills are cached per working directory across threads. Persist the acknowledgement
-      // separately so a failed RPC can be retried without reverting an already installed version.
-      if (codexCwd && (latest || changed || previous?.refreshedCodexCwd !== codexCwd)) {
-        await this.reloadCodexSkills(id, codexCwd, signal);
-        await this.saveSelection(pin, { ...selection, refreshedCodexCwd: codexCwd });
+      const install = launcher + [remote, workspace, '/home/agent'].map(quote).join(' ');
+      const harnesses = Object.fromEntries(harnessKinds.flatMap(kind => {
+        const entry = runtime?.harnesses[kind];
+        if (!entry) return [];
+        return [[kind, { endpoint: harnessBaseUrl(kind, entry.endpoint), model: entry.model, authMode: entry.authMode,
+          claudeModelAliases: entry.claudeModelAliases, credential: this.credentials.open(kind, entry),
+          ...(kind === 'codex' ? { provider: agentCodexProvider(entry) } : {}) }]];
+      }));
+      const bytes = Buffer.from(JSON.stringify({ revision, harnesses }));
+      const chunks = bytes.toString('base64').match(/.{1,4096}/g)!;
+      try {
+        const result = await handle.commands.run(install, { user: 'agent', timeoutMs: 30_000, signal,
+          envs: Object.fromEntries(chunks.map((chunk, index) => ['COCELL_AGENT_RUNTIME_' + index, chunk])) });
+        if (result.exitCode !== 0) throw Error();
+      } catch {
+        signal.throwIfAborted();
+        throw new HttpError(502, '无法在 Sandbox 中安装 Agent 运行配置');
       }
+      await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true });
       return revision;
     });
   }

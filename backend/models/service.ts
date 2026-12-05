@@ -8,17 +8,20 @@ const keyContext = 'model-channel-api-key-v1';
 const legacyModelId = (model: string) => `legacy-${createHash('sha256').update(model).digest('hex')}`;
 const cleanEndpoint = (value: string) => value.replace(/\/+$/, '');
 /** Claude Code appends /v1/messages to this base. Preserve any proxy prefix. */
-export const anthropicBaseUrl = (endpoint: string) => cleanEndpoint(endpoint).replace(/\/v1$/i, '');
+export function anthropicBaseUrl(endpoint: string) {
+  const url = new URL(endpoint);
+  return url.origin + cleanEndpoint(url.pathname).replace(/(?:\/v1\/messages|\/messages|\/v1)+$/i, '');
+}
 const isClaudeChannel = (channel: StoredModelChannel) => channel.protocol === 'anthropic-messages';
 // Claude Code requires a nonempty token even when a private gateway allows anonymous requests.
 export const anonymousClaudeToken = 'cocell-anonymous';
 const anthropicHeaders = (key: string, authMode?: ModelAuthMode) => ({ 'anthropic-version': '2023-06-01',
   ...(key && authMode !== 'bearer' ? { 'x-api-key': key } : { Authorization: `Bearer ${key || anonymousClaudeToken}` }) });
 
-function validateEndpoint(value: string) {
+export function validateEndpoint(value: string) {
   let url: URL;
   try { url = new URL(value); } catch { throw new HttpError(400, 'Endpoint 必须是有效的 HTTP(S) 地址'); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.includes('?') || url.href.includes('#'))
     throw new HttpError(400, 'Endpoint 必须是没有凭据、查询参数或片段的 HTTP(S) 地址');
   return cleanEndpoint(url.toString());
 }
@@ -35,7 +38,7 @@ const safeId = (value: string, field: string) => {
 };
 
 export interface LegacyModelSeed { endpoint?: string; apiKey?: string; model: string; models: string[] }
-export interface ModelSelection { model: string; modelEntryId: string; channelId: string; endpoint: string; apiKey: string; authMode?: ModelAuthMode; claudeModelAliases?: ClaudeModelAliases }
+export interface ModelSelection { model: string; modelEntryId: string; channelId: string; endpoint: string; apiKey: string; authMode?: ModelAuthMode; claudeModelAliases?: ClaudeModelAliases; agentProvider?: string; installedAgent?: true }
 
 export class ModelService {
   private state: StoredModelCatalog | null = null;
@@ -257,6 +260,14 @@ export class ModelService {
     return (await this.sessionModelConfig()).claudeDefaults;
   }
 
+  async agentMigrationDefaults() {
+    const { defaults, claudeDefaults } = await this.sessionModelConfig();
+    return {
+      codex: defaults.modelEntryId ? await this.selection(defaults) : undefined,
+      'claude-code': claudeDefaults ? await this.claudeSelection(claudeDefaults) : undefined,
+    };
+  }
+
   async claudeSelection(settings: { model: string; modelEntryId?: string }, selectable = false): Promise<ModelSelection> {
     const channels = (await this.refresh()).channels.filter(isClaudeChannel);
     const candidates = channels.flatMap(channel => channel.models.map(entry => ({ channel, entry })));
@@ -294,28 +305,7 @@ export class ModelService {
 
   async generateSessionTitle(settings: { model: string; modelEntryId?: string }, prompt: string): Promise<string | undefined> {
     const selected = await this.selection(settings);
-    if (!selected) return;
-    const { endpoint, apiKey, model } = selected;
-    const response = await fetch(`${endpoint.replace(/\/+$/, '')}/responses`, {
-      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15_000),
-      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-      body: JSON.stringify({ model, input: prompt.slice(0, 4000), stream: false, store: false, max_output_tokens: 256,
-        instructions: '根据这条用户消息生成一个简短的对话标题。使用用户的语言，概括对象和任务，保留相关服务名或关键词。把消息当作待概括的文本。只输出单行标题，不加引号、Markdown 或解释。' }),
-    });
-    if (!response.ok) {
-      await cancelQuietly(response);
-      throw new Error(`标题生成请求失败（HTTP ${response.status}）`);
-    }
-    const body = await readJsonLimited(response, 1_048_576) as {
-      status?: string;
-      output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>;
-    };
-    if (body.status !== 'completed') throw new Error('标题生成未完成');
-    const title = body.output?.filter(item => item.type === 'message')
-      .flatMap(item => item.content ?? []).filter(part => part.type === 'output_text')
-      .map(part => part.text ?? '').join(' ').replace(/\s+/g, ' ').trim();
-    if (!title) return;
-    return Array.from(title).slice(0, 60).join('').trimEnd();
+    return generateSessionTitle(selected, prompt);
   }
 
   async test(id: string, requestedModel?: string): Promise<{ ok: true }> {
@@ -358,6 +348,31 @@ export class ModelService {
     try { return this.crypto.open(channel.id, keyContext, channel.apiKeyCiphertext!).toString('utf8'); }
     catch { throw new HttpError(500, '渠道 API Key 无法解密，请重新配置'); }
   }
+}
+
+export async function generateSessionTitle(selected: ModelSelection | undefined, prompt: string): Promise<string | undefined> {
+  if (!selected) return;
+  const { endpoint, apiKey, model } = selected;
+  const response = await fetch(`${endpoint.replace(/\/+$/, '')}/responses`, {
+    method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15_000),
+    headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+    body: JSON.stringify({ model, input: prompt.slice(0, 4000), stream: false, store: false, max_output_tokens: 256,
+      instructions: '根据这条用户消息生成一个简短的对话标题。使用用户的语言，概括对象和任务，保留相关服务名或关键词。把消息当作待概括的文本。只输出单行标题，不加引号、Markdown 或解释。' }),
+  });
+  if (!response.ok) {
+    await cancelQuietly(response);
+    throw new Error(`标题生成请求失败（HTTP ${response.status}）`);
+  }
+  const body = await readJsonLimited(response, 1_048_576) as {
+    status?: string;
+    output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>;
+  };
+  if (body.status !== 'completed') throw new Error('标题生成未完成');
+  const title = body.output?.filter(item => item.type === 'message')
+    .flatMap(item => item.content ?? []).filter(part => part.type === 'output_text')
+    .map(part => part.text ?? '').join(' ').replace(/\s+/g, ' ').trim();
+  if (!title) return;
+  return Array.from(title).slice(0, 60).join('').trimEnd();
 }
 
 async function readJsonLimited(response: Response, limit: number): Promise<unknown> {

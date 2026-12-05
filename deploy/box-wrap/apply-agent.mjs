@@ -4,6 +4,9 @@ import { lstat, mkdir, readlink, rename, rm, stat, symlink } from 'node:fs/promi
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachReleaseSkills } from './release-skills.mjs';
+import { installAgentRuntime } from './agent-cli.mjs';
+
+if (process.argv.length === 3 && process.argv[2] === '--supports-cold-agent-install') process.exit(0);
 
 const [assets, workspace, home] = process.argv.slice(2);
 const product = join(workspace, '.cocell');
@@ -26,6 +29,14 @@ async function linkTo(dest, source, replaceDirectory = false) {
   }
 }
 
+const chunks = [];
+for (let index = 0; process.env['COCELL_AGENT_RUNTIME_' + index]; index++) {
+  const key = 'COCELL_AGENT_RUNTIME_' + index;
+  chunks.push(process.env[key]);
+  delete process.env[key];
+}
+if (!chunks.length) throw Error('Missing Agent runtime configuration');
+await installAgentRuntime(Buffer.from(chunks.join(''), 'base64').toString('utf8'), assets, home);
 for (const [harness, instructions] of [['codex', 'AGENTS.md'], ['claude', 'CLAUDE.md']]) {
   const dest = join(product, harness);
   await mkdir(dest, { recursive: true, mode: 0o700 });

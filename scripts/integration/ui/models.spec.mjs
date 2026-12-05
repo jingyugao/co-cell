@@ -1,47 +1,76 @@
 import { test, expect } from './fixture.mjs';
 
-test('model management keeps duplicate model IDs scoped to their channels', async ({ page, ui }, testInfo) => {
-  const initial = {
-    revision: 4,
-    defaultModelId: 'channel-a-gpt',
-    claudeDefaultModelId: 'claude-model',
-    channels: [
-      { id: 'channel-a', name: '渠道 A', endpoint: 'https://a.example/v1', enabled: true, hasApiKey: true,
-        models: [{ id: 'channel-a-gpt', model: 'gpt-6-sol', visible: true }] },
-      { id: 'channel-b', name: '渠道 B', endpoint: 'https://b.example/v1', enabled: true, hasApiKey: false,
-        models: [{ id: 'channel-b-gpt', model: 'gpt-6-sol', visible: true }] },
-      { id: 'channel-claude', name: 'Claude 渠道', endpoint: 'https://claude.example/v1', protocol: 'anthropic-messages', enabled: true, hasApiKey: true,
-        models: [{ id: 'claude-model', model: 'claude-sonnet', visible: true }] },
-      { id: 'channel-empty', name: '空渠道', endpoint: 'https://empty.example/v1', enabled: true, hasApiKey: false, models: [] },
-    ],
-  };
+test('Agent management configures both harnesses and offers explicit credential rotation and clearing', async ({ page }) => {
+  let created;
+  let updated;
+  const defaultAgent = { id: 'default', name: '默认 Agent', description: '', revision: 'a'.repeat(64),
+    remoteSkills: [], coCellSkillEnabled: true };
+  const id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  let profile;
+  function saved(input, revision) {
+    const harnesses = Object.fromEntries(Object.entries(input.harnesses).map(([kind, { credential, ...entry }]) =>
+      [kind, { ...entry, hasCredential: credential === null ? false : Boolean(credential || profile?.harnesses[kind]?.hasCredential) }]));
+    return { ...defaultAgent, id, name: input.name, revision: revision.repeat(64), harnesses };
+  }
+  await page.route('**/api/agents', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: profile ? [defaultAgent, profile] : [defaultAgent] });
+    created = route.request().postDataJSON();
+    profile = saved(created, 'b');
+    await route.fulfill({ status: 201, json: profile });
+  });
+  await page.route('**/api/agents/' + id, async route => {
+    updated = route.request().postDataJSON();
+    profile = saved(updated, 'c');
+    await route.fulfill({ json: profile });
+  });
+  await page.goto('/#models');
+  await expect(page.getByRole('heading', { name: 'Agent 管理', exact: true })).toBeVisible();
+  await expect(page.locator('.sidebar').getByRole('button', { name: '模型管理', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '新建 Agent', exact: true }).click();
+  await expect(page.getByRole('button', { name: '保存', exact: true })).toBeDisabled();
+  await page.getByLabel('Agent 名称', { exact: true }).fill('双引擎');
+  await page.getByLabel('启用 Codex', { exact: true }).check();
+  await page.getByLabel('Codex Endpoint', { exact: true }).fill('https://codex.example/v1');
+  await page.getByLabel('Codex 默认模型', { exact: true }).fill('codex-model');
+  await page.getByLabel('Codex 凭据', { exact: true }).fill('codex-test-credential');
+  await page.getByLabel('启用 Claude Code', { exact: true }).check();
+  await page.getByLabel('Claude Code Endpoint', { exact: true }).fill('https://claude.example');
+  await page.getByLabel('Claude Code 默认模型', { exact: true }).fill('claude-model');
+  await page.getByRole('combobox', { name: 'Claude Code 认证方式', exact: true }).selectOption('bearer');
+  await page.getByLabel('Claude Code 凭据', { exact: true }).fill('claude-test-credential');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByText('Codex · codex-model　Claude Code · claude-model')).toBeVisible();
+  expect(created.harnesses).toEqual({
+    codex: { endpoint: 'https://codex.example/v1', model: 'codex-model', credential: 'codex-test-credential' },
+    'claude-code': { endpoint: 'https://claude.example', model: 'claude-model', authMode: 'bearer', credential: 'claude-test-credential' },
+  });
+  await page.getByRole('button', { name: '编辑 Agent', exact: true }).click();
+  await expect(page.getByLabel('Codex 凭据', { exact: true })).toHaveValue('');
+  await expect(page.getByLabel('Claude Code 凭据', { exact: true })).toHaveValue('');
+  await page.getByLabel('Codex 凭据', { exact: true }).fill('codex-rotated-credential');
+  await page.getByLabel('清除已保存的 Claude Code 凭据', { exact: true }).check();
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '运行配置已保存' })).toBeVisible();
+  expect(updated.expectedRevision).toBe('b'.repeat(64));
+  expect(updated.harnesses.codex.credential).toBe('codex-rotated-credential');
+  expect(updated.harnesses['claude-code'].credential).toBeNull();
+});
+
+test('existing conversations can change model and inference settings', async ({ page, ui }, testInfo) => {
   const modelOptions = [
     { id: 'channel-a-gpt', model: 'gpt-6-sol', channelId: 'channel-a', channelName: '渠道 A', label: 'gpt-6-sol（渠道 A）' },
     { id: 'channel-b-gpt', model: 'gpt-6-sol', channelId: 'channel-b', channelName: '渠道 B', label: 'gpt-6-sol（渠道 B）' },
   ];
   const defaults = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'integration-model', modelReasoningEffort: 'medium', collaborationMode: 'plan', fastMode: true, sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
   ui.sessions.get('old-session').settings = { ...defaults };
-  let savedInput;
   let sessionPatch;
   const sessionPatches = [];
   let persistedSettings = { ...defaults };
-  await page.route('**/api/models', async route => {
-    if (route.request().method() === 'GET') return route.fulfill({ json: initial });
-    savedInput = route.request().postDataJSON();
-    const saved = {
-      revision: initial.revision + 1,
-      defaultModelId: savedInput.defaultModelId,
-      claudeDefaultModelId: savedInput.claudeDefaultModelId,
-      channels: savedInput.channels.map(({ apiKey, ...channel }) => ({ ...channel, hasApiKey: Boolean(apiKey) || channel.id === 'channel-a' })),
-    };
-    await route.fulfill({ json: saved });
-  });
-  await page.route('**/api/config', route => route.fulfill({ json: {
+  await page.route('**/api/config**', route => route.fulfill({ json: {
     defaults: { ...defaults, model: 'gpt-6-sol', modelEntryId: 'channel-a-gpt', fastMode: false }, sandbox: { provider: 'cellbox', enabled: true, image: 'default', workingDirectory: defaults.workingDirectory },
     codexVersion: 'integration', approvalPolicy: 'never', auth: 'api-key', models: ['gpt-6-sol'], modelOptions,
     capabilities: { interactiveApprovals: false, tokenDeltas: false, sandboxPreviews: true },
   } }));
-  await page.route('**/api/sandboxes**', route => route.fulfill({ json: [] }));
   await page.route('**/api/sessions/old-session', async route => {
     if (route.request().method() !== 'PATCH') return route.fallback();
     sessionPatch = route.request().postDataJSON();
@@ -53,66 +82,6 @@ test('model management keeps duplicate model IDs scoped to their channels', asyn
       createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
     } });
   });
-  await page.goto('/#projects');
-  const mobileMenu = page.getByRole('button', { name: '打开导航', exact: true });
-  if (await mobileMenu.isVisible()) await mobileMenu.click();
-  await page.getByRole('tab', { name: '系统管理', exact: true }).click();
-  await expect(page).toHaveURL(/#sandboxes$/);
-  if (await mobileMenu.isVisible()) await mobileMenu.click();
-  await page.locator('.sidebar').getByRole('button', { name: '模型管理', exact: true }).click();
-  await expect(page).toHaveURL(/#models$/);
-  await expect(page.getByRole('heading', { name: '模型管理', exact: true })).toBeVisible();
-
-  const defaultModel = page.getByRole('combobox', { name: '默认模型', exact: true });
-  await expect(defaultModel.locator('option')).toHaveText([
-    '未设置', 'gpt-6-sol（渠道 A）', 'gpt-6-sol（渠道 B）',
-  ]);
-  await defaultModel.selectOption('channel-b-gpt');
-  const claudeDefault = page.getByRole('combobox', { name: 'Claude Code 默认模型', exact: true });
-  await expect(claudeDefault.locator('option')).toHaveText(['未设置', 'claude-sonnet（Claude 渠道）']);
-  await expect(claudeDefault).toHaveValue('claude-model');
-  const emptyChannel = page.locator('.model-channel-card').filter({ has: page.getByRole('heading', { name: '空渠道', exact: true }) });
-  await expect(emptyChannel.getByLabel('渠道协议')).toBeEnabled();
-  await emptyChannel.getByLabel('渠道协议').selectOption('anthropic-messages');
-
-  const channelB = page.locator('.model-channel-card').filter({ has: page.getByRole('heading', { name: '渠道 B', exact: true }) });
-  await channelB.getByLabel('Endpoint', { exact: true }).fill('https://b.example/v1/responses');
-  await channelB.getByLabel('API Key', { exact: true }).fill('test-channel-b-key');
-  await page.getByRole('button', { name: '保存配置', exact: true }).click();
-
-  await expect(page.getByRole('status')).toHaveText('模型配置已保存。');
-  expect(savedInput.defaultModelId).toBe('channel-b-gpt');
-  expect(savedInput.claudeDefaultModelId).toBe('claude-model');
-  expect(savedInput.channels.find(channel => channel.id === 'channel-claude').protocol).toBe('anthropic-messages');
-  expect(savedInput.channels.find(channel => channel.id === 'channel-empty').protocol).toBe('anthropic-messages');
-  expect(savedInput.channels.find(channel => channel.id === 'channel-b')).toMatchObject({
-    endpoint: 'https://b.example/v1/responses', apiKey: 'test-channel-b-key',
-    models: [{ id: 'channel-b-gpt', model: 'gpt-6-sol', visible: true }],
-  });
-  await expect(channelB.getByLabel('API Key', { exact: true })).toHaveValue('');
-  await expect(channelB.getByText('API Key 已配置', { exact: true })).toBeVisible();
-
-  await page.getByRole('button', { name: '添加渠道', exact: true }).click();
-  const newChannel = page.locator('.model-channel-card').last();
-  await newChannel.getByLabel('渠道协议').selectOption('anthropic-messages');
-  await newChannel.getByLabel('鉴权方式').selectOption('bearer');
-  await newChannel.getByLabel('渠道名称').fill('Claude 备用');
-  await newChannel.getByLabel('Endpoint').fill('https://alternate.example/v1');
-  await newChannel.getByLabel('Bearer Token').fill('alternate-key');
-  await newChannel.getByLabel('Haiku 模型别名').fill('haiku-upstream');
-  await newChannel.getByLabel('Sonnet 模型别名').fill('sonnet-upstream');
-  await newChannel.getByLabel('Opus 模型别名').fill('opus-upstream');
-  await newChannel.getByLabel('手动添加模型 ID').fill('claude-alt');
-  await newChannel.getByRole('button', { name: '添加模型', exact: true }).click();
-  await newChannel.getByRole('button', { name: '设为默认模型：claude-alt（Claude 备用）' }).click();
-  await page.getByRole('button', { name: '保存配置', exact: true }).click();
-  await expect(page.getByRole('status')).toHaveText('模型配置已保存。');
-  const alternate = savedInput.channels.find(channel => channel.name === 'Claude 备用');
-  expect(alternate).toMatchObject({ protocol: 'anthropic-messages', authMode: 'bearer', endpoint: 'https://alternate.example/v1', apiKey: 'alternate-key', claudeModelAliases: { haiku: 'haiku-upstream', sonnet: 'sonnet-upstream', opus: 'opus-upstream' } });
-  expect(savedInput.claudeDefaultModelId).toBe(alternate.models[0].id);
-  await expect(newChannel.getByLabel('渠道协议')).toBeDisabled();
-  await testInfo.attach('model-management', { body: await page.screenshot(), contentType: 'image/png' });
-
   await page.goto('/sessions/old-session');
   const trigger = page.getByRole('button', { name: /^配置模型/ });
   await expect(trigger).toHaveAccessibleName('配置模型，当前 integration-model，Medium，Fast');

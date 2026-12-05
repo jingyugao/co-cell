@@ -18,7 +18,8 @@ const resourceKey = (target: WorkspaceTarget) => target.projectId ? `project:${t
 export class ProjectSandboxes {
   constructor(private provider: SandboxProvider, private template: string, private defaultTemplateId?: string,
     readonly lifecycle = new SandboxLifecycle(), private readProject?: (id: string) => Promise<ProjectReference | undefined>,
-    private latestImage?: (target: WorkspaceTarget) => Promise<ProjectImageSelection | undefined>) {}
+    private latestImage?: (target: WorkspaceTarget) => Promise<ProjectImageSelection | undefined>,
+    private stagedCreate = false) {}
 
   get templateReference() { return this.template; }
 
@@ -62,6 +63,7 @@ export class ProjectSandboxes {
         target.sandbox = undefined;
       }
     }
+    if (target.sandbox?.creation && !options.create) throw new HttpError(409, 'Sandbox 尚未完成创建');
     if (!target.sandbox && !options.create) throw new HttpError(409, '项目没有 Sandbox，请先创建');
     if ((!target.sandbox || options.create && target.sandbox.creation) && !options.save) throw new Error('项目沙箱的持久化入口尚未配置');
     if (!target.sandbox && target.imageSelection && !target.imageSelection.templateId)
@@ -70,7 +72,7 @@ export class ProjectSandboxes {
     const context: SandboxLifecycleContext = { action: creating ? 'create' : 'connect', resourceKey: resourceKey(target),
       sandboxId: target.sandbox?.id, signal: options.signal,
       metadata: { ...(target.projectId ? { projectId: target.projectId } : {}), sessionId: target.id } };
-    return this.lifecycle.run(context, async () => {
+    const opened = await this.lifecycle.run(context, async () => {
       let sandbox: SandboxHandle;
       if (creating) {
         let metadata = target.sandbox?.creation?.metadata;
@@ -81,6 +83,7 @@ export class ProjectSandboxes {
           if (selection && (!selection.templateId || !selection.revisionId)) throw new Error('最新镜像缺少 Cellbox revision');
           const templateId = target.imageSelection?.templateId ?? this.defaultTemplateId;
           metadata = { ...context.metadata, app: 'codex-web', workingDirectory: target.settings.workingDirectory,
+            ...(this.stagedCreate ? { cellboxStaged: 'true' } : {}),
             ...(target.sandboxOwnerKey ? { cellboxOwnerKey: target.sandboxOwnerKey } : {}),
             ...(target.sandboxMounts?.length ? { cellboxMounts: JSON.stringify(target.sandboxMounts) } : {}),
             ...(selection ? { cellboxRevisionId: selection.revisionId! }
@@ -138,13 +141,23 @@ export class ProjectSandboxes {
       const info = await this.provider.getInfo(sandbox.sandboxId);
       options.signal?.throwIfAborted();
       const state = this.project(target, info, new Date().toISOString());
-      await options.save?.(state);
-      target.sandbox = state;
+      if (!creating) {
+        await options.save?.(state);
+        target.sandbox = state;
+      }
       const record = this.record(state);
       Object.assign(context, { sandbox, sandboxId: sandbox.sandboxId, observation: info, record,
         metadata: { ...context.metadata, ...info.metadata } });
       return { sandbox, info, record };
     });
+    if (!creating) return opened;
+    const info = opened.info.metadata?.phase === 'staged' ? await this.provider.getInfo(opened.sandbox.sandboxId) : opened.info;
+    options.signal?.throwIfAborted();
+    if (this.stagedCreate && info.state !== 'running') throw new Error('Sandbox 未完成启动');
+    const state = this.project(target, info, new Date().toISOString());
+    await options.save!(state);
+    target.sandbox = state;
+    return { sandbox: opened.sandbox, info, record: this.record(state) };
   }
 
   async inspect(target: WorkspaceTarget) {

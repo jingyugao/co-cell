@@ -203,3 +203,47 @@ test('ordinary Box creation starts the published Harness and retries retain the 
     assert.deepEqual(revisions, [first, first, next]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('failed Agent installation leaves creation staged and only a successful retry activates it', async () => {
+  const { ProjectSandboxes } = await import('./project-sandboxes.js');
+  type Provider = ConstructorParameters<typeof ProjectSandboxes>[0];
+  type Handle = Awaited<ReturnType<Provider['create']>>;
+  let phase = 'staged';
+  let failInstall = true;
+  let activations = 0;
+  let attempts = 0;
+  let boxId: string;
+  const provider = {
+    prepareCreate: async (_template: string, metadata: Record<string, string>) => metadata,
+    create: async (_template: string, options: Parameters<Provider['create']>[1]) => {
+      assert.equal(options.metadata?.cellboxStaged, 'true');
+      boxId = options.sandboxId!;
+      return { sandboxId: boxId, commands: { run: async () => ({ exitCode: 0 }) } } as unknown as Handle;
+    },
+    getInfo: async () => ({ sandboxId: boxId, state: phase === 'staged' ? 'unknown' : 'running', metadata: { phase } }),
+    client: { getBox: async () => ({ phase, capabilities: {} }) },
+    activateBox: async () => { activations++; phase = 'running'; },
+  };
+  const runtime = new SandboxRuntimeConfig({
+    provider: provider as unknown as CellboxSandboxProvider,
+    agentRuntime: { install: async () => { attempts++; if (failInstall) throw new Error('fixture failed'); } } as unknown as NonNullable<ConstructorParameters<typeof SandboxRuntimeConfig>[0]['agentRuntime']>,
+  });
+  const projects = new ProjectSandboxes(provider as unknown as Provider, 'base', undefined,
+    new SandboxLifecycle([runtime.extension]), undefined, undefined, true);
+  const target: Parameters<typeof projects.acquire>[0] = {
+    id: 'project-one', projectId: 'project-one', settings: { workingDirectory: '/home/agent/workspace' }, updatedAt: '',
+  };
+  const saved: string[] = [];
+  const create = () => projects.acquire(target, { create: true, save: async state => { saved.push(state.status); } });
+  await assert.rejects(create(), (error: Error) => (error.cause as Error | undefined)?.message === 'fixture failed');
+  const pendingId = target.sandbox?.id;
+  assert(pendingId);
+  assert.equal(activations, 0);
+  assert.deepEqual(saved, ['starting']);
+  await assert.rejects(projects.acquire(target), /Sandbox 尚未完成创建/);
+  failInstall = false;
+  assert.equal((await create()).record.id, pendingId);
+  assert.equal(activations, 1);
+  assert.equal(attempts, 2);
+  assert.deepEqual(saved, ['starting', 'ready']);
+});

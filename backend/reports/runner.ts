@@ -2,6 +2,7 @@ import type { ReportSettings, ReportUsage } from '../../protocol/report-types.js
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import type { SessionManager } from '../sessions/manager.js';
 import type { ModelService } from '../models/service.js';
+import type { AgentModels } from '../models/agent-models.js';
 import { HttpError } from '../../util/errors.js';
 import { extractTurnText } from '../../util/turn-text.js';
 import { estimateTokenCostUsd } from '../../util/model-costs.js';
@@ -13,6 +14,7 @@ export class ReportRunner {
     state: Pick<WebStateStore, 'listProjects'>;
     manager: Pick<SessionManager, 'create' | 'startTurn' | 'read' | 'readProject' | 'stop'>;
     models: Pick<ModelService, 'catalog'>;
+    agentModels?: Pick<AgentModels, 'config'>;
   }) {}
 
   async assertRetryable(calls: ReportCall[]) {
@@ -39,10 +41,16 @@ export class ReportRunner {
       const project = await this.deps.manager.readProject(projects[0].id);
       if (project.sandbox?.id !== projects[0].sandbox.id || project.sandbox.status !== 'ready')
         throw new HttpError(409, '请先准备一个可用的 system 项目；报告任务不会创建或恢复 Sandbox');
-      const catalog = await this.deps.models.catalog();
-      const entry = catalog.channels.filter(channel => channel.enabled).flatMap(channel => channel.models)
-        .find(model => model.visible && model.model === settings.model && (!settings.modelEntryId || model.id === settings.modelEntryId));
-      if (!entry) throw new Error('报告模型尚未在可用渠道中配置，请先在模型管理中添加或重新选择模型');
+      const configured = await this.deps.agentModels?.config(project.id, project.sandbox.id);
+      let entry = configured?.modelOptions.find(model => model.model === settings.model && (!settings.modelEntryId || model.id === settings.modelEntryId));
+      if (!entry) {
+        const catalog = await this.deps.models.catalog();
+        const legacy = catalog.channels.filter(channel => channel.enabled && channel.protocol !== 'anthropic-messages')
+          .flatMap(channel => channel.models)
+          .find(model => model.visible && model.model === settings.model && (!settings.modelEntryId || model.id === settings.modelEntryId));
+        if (legacy) entry = { ...legacy, channelId: '', channelName: '', label: legacy.model };
+      }
+      if (!entry) throw new Error('报告模型不可用，请检查 system 项目的 Agent 并更新报告设置');
       const session = await this.deps.manager.create({ projectId: projects[0].id, title: title.slice(0, 100),
         settings: { model: entry.model, modelEntryId: entry.id, modelReasoningEffort: 'low',
           sandboxMode: 'read-only', webSearchMode: 'disabled', networkAccessEnabled: false } });

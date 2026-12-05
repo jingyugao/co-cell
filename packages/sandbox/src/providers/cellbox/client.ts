@@ -87,6 +87,18 @@ export interface CellboxOperation {
   updatedAt?: string; finishedAt?: string;
   result?: Record<string, string>; error?: { code: string; message: string };
 }
+export interface CellboxHarnessRelease {
+  image: string;
+  harnessRevision: string;
+  profileId: string;
+  importedAt: string;
+  templates: { templateId: string; templateName: string; revisionId: string; version: string; status: string }[];
+}
+export interface CellboxHarnessCatalog {
+  profileId: string;
+  repository: string;
+  releases: CellboxHarnessRelease[];
+}
 export interface CellboxExecution {
   id: string; boxId: string; operationId: string; state: 'running' | 'exited' | 'unknown';
   result?: { stdout: string; stderr: string; exitCode: number; truncated?: boolean };
@@ -259,6 +271,12 @@ export class CellboxClient {
   }
   private id(id: string) { return encodeURIComponent(id); }
   listTemplates(signal?: AbortSignal) { return this.request<CellboxTemplate[]>('GET', '/v1/templates', { signal }); }
+  listHarnessReleases(profileId: string) {
+    return this.request<CellboxHarnessCatalog>('GET', `/v1/harness-releases?profileId=${encodeURIComponent(profileId)}`);
+  }
+  importHarnessRelease(profileId: string, image: string) {
+    return this.request<CellboxOperation>('POST', '/v1/harness-releases', { body: { profileId, image } });
+  }
   getTemplate(id: string, signal?: AbortSignal) { return this.request<CellboxTemplate>('GET', `/v1/templates/${this.id(id)}`, { signal }); }
   createTemplate(input: { name: string; description?: string; defaultWarmSlots?: number }) {
     return this.request<CellboxTemplate>('POST', '/v1/templates', { body: input });

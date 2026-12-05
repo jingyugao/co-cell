@@ -44,22 +44,24 @@ export class SandboxRuntimeConfig {
     pre: async context => { if (context.action === 'activate') await this.sync(context); },
     post: async context => {
       if (['create', 'connect', 'restore', 'reconcile'].includes(context.action)) await this.sync(context);
-      if (this.options.agentRuntime && context.sandboxId && ['create','restore','activate'].includes(context.action)) {
+      if (this.options.agentRuntime && context.sandboxId && context.metadata?.deferAgentInstall !== 'true'
+          && (context.action === 'create' || context.action === 'restore')) {
         const id = context.sandboxId;
         const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:')
-          ? context.resourceKey.slice(8) : (await this.options.secrets?.repository.runtime(id))?.projectId);
-        if (projectId) {
-          const box = await this.options.provider.client.getBox(id,context.signal);
-          if (box.phase === 'running' || box.phase === 'staged') {
-            const handle = context.sandbox ?? await this.options.provider.connectForSetup(id);
-            const signal = context.signal ?? AbortSignal.timeout(60_000);
-            if (context.action === 'create') {
-              const result = await handle.commands.run('node --version', { user: 'agent', timeoutMs: 5000, signal });
-              if (result.exitCode !== 0) throw new Error('Sandbox 镜像必须提供可在 PATH 上运行的 Node.js');
-            }
-            await this.options.agentRuntime.apply(handle, projectId, false, signal);
-          }
+          ? context.resourceKey.slice('project:'.length) : undefined);
+        if (!projectId) throw new Error('Project identity is required to install the Agent');
+        const signal = context.signal ?? AbortSignal.timeout(60_000);
+        const box = await this.options.provider.client.getBox(id, signal);
+        if (box.phase !== 'running' && box.phase !== 'staged') throw new Error('Sandbox is unavailable for Agent installation');
+        const handle = context.sandbox ?? await this.options.provider.connectForSetup(id);
+        if (context.action === 'create') {
+          const result = await handle.commands.run('node --version', { user: 'agent', timeoutMs: 5000, signal });
+          if (result.exitCode !== 0) throw new Error('Sandbox 镜像必须提供可在 PATH 上运行的 Node.js');
         }
+        await this.options.agentRuntime.install(handle, projectId, signal);
+        signal.throwIfAborted();
+        if (context.action === 'create' && box.phase === 'staged')
+          await this.options.provider.activateBox(id, `cocell-activate-${id}`);
       }
       if (context.action === 'destroy' && context.sandboxId) {
         assertActive(context.signal);

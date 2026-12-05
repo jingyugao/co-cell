@@ -4,34 +4,87 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { parseConfig, startLauncher } from './launcher.mjs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { readAgentRuntime } from './agent-cli.mjs';
 import { attachReleaseSkills } from './release-skills.mjs';
 
-test('project and release upgrades keep CoCell skills installed alongside project and personal skills', async () => {
+test('a Harness upgrade replaces legacy CoCell skills and respects the Agent toggle', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-release-skills-'));
   const home = join(root, 'home'), workspace = join(root, 'workspace');
   const directories = [join(home, '.agents/skills'), join(workspace, '.cocell/codex/skills'), join(workspace, '.cocell/claude/skills')];
+  const legacy = ['co-cell-glab', 'co-cell-kubectl', 'co-cell-mysql', 'co-cell-api-resources'];
   try {
     for (const directory of directories) await mkdir(join(directory, 'personal'), { recursive: true });
     for (const sha of ['a', 'b']) {
       const release = join(root, 'harness/versions', sha.repeat(64));
       const builtin = join(release, 'product/cocell/skills');
       const assets = join(workspace, '.cocell/agent-versions', sha.repeat(64), 'assets');
-      for (const name of ['shared', 'co-cell-glab']) await mkdir(join(builtin, name), { recursive: true });
+      for (const name of sha === 'a' ? legacy : ['co-cell']) await mkdir(join(builtin, name), { recursive: true });
       for (const name of sha === 'a' ? ['shared', 'removed', 'personal'] : ['added', 'personal']) {
         await mkdir(join(assets, 'skills', name), { recursive: true });
       }
       await attachReleaseSkills({ release, assets, home, workspace });
       for (const directory of directories) {
-        assert.equal(await readlink(join(directory, 'shared')), sha === 'a' ? join(assets, 'skills/shared') : join(builtin, 'shared'));
-        assert.equal(await readlink(join(directory, 'co-cell-glab')), join(builtin, 'co-cell-glab'));
         assert.equal((await stat(join(directory, 'personal'))).isDirectory(), true);
         await assert.rejects(readlink(join(directory, 'personal')), { code: 'EINVAL' });
-        if (sha === 'b') {
+        if (sha === 'a') {
+          assert.equal(await readlink(join(directory, 'shared')), join(assets, 'skills/shared'));
+          for (const old of legacy) assert.equal(await readlink(join(directory, old)), join(builtin, old));
+        } else {
+          assert.equal(await readlink(join(directory, 'co-cell')), join(builtin, 'co-cell'));
+          for (const old of legacy) await assert.rejects(readlink(join(directory, old)), { code: 'ENOENT' });
           assert.equal(await readlink(join(directory, 'added')), join(assets, 'skills/added'));
           await assert.rejects(readlink(join(directory, 'removed')), { code: 'ENOENT' });
         }
       }
+      if (sha === 'a') continue;
+      const marker = join(assets, 'cocell-skill-disabled');
+      await writeFile(marker, 'disabled\n');
+      // The same selection applies when the Harness starts again.
+      for (let i = 0; i < 2; i++) await attachReleaseSkills({ release, assets, home, workspace });
+      for (const directory of directories) {
+        await assert.rejects(readlink(join(directory, 'co-cell')), { code: 'ENOENT' });
+        assert.equal(await readlink(join(directory, 'added')), join(assets, 'skills/added'));
+        assert.equal((await stat(join(directory, 'personal'))).isDirectory(), true);
+      }
+      await rm(marker);
+      await attachReleaseSkills({ release, assets, home, workspace });
+      for (const directory of directories) assert.equal(await readlink(join(directory, 'co-cell')), join(builtin, 'co-cell'));
     }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('failed Agent installation does not select the staged runtime', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-cold-agent-'));
+  const workspace = join(root, 'workspace'), home = join(root, 'home');
+  const published = join(workspace, '.cocell', 'agent-assets');
+  const exec = promisify(execFile);
+  const installer = fileURLToPath(new URL('./apply-agent.mjs', import.meta.url));
+  const revision = 'a'.repeat(64);
+  async function install(revision, withRuntime = true) {
+    const assets = join(workspace, '.cocell/agent-versions', revision, 'assets');
+    await mkdir(join(assets, 'docs'), { recursive: true });
+    await writeFile(join(assets, 'AGENTS.md'), 'Local fixture');
+    const bytes = Buffer.from(JSON.stringify({ revision, harnesses: { codex: { model: revision } } }));
+    await exec(process.execPath, [installer, assets, workspace, home],
+      { env: withRuntime ? { COCELL_AGENT_RUNTIME_0: bytes.toString('base64') } : {} });
+  }
+  try {
+    await mkdir(home);
+    await install(revision);
+    assert.equal((await readAgentRuntime(home, workspace)).revision, revision);
+    await assert.rejects(install('b'.repeat(64), false), /Missing Agent runtime/);
+    assert.equal((await readAgentRuntime(home, workspace)).harnesses.codex.model, revision);
+    await rename(published, published + '.saved');
+    await mkdir(published);
+    await assert.rejects(install('c'.repeat(64)));
+    await rm(published, { recursive: true });
+    await rename(published + '.saved', published);
+    assert.equal((await readAgentRuntime(home, workspace)).harnesses.codex.model, revision);
+    await rm(join(home, '.cocell-agent-runtime', revision + '.json'));
+    await assert.rejects(readAgentRuntime(home, workspace), /Agent runtime is missing/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -87,6 +140,8 @@ test('shared startup is reusable across restored workspaces and sees atomic docu
     await mkdir(join(root, 'agent'));
     await symlink(join(root, 'old-workspace', '.cocell', 'codex'), join(root, 'agent', '.codex'));
     await writeFile(join(home, 'AGENTS.md'), 'archived instructions');
+    await writeFile(join(home, 'config.toml'),
+      `[model_providers.cocell_direct_${'a'.repeat(64)}]\nexperimental_bearer_token = "fixture"\nwire_api = "responses"\n`);
     await writeFile(join(home, 'docs', 'old.txt'), 'archived copy');
     await mkdir(join(sharedDirectory, 'runtime'), { recursive: true });
     await mkdir(join(sharedDirectory, 'docs'));
@@ -105,6 +160,9 @@ setInterval(() => {}, 1000);
       stop = new AbortController();
       launched = startLauncher({ agentHome: join(root, 'agent'), workspace, sharedDirectory, codex, signal: stop.signal, log: () => {} });
       await until(async () => Boolean(await stat(report).catch(() => null)));
+      const config = await readFile(join(home, 'config.toml'), 'utf8');
+      assert.doesNotMatch(config, /experimental_bearer_token/);
+      assert.match(config, /wire_api = "responses"/);
       assert.equal(JSON.parse(await readFile(report, 'utf8')).key, key);
       assert.equal(await readlink(join(home, 'docs')), join(sharedDirectory, 'docs'));
       assert.equal(await readFile(join(home, 'AGENTS.md'), 'utf8'), 'current instructions');

@@ -104,6 +104,37 @@ function parsedMessage(data: WebSocket.RawData): Record<string, any> | undefined
   } catch { return undefined; }
 }
 
+const nativeFailure = 'Codex 请求失败，请检查 Sandbox 和模型服务';
+
+function sanitizeServerMessage(message: Record<string, any>): boolean {
+  let changed = false;
+  // Upstream HTTP error bodies can contain arbitrary credentials, including tokens
+  // that have no recognizable prefix. Preserve status and correlation, not their text.
+  const pending = [message];
+  while (pending.length) {
+    const value = pending.pop()!;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'experimental_bearer_token') {
+        delete value[key];
+        changed = true;
+      } else if (key === 'error' && child && (typeof child === 'string' || 'message' in Object(child))) {
+        value[key] = typeof child === 'string' ? nativeFailure : {
+          ...(typeof child.code === 'number' ? { code: child.code } : {}), message: nativeFailure,
+        };
+        changed = true;
+      } else if (child && typeof child === 'object') {
+        pending.push(child);
+      }
+    }
+  }
+  if (message.method === 'error' && message.params) {
+    message.params = { threadId: message.params.threadId, turnId: message.params.turnId, willRetry: message.params.willRetry,
+      error: { message: nativeFailure } };
+    changed = true;
+  }
+  return changed;
+}
+
 function protocolList(request: IncomingMessage): string[] {
   return (request.headers['sec-websocket-protocol'] ?? '').split(',').map(value => value.trim()).filter(Boolean);
 }
@@ -295,6 +326,10 @@ export function createNativeRelay(options: NativeRelayOptions) {
     if (direction === 'client' && !isBinary && message?.method === NATIVE_CONNECTION_RENEW_METHOD) {
       if (typeof message.id === 'string' || typeof message.id === 'number') void renewLease(connection, message.id);
       return;
+    }
+    if (direction === 'server' && message && sanitizeServerMessage(message)) {
+      data = Buffer.from(JSON.stringify(message));
+      isBinary = false;
     }
     const size = Array.isArray(data) ? data.reduce((total, part) => total + part.byteLength, 0)
       : Buffer.isBuffer(data) ? data.byteLength : Buffer.byteLength(String(data));

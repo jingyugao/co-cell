@@ -4,6 +4,7 @@ import { attachReleaseSkills } from './release-skills.mjs';
 import { readlink, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { startLauncher } from './launcher.mjs';
+import { codexAgentArgs, readAgentRuntime } from './agent-cli.mjs';
 import { startAcpHost } from './acp/host.mjs';
 
 const native = path => fileURLToPath(new URL(path, import.meta.url));
@@ -21,11 +22,15 @@ const installedAgent = /^\/home\/agent\/workspace\/\.cocell\/agent-versions\/[a-
 const assets = selected && (installedAgent.test(selected) || /^\/var\/lib\/cellbox\/shared\/agents\/versions\/[0-9a-f]{64}\/assets$/.test(selected))
   && (await stat(selected).catch(error => { if (error.code !== 'ENOENT') throw error; }))?.isDirectory()
   ? selected : native('./assets');
+const runtime = await readAgentRuntime(home, workspace);
+const harnesses = runtime?.revision ? runtime.harnesses : undefined;
 await installReleaseShell(home, release);
 await attachReleaseSkills({ release, assets, home, workspace });
 process.exitCode = await startLauncher({
   assets,
   signal: shutdown.signal,
+  codexOverrides: codexAgentArgs(harnesses?.codex),
   codex: native('./codex/bin/codex'),
-  acpHost: options => startAcpHost({ ...options, command: native('./claude/claude-agent-acp') }),
+  acpHost: options => startAcpHost({ ...options, command: native('./claude/claude-agent-acp'), claude: native('./claude/claude'),
+    agentModel: harnesses?.['claude-code'] }),
 });

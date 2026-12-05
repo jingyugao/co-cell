@@ -1,4 +1,4 @@
-.PHONY: prepare-cocell-harness pack-cocell-harness publish-cocell-harness build up start down restart logs ps deploy-co-cell deploy-cellbox-server deploy-cocell-sandbox deploy-all
+.PHONY: prepare-cocell-harness pack-cocell-harness build-cocell-harness-image publish-cocell-harness build up start down restart logs ps deploy-co-cell deploy-cellbox-server deploy-cocell-sandbox deploy-all
 
 COMPOSE := docker compose
 SERVICE := swarm-hive
@@ -30,6 +30,9 @@ prepare-cocell-harness:
 
 pack-cocell-harness:
 	uv run --no-project python deploy/scripts/cellbox/harness_release.py pack --output "$(or $(COCELL_HARNESS_BUNDLE),deploy/box-wrap/artifacts/cocell-harness.tar.gz)"
+
+build-cocell-harness-image:
+	uv run --no-project python deploy/scripts/cellbox/harness_release.py image "$(or $(COCELL_HARNESS_BUNDLE),deploy/box-wrap/artifacts/cocell-harness.tar.gz)" --image "$(or $(COCELL_HARNESS_IMAGE),cocell-harness:dev)"
 
 publish-cocell-harness:
 	@test -n "$(COCELL_HARNESS_SHARED_ROOT)" -a -n "$(COCELL_HARNESS_SHA256)" || { echo "Set COCELL_HARNESS_SHARED_ROOT and COCELL_HARNESS_SHA256"; exit 2; }

@@ -19,3 +19,19 @@ test('unmanaged model configuration remains available when no channel is selecte
   const service = { selection: async () => undefined } as unknown as ModelService;
   assert.deepEqual(await new DirectModelProvider(service).threadOptions({ settings: { model: 'm' } } as Parameters<DirectModelProvider['threadOptions']>[0]), {});
 });
+
+test('an applied Agent provider passes an auth command to App Server with no credential in the config', async () => {
+  const selected: ModelSelection = { model: 'm', modelEntryId: 'agent-codex', channelId: 'agent',
+    endpoint: 'http://channel.invalid/v1', apiKey: 'fixture-model-token', agentProvider: 'cocell_agent_fixture' };
+  const provider = new DirectModelProvider({ selection: async () => undefined }, false, async () => selected);
+  const options = await provider.threadOptions({ settings: { model: 'm' } } as Parameters<DirectModelProvider['threadOptions']>[0]);
+  assert.equal(options.modelProvider, selected.agentProvider);
+  assert.doesNotMatch(JSON.stringify(options), /fixture-model-token/);
+  const config = options.providerConfig!['model_providers.cocell_agent_fixture'];
+  assert.deepEqual(config, {
+    name: selected.agentProvider, base_url: selected.endpoint, wire_api: 'responses',
+    requires_openai_auth: false, supports_websockets: false,
+    auth: { command: '/home/agent/.cocell-harness/bin/node',
+      args: ['/home/agent/.cocell-harness/agent-cli.mjs', 'codex-auth', selected.agentProvider] },
+  });
+});

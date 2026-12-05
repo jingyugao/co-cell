@@ -22,7 +22,7 @@ class CellboxValuesMigrationTests(unittest.TestCase):
         release.namespace = "cell-box"
         runsc = "/usr/local/bin/gvisor-cellbox-dev/runsc"
         outputs = [
-            subprocess.CompletedProcess(args=(), returncode=0, stdout="-restore-page-loading", stderr=""),
+            subprocess.CompletedProcess(args=(), returncode=0, stdout="restore: -background-load", stderr=""),
             subprocess.CompletedProcess(args=(), returncode=0, stdout="create: -no-root-container", stderr=""),
         ]
         with mock.patch.object(cellbox_deploy.subprocess, "run", side_effect=outputs) as run:
@@ -31,7 +31,7 @@ class CellboxValuesMigrationTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         calls = [call.args[0] for call in run.call_args_list]
         self.assertTrue(all(runsc in args for args in calls))
-        self.assertEqual(calls[0][-1], "flags")
+        self.assertEqual(calls[0][-2:], ("help", "restore"))
         self.assertEqual(calls[1][-2:], ("help", "create"))
         self.assertTrue(all("nsenter" in args and "--mount" in args and "--root" in args for args in calls))
 
@@ -40,7 +40,7 @@ class CellboxValuesMigrationTests(unittest.TestCase):
         release.context = "k3s-test"
         release.namespace = "cell-box"
         outputs = [
-            subprocess.CompletedProcess(args=(), returncode=0, stdout="-restore-page-loading", stderr=""),
+            subprocess.CompletedProcess(args=(), returncode=0, stdout="restore: -background-load", stderr=""),
             subprocess.CompletedProcess(args=(), returncode=0, stdout="create options: legacy-only", stderr=""),
         ]
         with mock.patch.object(cellbox_deploy.subprocess, "run", side_effect=outputs) as run:

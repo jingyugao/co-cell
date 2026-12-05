@@ -62,7 +62,7 @@ export class CellboxRuntimeIntegration {
                     if (ref.storageType === 'oss') {
                         if (target.imageSelection) throw new Error('Imported images cannot restore protected OSS archives');
                         if (!ossArchiveEndpoint) throw new Error('OSS restore endpoint is unavailable');
-                        const createContext: SandboxLifecycleContext = { action: 'create', resourceKey: context.resourceKey };
+                        const createContext: SandboxLifecycleContext = { action: 'create', resourceKey: context.resourceKey, metadata: { deferAgentInstall: 'true' } };
                         let candidate!: SandboxState;
                         await this.lifecycle.run(createContext, async () => {
                             const handle = await options.provider.create(options.profileId, { timeoutMs: 120_000, lifecycle: { onTimeout: 'pause', autoResume: false }, metadata: { projectId: target.projectId ?? target.id, cellboxOwnerKey: `project:${target.projectId ?? target.id}:oss-restore:${key}`, cellboxStaged: 'true' } });

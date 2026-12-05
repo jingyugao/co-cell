@@ -1,3 +1,4 @@
+import { claudeEnvironment } from '../agent-cli.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -17,7 +18,7 @@ const inputText = value => [{ type: 'text', text: value }];
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
 /** The process lives in the Box and owns the adapter independently of HTTP clients. */
-export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', host = '127.0.0.1', port = 4501 } = {}) {
+export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel, host = '127.0.0.1', port = 4501 } = {}) {
   if (!directory || !isAbsolute(directory)) throw new Error('An absolute ACP state directory is required');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const sessions = new Map();
@@ -121,6 +122,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (extra !== undefined && (!extra || typeof extra !== 'object' || Array.isArray(extra))) throw failure(400, '模型配置无效');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('CODEX_') && !key.startsWith('CELLBOX_') && !key.startsWith('COCELL_') && !key.startsWith('OPENAI_') && !key.startsWith('ANTHROPIC_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' && key !== 'NODE_OPTIONS' && key !== 'NODE_PATH' && key !== 'LD_PRELOAD' && key !== 'LD_LIBRARY_PATH'));
     if (agentHome) env.HOME = agentHome;
+    if (claude) env.CLAUDE_CODE_EXECUTABLE = claude;
     if (process.env.COCELL_HARNESS_BIN) env.COCELL_HARNESS_BIN = process.env.COCELL_HARNESS_BIN;
     if (sharedDirectory) env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
     env.CLAUDE_CONFIG_DIR = join(dirname(directory), 'claude');
@@ -522,6 +524,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         try { await save(state); } catch (error) { turn.userInputRequests.pop(); throw error; }
         return { id: request.id };
       });
+    }
+    if (body.installedAgent === true && ['turns', 'answers', 'reconcile'].includes(action)) {
+      if (!agentModel) throw failure(409, 'Sandbox 未安装 Claude Code 运行配置');
+      body.env = claudeEnvironment(agentModel);
+      body.model = agentModel.model;
     }
     const operation = await locked(id, async () => {
       let state = sessions.get(id);

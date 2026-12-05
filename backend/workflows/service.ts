@@ -3,6 +3,7 @@ import { hasActiveSubmission, isDispatchable, phaseForRole } from '../../package
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { SessionManager } from '../sessions/manager.js';
+import type { ProjectSummary } from '../../protocol/types.js';
 import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
 import { MemoryCoordinator } from '../infra/storage/coordination.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
@@ -80,7 +81,7 @@ export class WorkflowService {
     private store: WorkflowStore,
     private manager: Manager,
     private validation: Validator,
-    private selectModel: (entryId?: string) => Promise<WorkflowModel>,
+    private selectModel: (entryId: string | undefined, project: ProjectSummary) => Promise<WorkflowModel>,
     coordinator?: SharedCoordinator,
     private log: (error: unknown) => void = console.error
   ) {
@@ -137,10 +138,10 @@ export class WorkflowService {
     const p = await this.manager.readProject(input.projectId);
     if (p.status !== 'active' || p.executionMode !== 'sandbox' || p.sandbox?.status !== 'ready')
       conflict('请先打开项目并准备好 Sandbox');
-    const selected = await this.selectModel(input.leadModelEntryId);
+    const selected = await this.selectModel(input.leadModelEntryId, p);
     if (!selected.model) conflict('请先配置 Codex 模型');
     const workerModel = input.workerModelEntryId && input.workerModelEntryId !== selected.modelEntryId
-      ? await this.selectModel(input.workerModelEntryId) : undefined;
+      ? await this.selectModel(input.workerModelEntryId, p) : undefined;
     const modular = input.planningMode === 'modules';
     const at = now();
     const r: StoredRun = {

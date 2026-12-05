@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, symlink, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -13,11 +13,15 @@ export async function installReleaseShell(home, root) {
     'COCELL_HARNESS_BIN=' + literal + '/bin',
     'case ":$PATH:" in *":$COCELL_HARNESS_BIN:"*) ;; *) PATH="$PATH:$COCELL_HARNESS_BIN:' +
       '$COCELL_HARNESS_BIN/../codex/bin:$COCELL_HARNESS_BIN/../codex/codex-path:$COCELL_HARNESS_BIN/../claude";; esac',
+    'case ":$PATH:" in *":${COCELL_HARNESS_BIN%/bin}/agent-cli:"*) ;; *) PATH="${COCELL_HARNESS_BIN%/bin}/agent-cli:$PATH";; esac',
     'if [ -d /var/lib/cellbox/shared/tools/current/bin ]; then',
     '  case "$PATH" in /var/lib/cellbox/shared/tools/current/bin:*) ;; *) PATH="/var/lib/cellbox/shared/tools/current/bin:$PATH";; esac',
     'fi', 'export PATH COCELL_HARNESS_BIN', '',
   ].join('\n');
   try { await writeFile(temp, script, { flag: 'wx', mode: 0o600 }); await rename(temp, file); }
+  finally { await rm(temp, { force: true }); }
+  // Managed Codex providers use a stable path across mounted Harness releases.
+  try { await symlink(root, temp); await rename(temp, join(home, '.cocell-harness')); }
   finally { await rm(temp, { force: true }); }
   // Bash selects the first existing login file. Creating .bash_profile would hide .profile.
   for (const name of ['.profile', '.bash_profile', '.bash_login', '.zlogin']) {
@@ -35,4 +39,5 @@ export async function installReleaseShell(home, root) {
     }
   }
   if (!process.env.BASH_ENV) process.env.BASH_ENV = file;
+  process.env.PATH = [join(root, 'agent-cli'), process.env.PATH].filter(Boolean).join(':');
 }

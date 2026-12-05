@@ -201,15 +201,33 @@ test('ordinary Box creation starts the published Harness and retries retain the 
       await lifecycle.run({ action: 'create', resourceKey: box, sandboxId: box }, async () => {});
     }
     assert.deepEqual(revisions, [first, first, next]);
+
+    const { CellboxRuntimeIntegration } = await import('./cellbox-runtime.js');
+    const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'test', sharedDataRoot: root,
+      agentRuntime: { hasInstalledRuntime: async () => true } as unknown as NonNullable<ConstructorParameters<typeof SandboxRuntimeConfig>[0]['agentRuntime']> });
+    const pin = join(root, 'harness', 'boxes', 'one');
+    const { readFile } = await import('node:fs/promises');
+    await assert.rejects(runtime.upgradeHarness('one', next), /无法读取 Sandbox 已安装的 Agent 运行配置/);
+    assert.equal((await readFile(pin, 'utf8')).trim(), first);
+    assert.deepEqual(revisions, [first, first, next]);
+
+    const release = join(root, 'harness', 'versions', next);
+    await mkdir(join(release, 'agent-cli'));
+    await writeFile(join(release, 'agent-cli.mjs'), '');
+    for (const name of ['codex', 'claude']) await writeFile(join(release, 'agent-cli', name), '', { mode: 0o755 });
+    assert.equal(await runtime.upgradeHarness('one', next), next);
+    assert.equal((await readFile(pin, 'utf8')).trim(), next);
+    assert.deepEqual(revisions, [first, first, next, next]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('failed Agent installation leaves creation staged and only a successful retry activates it', async () => {
+test('staged creation requires an Agent install and rejoins an activation with a lost response', async () => {
   const { ProjectSandboxes } = await import('./project-sandboxes.js');
   type Provider = ConstructorParameters<typeof ProjectSandboxes>[0];
   type Handle = Awaited<ReturnType<Provider['create']>>;
   let phase = 'staged';
   let failInstall = true;
+  let installed = false;
   let activations = 0;
   let attempts = 0;
   let boxId: string;
@@ -222,11 +240,14 @@ test('failed Agent installation leaves creation staged and only a successful ret
     },
     getInfo: async () => ({ sandboxId: boxId, state: phase === 'staged' ? 'unknown' : 'running', metadata: { phase } }),
     client: { getBox: async () => ({ phase, capabilities: {} }) },
-    activateBox: async () => { activations++; phase = 'running'; },
+    activateBox: async () => { activations++; phase = 'running'; throw new Error('lost activation response'); },
   };
   const runtime = new SandboxRuntimeConfig({
     provider: provider as unknown as CellboxSandboxProvider,
-    agentRuntime: { install: async () => { attempts++; if (failInstall) throw new Error('fixture failed'); } } as unknown as NonNullable<ConstructorParameters<typeof SandboxRuntimeConfig>[0]['agentRuntime']>,
+    agentRuntime: {
+      install: async () => { attempts++; if (failInstall) throw new Error('fixture failed'); installed = true; },
+      requireInstalled: async () => { if (!installed) throw new Error('Agent is not installed'); },
+    } as unknown as NonNullable<ConstructorParameters<typeof SandboxRuntimeConfig>[0]['agentRuntime']>,
   });
   const projects = new ProjectSandboxes(provider as unknown as Provider, 'base', undefined,
     new SandboxLifecycle([runtime.extension]), undefined, undefined, true);
@@ -241,7 +262,11 @@ test('failed Agent installation leaves creation staged and only a successful ret
   assert.equal(activations, 0);
   assert.deepEqual(saved, ['starting']);
   await assert.rejects(projects.acquire(target), /Sandbox 尚未完成创建/);
+  await assert.rejects(projects.lifecycle.run({ action: 'activate', resourceKey: 'project:project-one', sandboxId: pendingId },
+    () => provider.activateBox()), (error: Error) => (error.cause as Error | undefined)?.message === 'Agent is not installed');
+  assert.equal(activations, 0);
   failInstall = false;
+  await assert.rejects(create(), (error: Error) => (error.cause as Error | undefined)?.message === 'lost activation response');
   assert.equal((await create()).record.id, pendingId);
   assert.equal(activations, 1);
   assert.equal(attempts, 2);

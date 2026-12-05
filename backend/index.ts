@@ -187,7 +187,7 @@ const retainHooks = hindsight && hindsightSync === 'true'
   ? new HookRetain(hindsight, process.env.COCELL_SECRET_MASTER_KEY!, brokerOrigin.origin, id => webState.getProject(id),
     (projectId, threadId) => webState.sessionIdForThread(projectId, threadId))
   : undefined;
-const runtime = new ContainerCodexRuntime({ mountedHarness: true, sandboxes: projectSandboxes, provider, apiKey: apiKey || '',
+const runtime = new ContainerCodexRuntime({ mountedHarness: true, agentRuntime, sandboxes: projectSandboxes, provider, apiKey: apiKey || '',
   resolveModel: (session, box, signal) => modelProvider.threadOptions(session, box.sandboxId, async (provider, credential) => {
     const path = '/tmp/.' + provider;
     const command = `umask 077 && temp=$(mktemp ${path}.XXXXXX) && trap 'rm -f "$temp"' EXIT &&

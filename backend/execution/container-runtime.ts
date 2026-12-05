@@ -1,4 +1,4 @@
-import { guestNode } from '../shared-files/agent-runtime.js';
+import { guestNode, type AgentRuntime } from '../shared-files/agent-runtime.js';
 import { proxyFetch } from 'httpxy';
 import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
@@ -79,6 +79,7 @@ export type NativeTurnObservation = { type: 'snapshot'; turn: Turn } | { type: '
 export type { AppServerEndpoint } from './app-server-reader.js';
 export interface ContainerRuntimeOptions {
   mountedHarness?: boolean;
+  agentRuntime?: Pick<AgentRuntime, 'refreshCodexSkills'>;
   paths: { root: string; node: string };
   prepareRemote: (sandbox: SandboxHandle, target: WorkspaceTarget, signal: AbortSignal, info?: SandboxInfo) => Promise<boolean>;
   acquireRemoteUsage?: (sandboxId: string, initializationDirectory?: string, info?: SandboxInfo) => Promise<() => Promise<void>>;
@@ -241,15 +242,24 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
 
   async prepareClaudeHooks(session: Session) {
-    if (!session.projectId || !session.sandbox || !this.options.hindsightHookConfig) return;
-    const signal = AbortSignal.timeout(5_000);
+    const { mountedHarness, hindsightHookConfig } = this.options;
+    if (!session.projectId || !session.sandbox || (!mountedHarness && !hindsightHookConfig)) return;
+    const signal = AbortSignal.timeout(mountedHarness ? 60_000 : 5_000);
     try {
       const entry = await this.acquire(session, false, undefined, signal);
       try {
-        const project = await this.options.resolveProject?.(session.projectId);
-        await this.prepare(entry, signal, () => this.configureHindsight(entry, project, signal));
+        if (mountedHarness) await this.options.prepareRemote(entry.sandbox, session, signal, entry.info);
+        if (hindsightHookConfig) {
+          try {
+            const project = await this.options.resolveProject?.(session.projectId);
+            await this.prepare(entry, signal, () => this.configureHindsight(entry, project, signal));
+          } catch {
+            this.options.logger?.write({ event: 'knowledge.hook_config_failed', sandboxId: session.sandbox.id });
+          }
+        }
       } finally { await this.releaseEntry(entry); }
-    } catch {
+    } catch (error) {
+      if (mountedHarness) throw error;
       this.options.logger?.write({ event: 'knowledge.hook_config_failed', sandboxId: session.sandbox.id });
     }
   }
@@ -285,8 +295,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     let detached = false;
     try {
       entry = await this.acquire(session, true, onSandbox, startupSignal);
-      // Resolve the project's Agent before the native thread starts or resumes.
       await this.prepareEnvironment(session, entry, startupSignal);
+      await this.refreshCodexSkills(session, entry, startupSignal);
       const modelOptions = await this.options.resolveModel?.(session, entry.sandbox, startupSignal);
       observer.signal.throwIfAborted();
       const images: string[] = [];
@@ -340,6 +350,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     const entry = await this.acquire(session, true, onSandbox, signal);
     try {
       await this.prepareEnvironment(session, entry, signal);
+      await this.refreshCodexSkills(session, entry, signal);
       const model = await this.options.resolveModel?.(session, entry.sandbox, signal);
       let effectiveModel = model?.model || session.settings.model;
       const threadOptions = { cwd: session.settings.workingDirectory, approvalPolicy: 'never', sandbox: session.managedBy ? session.settings.sandboxMode : 'danger-full-access',
@@ -371,6 +382,15 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       }, signal);
       return { threadId, threadOptions, turnOptions: nativeTurnOptions(session.settings, effectiveModel) };
     } finally { await this.releaseEntry(entry, true); }
+  }
+
+  private async refreshCodexSkills(session: Session, entry: Entry, signal: AbortSignal) {
+    if (!this.options.agentRuntime) return;
+    const boxId = entry.sandbox.sandboxId;
+    const cwd = session.settings.workingDirectory;
+    await this.options.agentRuntime.refreshCodexSkills(boxId, session.projectId ?? session.id, cwd, async () => {
+      await this.reader.read(boxId, client => client.request('skills/list', { cwds: [cwd], forceReload: true }), signal);
+    });
   }
 
   async openNativeConnection(session: Session, signal: AbortSignal) {

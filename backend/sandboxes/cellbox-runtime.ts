@@ -1,5 +1,5 @@
 import { guestNode } from '../shared-files/agent-runtime.js';
-import { selectHarness } from '../shared-files/harness.js';
+import { requireHarnessRelease, selectHarness } from '../shared-files/harness.js';
 import { traced } from '@co-cell/sandbox';
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
@@ -185,10 +185,12 @@ export class CellboxRuntimeIntegration {
         await client?.close();
     } }); }
     async upgradeHarness(boxId: string, requested?: string) {
-        const { provider, sharedDataRoot } = this.options;
+        const { agentRuntime, provider, sharedDataRoot } = this.options;
         const box = await provider.client.getBox(boxId);
         if (!sharedDataRoot || !box.capabilities.workloadReleases) throw new HttpError(422, '此 Box 未配置挂载的 Harness');
         if (box.phase !== 'running') throw new HttpError(409, 'Sandbox 未运行');
+        if (await agentRuntime?.hasInstalledRuntime(boxId))
+            requested = await requireHarnessRelease(sharedDataRoot, requested, true);
         const revision = await selectHarness(sharedDataRoot, boxId, requested);
         await provider.client.updateWorkload(boxId, revision);
         return revision;

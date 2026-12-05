@@ -21,6 +21,7 @@ interface BoxAgent {
   revision: string;
   modelRuntime?: boolean;
   installed?: true;
+  refreshedCodexCwd?: string;
 }
 
 export class AgentRuntime {
@@ -67,17 +68,36 @@ export class AgentRuntime {
     return { runtime: await this.profiles.runtime(revision) };
   }
 
+  async requireInstalled(boxId: string, projectId?: string) {
+    const selection = await this.selection(boxId);
+    if (!selection?.installed || (projectId !== undefined && selection.projectId !== projectId))
+      throw new HttpError(409, 'Sandbox 尚未完成当前项目的 Agent 安装');
+  }
+
+  async hasInstalledRuntime(boxId: string) {
+    const selection = await this.selection(boxId);
+    return Boolean(selection?.installed || selection?.modelRuntime);
+  }
+
+  async refreshCodexSkills(boxId: string, projectId: string, cwd: string, reload: () => Promise<void>) {
+    await this.profiles.lock('box:' + boxId, async () => {
+      const selection = await this.selection(boxId);
+      if (!selection || selection.projectId !== projectId || selection.refreshedCodexCwd === cwd) return;
+      await reload();
+      await this.saveSelection(this.pin(boxId), { ...selection, refreshedCodexCwd: cwd });
+    });
+  }
+
   /** Runs on a new Box before activation and before publishing its project binding. */
   async install(handle: SandboxHandle, projectId: string, signal: AbortSignal) {
     const id = handle.sandboxId;
     return this.profiles.lock('box:' + id, async () => {
+      signal.throwIfAborted();
       const previous = await this.selection(id);
-      if (previous) {
-        if (previous.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
-        return previous.revision;
-      }
-      const agentId = await this.projectAgent(projectId);
-      const { revision } = await this.profiles.get(agentId);
+      if (previous && previous.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
+      if (previous?.installed) return previous.revision;
+      const agentId = previous?.agentId ?? await this.projectAgent(projectId);
+      const revision = previous?.revision ?? (await this.profiles.get(agentId)).revision;
       const runtime = await this.profiles.runtime(revision);
       const local = this.profiles.assets(revision);
       const remote = workspace + '/.cocell/agent-versions/' + revision + '/assets';
@@ -120,6 +140,7 @@ export class AgentRuntime {
         signal.throwIfAborted();
         throw new HttpError(502, '无法在 Sandbox 中安装 Agent 运行配置');
       }
+      signal.throwIfAborted();
       await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true });
       return revision;
     });

@@ -169,6 +169,12 @@ test('Agent migration and credential edits affect new Boxes while installed Boxe
     }) as unknown as Parameters<typeof runtime.install>[0];
     const signal = AbortSignal.timeout(3000);
     await runtime.install(box('old-box'), 'project', signal);
+    const cwd = '/home/agent/workspace';
+    let skillReloads = 0;
+    const reloadSkills = async () => {
+      if (++skillReloads === 1) throw new Error('Codex not ready');
+    };
+    await assert.rejects(runtime.refreshCodexSkills('old-box', 'project', cwd, reloadSkills), /Codex not ready/);
     const edit = (endpoint: string, credential: string | null) => app.request('/api/agents/default', {
       method: 'PATCH', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: migrated.name, description: '', expectedRevision: migrated.revision, harnesses: {
@@ -200,6 +206,10 @@ test('Agent migration and credential edits affect new Boxes while installed Boxe
       codex: { endpoint: 'https://alternate.example/v1', model: 'codex-alternate', credential: 'alternate-fixture' },
     });
     agentId = other.id;
+    await runtime.refreshCodexSkills('old-box', 'project', cwd, reloadSkills);
+    await runtime.refreshCodexSkills('old-box', 'project', cwd, reloadSkills);
+    assert.equal(skillReloads, 2);
+    assert.equal(projected.get('old-box')?.revision, migrated.revision);
     assert.equal((await agentModels.config('project', 'old-box')).defaults.model, 'codex-old');
     assert.equal((await agentModels.config('project', 'rebuilt-box')).defaults.model, 'codex-new');
     assert.equal((await agentModels.config('project', 'pre-agent-box')).defaults.model, 'codex-old');

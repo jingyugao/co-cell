@@ -16,6 +16,7 @@ export async function attachReleaseSkills({ release, assets, home, workspace }) 
     throw error;
   });
   const sources = [join(assets, 'skills')];
+  // Project skills override same-name release skills.
   if (!disabled) sources.unshift(join(release, 'product/cocell/skills'));
   const desired = new Map();
   for (const source of sources) {

@@ -7,7 +7,7 @@ import { parseConfig, startLauncher } from './launcher.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { readAgentRuntime } from './agent-cli.mjs';
+import { codexAgentArgs, readAgentRuntime } from './agent-cli.mjs';
 import { attachReleaseSkills } from './release-skills.mjs';
 
 test('a Harness upgrade replaces legacy CoCell skills and respects the Agent toggle', async () => {
@@ -22,15 +22,16 @@ test('a Harness upgrade replaces legacy CoCell skills and respects the Agent tog
       const builtin = join(release, 'product/cocell/skills');
       const assets = join(workspace, '.cocell/agent-versions', sha.repeat(64), 'assets');
       for (const name of sha === 'a' ? legacy : ['co-cell']) await mkdir(join(builtin, name), { recursive: true });
+      await mkdir(join(builtin, 'shared'), { recursive: true });
       for (const name of sha === 'a' ? ['shared', 'removed', 'personal'] : ['added', 'personal']) {
         await mkdir(join(assets, 'skills', name), { recursive: true });
       }
       await attachReleaseSkills({ release, assets, home, workspace });
       for (const directory of directories) {
+        assert.equal(await readlink(join(directory, 'shared')), sha === 'a' ? join(assets, 'skills/shared') : join(builtin, 'shared'));
         assert.equal((await stat(join(directory, 'personal'))).isDirectory(), true);
         await assert.rejects(readlink(join(directory, 'personal')), { code: 'EINVAL' });
         if (sha === 'a') {
-          assert.equal(await readlink(join(directory, 'shared')), join(assets, 'skills/shared'));
           for (const old of legacy) assert.equal(await readlink(join(directory, old)), join(builtin, old));
         } else {
           assert.equal(await readlink(join(directory, 'co-cell')), join(builtin, 'co-cell'));
@@ -46,6 +47,7 @@ test('a Harness upgrade replaces legacy CoCell skills and respects the Agent tog
       for (let i = 0; i < 2; i++) await attachReleaseSkills({ release, assets, home, workspace });
       for (const directory of directories) {
         await assert.rejects(readlink(join(directory, 'co-cell')), { code: 'ENOENT' });
+        await assert.rejects(readlink(join(directory, 'shared')), { code: 'ENOENT' });
         assert.equal(await readlink(join(directory, 'added')), join(assets, 'skills/added'));
         assert.equal((await stat(join(directory, 'personal'))).isDirectory(), true);
       }
@@ -101,13 +103,15 @@ import { readFileSync, writeFileSync } from 'node:fs';
 if (process.argv[2] === 'debug') { console.log(JSON.stringify({ models: [${JSON.stringify(original)}] })); process.exit(0); }
 const argument = process.argv.find(arg => arg.startsWith('model_catalog_json='));
 const path = JSON.parse(argument.slice(argument.indexOf('=') + 1));
-writeFileSync(${JSON.stringify(report)}, JSON.stringify({path, catalog:JSON.parse(readFileSync(path)), metadata:process.env.CODEX_MODEL_METADATA_JSON}));
+writeFileSync(${JSON.stringify(report)}, JSON.stringify({path, catalog:JSON.parse(readFileSync(path)), metadata:process.env.CODEX_MODEL_METADATA_JSON, args:process.argv.slice(2)}));
 process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);
 `, { mode: 0o755 });
     await writeFile(join(sharedDirectory, 'runtime', 'config.json'), JSON.stringify({ version: 1, appServerArgs: [], env: {
       CODEX_MODEL_METADATA_JSON: JSON.stringify({ 'external-model': { template: 'template', experimental_supported_tools: ['send_user_message_async'] } }),
     } }), { mode: 0o600 });
-    launched = startLauncher({ workspace, agentHome: join(root, 'agent'), sharedDirectory, codex, signal: stop.signal,
+    const codexOverrides = codexAgentArgs({ provider: 'cocell_agent_fixture', model: 'external-model',
+      endpoint: 'https://codex.example/v1/responses' });
+    launched = startLauncher({ workspace, agentHome: join(root, 'agent'), sharedDirectory, codex, codexOverrides, signal: stop.signal,
       acpHost: async () => { throw new Error('ACP port unavailable'); }, log: () => {} });
     await until(async () => Boolean(await stat(report).catch(() => null)));
     const result = JSON.parse(await readFile(report, 'utf8'));
@@ -116,6 +120,9 @@ process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);
     assert.deepEqual(result.catalog.models[1].experimental_supported_tools, ['send_user_message_async']);
     assert(result.catalog.models[1].base_instructions.includes('using external-model'));
     assert.equal(result.metadata, undefined);
+    assert(result.args.includes('model_provider="cocell_agent_fixture"'));
+    assert(result.args.includes('model_providers.cocell_agent_fixture.base_url="https://codex.example/v1"'));
+    assert(result.args.includes('model="external-model"'));
     assert.equal((await stat(result.path)).mode & 0o777, 0o600);
   } finally { stop.abort(); if (launched) await launched; await rm(root, { recursive: true, force: true }); }
 });
@@ -380,7 +387,7 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       '    send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_thought_chunk",messageId:"shared",content:{type:"text",text:"thinking"}}}});',
       '    send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message_chunk",messageId:"shared",content:{type:"text",text:"visible "}}}});',
       '    send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message_chunk",messageId:"shared",content:{type:"text",text:"answer"}}}});',
-      '    appendFileSync(' + JSON.stringify(counter) + ', JSON.stringify({text:m.params.prompt[0].text,openAiEnv:!!process.env.OPENAI_API_KEY,channel:process.env.ANTHROPIC_BASE_URL,key:process.env.ANTHROPIC_API_KEY,model:selectedModel,effort:selectedEffort,haiku:process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL,sonnet:process.env.ANTHROPIC_DEFAULT_SONNET_MODEL,opus:process.env.ANTHROPIC_DEFAULT_OPUS_MODEL}) + "\\n");',
+      '    appendFileSync(' + JSON.stringify(counter) + ', JSON.stringify({text:m.params.prompt[0].text,openAiEnv:!!process.env.OPENAI_API_KEY,channel:process.env.ANTHROPIC_BASE_URL,key:process.env.ANTHROPIC_API_KEY,token:process.env.ANTHROPIC_AUTH_TOKEN,model:selectedModel,effort:selectedEffort,haiku:process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL,sonnet:process.env.ANTHROPIC_DEFAULT_SONNET_MODEL,opus:process.env.ANTHROPIC_DEFAULT_OPUS_MODEL}) + "\\n");',
       '    return send({jsonrpc:"2.0",id:m.id,result:{stopReason:"end_turn"}});',
       '  }',
       '  return send({jsonrpc:"2.0",id:m.id,result:{}});',
@@ -390,7 +397,9 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
     const previousKey = process.env.OPENAI_API_KEY;
     process.env.OPENAI_API_KEY = 'must-not-reach-claude';
     try {
-      host = await startClaudeAcpHost({ directory, workspace, agentHome: root, command, port: 0 });
+      const agentModel = { endpoint: 'https://agent.example/proxy/v1/messages', model: 'agent-model',
+        authMode: 'bearer', credential: 'fixture-agent-token', claudeModelAliases: { sonnet: 'agent-sonnet' } };
+      host = await startClaudeAcpHost({ directory, workspace, agentHome: root, command, agentModel, port: 0 });
       let base = 'http://127.0.0.1:' + host.port;
       const path = '/sessions/' + id;
       assert.equal((await (await fetch(base + '/health')).json()).active, true);
@@ -438,9 +447,9 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       assert.equal(switched[1].opus, 'deep-model');
       const turnEnv = { ANTHROPIC_BASE_URL:'https://new.example', ANTHROPIC_API_KEY:'new-secret', ANTHROPIC_MODEL:'new-model',
         ANTHROPIC_DEFAULT_HAIKU_MODEL:'fast-model', ANTHROPIC_DEFAULT_SONNET_MODEL:'work-model', ANTHROPIC_DEFAULT_OPUS_MODEL:'deep-model' };
-      const submitEffort = async (id, effort) => {
+      const submitEffort = async (id, effort, installedAgent = false) => {
         const response = await fetch(base + path + '/turns', { method:'POST', headers:{'content-type':'application/json'},
-          body:JSON.stringify({ id, prompt:'effort check', images:[], cwd:workspace, model:'new-model', effort, env:turnEnv }) });
+          body:JSON.stringify({ id, prompt:'effort check', images:[], cwd:workspace, model:'new-model', effort, env:turnEnv, installedAgent }) });
         assert.equal(response.status, 200);
         for (let attempt = 0; attempt < 200; attempt++) {
           snapshot = await (await fetch(base + path)).json();
@@ -460,6 +469,14 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       assert.equal((await submitEffort('c2e0dc1d-d2a7-4207-9c23-a804d082424f', 'default')).status, 'completed');
       const configs = (await readFile(configLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
       assert.deepEqual(configs.filter(entry => entry.configId === 'effort').map(entry => entry.value), ['xhigh', 'default', 'low', 'default', 'max']);
+      const installed = await submitEffort('b19551fb-a240-4ec2-a8d8-6f431ed3bb8d', 'default', true);
+      assert.equal(installed.status, 'completed');
+      const projected = JSON.parse((await readFile(counter, 'utf8')).trim().split('\n').at(-1));
+      assert.equal(projected.channel, 'https://agent.example/proxy');
+      assert.equal(projected.model, 'agent-model');
+      assert.equal(projected.sonnet, 'agent-sonnet');
+      assert.equal(projected.token, 'fixture-agent-token');
+      assert.equal(projected.key, undefined);
       assert.equal((await readFile(join(directory, id + '.json'), 'utf8')).includes('new-secret'), false);
       assert.equal((await (await fetch(base + '/health')).json()).active, false);
       const project = workspace.replace(/[^a-zA-Z0-9]/g, '-');

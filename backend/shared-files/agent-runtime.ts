@@ -1,14 +1,17 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import type { SandboxHandle } from '@co-cell/sandbox';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
-import { agentCodexProvider, harnessBaseUrl, harnessKinds, type AgentHarnessCredentials } from './agent-harnesses.js';
+import { agentCodexProvider, agentModelAsset, agentModelFile, harnessBaseUrl, harnessKinds, sameClaudeConnection,
+  type AgentHarnessCredentials, type AgentModelManifest, type StoredAgentHarnesses } from './agent-harnesses.js';
 import { HttpError } from '../../util/errors.js';
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 const shared = '/var/lib/cellbox/shared';
 const workspace = '/home/agent/workspace';
+const agentAssetsPath = (revision: string) => `.cocell/agent-versions/${revision}/assets`;
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 export function guestNode(boxId: string, fallback: string) {
   // Platform scripts use the selected Harness Node independently of the project PATH.
   const harness = shared + '/harness';
@@ -21,6 +24,7 @@ interface BoxAgent {
   revision: string;
   modelRuntime?: boolean;
   installed?: true;
+  modelsDigest?: string;
   refreshedCodexCwd?: string;
 }
 
@@ -30,6 +34,7 @@ export class AgentRuntime {
     private projectAgent: (projectId: string) => Promise<string>,
     private node: string,
     private credentials: AgentHarnessCredentials,
+    private readBoxFile?: (boxId: string, path: string, signal: AbortSignal) => Promise<Uint8Array | undefined>,
   ) {}
   private pin(boxId: string) {
     if (!/^[\w-]{1,128}$/.test(boxId)) throw Error('Invalid Box ID');
@@ -56,16 +61,41 @@ export class AgentRuntime {
   async forget(boxId: string) {
     await this.profiles.lock('box:' + boxId, () => rm(this.pin(boxId), { force: true }));
   }
-  async projectRuntime(projectId?: string, boxId?: string) {
+  async projectRuntime(projectId?: string, boxId?: string, readSandbox?: AbortSignal): Promise<{
+    runtime?: StoredAgentHarnesses;
+    modelRuntime?: boolean;
+    installed?: true;
+    installedClaudeModel?: string;
+  }> {
     if (boxId) {
       const pin = await this.selection(boxId);
       if (!pin?.installed && !pin?.modelRuntime) return {};
       if (pin.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
-      return { runtime: await this.profiles.runtime(pin.revision), modelRuntime: true, installed: pin.installed };
+      const runtime = await this.profiles.runtime(pin.revision);
+      const pinned = runtime?.harnesses['claude-code'];
+      const connection = { modelRuntime: true, installed: pin.installed, installedClaudeModel: pinned?.model };
+      if (pin.modelsDigest) {
+        if (!runtime || !readSandbox || !this.readBoxFile) return { runtime, ...connection };
+        const bytes = await this.readBoxFile(boxId, `${agentAssetsPath(pin.revision)}/${agentModelFile}`, readSandbox);
+        if (!bytes) return { runtime, ...connection };
+        if (digest(bytes) !== pin.modelsDigest) throw new HttpError(409, 'Sandbox 的模型清单与已安装的 Agent 版本不匹配');
+        const manifest = JSON.parse(Buffer.from(bytes).toString('utf8')) as AgentModelManifest;
+        const harnesses = { ...runtime.harnesses };
+        for (const kind of harnessKinds) {
+          const entry = harnesses[kind];
+          if (entry && manifest[kind]) harnesses[kind] = { ...entry, ...manifest[kind] };
+        }
+        return { runtime: { harnesses }, ...connection };
+      }
+      if (!runtime || !pinned) return { runtime, ...connection };
+      const current = (await this.profiles.profileRuntime(pin.agentId))?.harnesses['claude-code'];
+      // Older installs used the current model list with the existing Box credential.
+      if (!current?.models || !sameClaudeConnection(pinned, current)) return { runtime, ...connection };
+      return { ...connection, runtime: { harnesses: { ...runtime.harnesses,
+        'claude-code': { ...pinned, models: current.models, model: current.model } } } };
     }
     const agentId = projectId ? await this.projectAgent(projectId) : 'default';
-    const { revision } = await this.profiles.get(agentId);
-    return { runtime: await this.profiles.runtime(revision) };
+    return { runtime: await this.profiles.profileRuntime(agentId) };
   }
 
   async requireInstalled(boxId: string, projectId?: string) {
@@ -100,7 +130,8 @@ export class AgentRuntime {
       const revision = previous?.revision ?? (await this.profiles.get(agentId)).revision;
       const runtime = await this.profiles.runtime(revision);
       const local = this.profiles.assets(revision);
-      const remote = workspace + '/.cocell/agent-versions/' + revision + '/assets';
+      const remote = `${workspace}/${agentAssetsPath(revision)}`;
+      const models = agentModelAsset(runtime);
       const launcher = guestNode(id, this.node) + ' "${node_bin%/bin/node}/apply-agent.mjs" ';
       const support = await handle.commands.run(launcher + '--supports-cold-agent-install', { user: 'agent', timeoutMs: 5000, signal });
       if (support.exitCode !== 0) throw new HttpError(409, '当前 Sandbox 的 Harness 不支持安装 Agent 配置');
@@ -111,7 +142,9 @@ export class AgentRuntime {
       const staged = posix.dirname(remote) + '.' + randomUUID();
       try {
         await run('mkdir -p ' + quote(staged + '/assets/docs') + ' ' + quote(staged + '/assets/skills'));
-        for (const f of await assetFiles(local)) {
+        const files = await assetFiles(local);
+        if (models) files.push(models);
+        for (const f of files) {
           const dest = staged + '/assets/' + f.path;
           await run('mkdir -p ' + quote(posix.dirname(dest)));
           await handle.files.write(dest, Uint8Array.from(f.bytes).buffer, { user: 'agent', signal });
@@ -141,7 +174,8 @@ export class AgentRuntime {
         throw new HttpError(502, '无法在 Sandbox 中安装 Agent 运行配置');
       }
       signal.throwIfAborted();
-      await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true });
+      await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true,
+        ...(models ? { modelsDigest: digest(models.bytes) } : {}) });
       return revision;
     });
   }

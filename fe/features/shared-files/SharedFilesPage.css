@@ -21,4 +21,9 @@
 .agent-harness-fields{min-width:0;border:1px solid var(--border);border-radius:8px;margin:0;padding:12px;display:grid;gap:8px;align-content:start}
 .agent-harness-fields legend{padding:0 4px;font-weight:600}
 .agent-harness-fields input:not([type=checkbox]),.agent-harness-fields select{width:100%;min-width:0}
+.agent-models{display:grid;gap:8px;min-width:0}
+.agent-models-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.agent-models-actions button{white-space:nowrap}
+.agent-models-list{display:grid;gap:6px;max-height:180px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:8px}
+.agent-models-list span{overflow-wrap:anywhere}
 @media(max-width:700px){.agent-harnesses{grid-template-columns:1fr}}

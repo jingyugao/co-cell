@@ -75,7 +75,7 @@ export default function AgentManagement({
       setHarnesses(harnessDraft());
       reloadEditor((n) => n + 1);
       if (mode === 'skill') setNotice('CoCell Skill 已保存。');
-      if (mode === 'edit' && runtimeChanged) setNotice('运行配置已保存。');
+      if (mode === 'edit' && runtimeChanged) setNotice('运行配置已保存。新安装的 Sandbox 将使用这一版。');
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存失败');
     } finally {
@@ -253,7 +253,7 @@ export default function AgentManagement({
                   </label>
                 )}
                 {mode === 'create' && skillOption}
-                <AgentHarnessFields draft={harnesses} disabled={busy} onChange={setHarnesses} />
+                <AgentHarnessFields draft={harnesses} disabled={busy} agentId={mode === 'edit' ? id : undefined} onChange={setHarnesses} />
                 {(mode === 'create' || runtimeChanged) && !runtime.codex && !runtime['claude-code'] &&
                   <p className="agent-usage">请至少启用一个执行引擎。</p>}
               </>

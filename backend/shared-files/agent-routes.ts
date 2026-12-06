@@ -7,7 +7,7 @@ import { skillName } from './github-skill.js';
 import { SharedFiles } from './service.js';
 import { installSharedFilesRoutes } from './routes.js';
 import { HttpError } from '../../util/errors.js';
-import { agentHarnessInput } from './agent-harnesses.js';
+import { agentHarnessInput, claudeConnectionInput } from './agent-harnesses.js';
 
 export function profileFiles(catalog: AgentProfiles, id: string) {
   return {
@@ -31,6 +31,11 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles) {
   const label = z.string().trim().min(1).max(100),
     revision = z.string().regex(/^[a-f0-9]{64}$/);
   app.get('/api/agents', async (c) => c.json(await catalog.list()));
+  app.post('/api/agents/discover-claude-models', async (c) => {
+    const { agentId, ...connection } = claudeConnectionInput.extend({ agentId: z.string().max(36).optional() })
+      .parse(await c.req.json());
+    return c.json({ models: await catalog.discoverClaudeModels(connection, agentId) });
+  });
   app.post('/api/agents', async (c) => {
     const p = z
       .object({ name: label, description: z.string().trim().max(500).default(''), copyFrom: z.string().optional(),

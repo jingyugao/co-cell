@@ -105,8 +105,9 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     const project = projectId ? manager.listProjects().find(item => item.id === projectId) : undefined;
     if (projectId && !project) throw new HttpError(404, '项目不存在');
     const catalog = agentModels && (!project || project.executionMode === 'sandbox')
-      ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id) : await models.sessionModelConfig();
-    return c.json({ ...config, ...catalog, defaults: { ...config.defaults, ...catalog.defaults },
+      ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
+    return c.json({ ...config, ...catalog, models: [...new Set(catalog.modelOptions.map(option => option.model))],
+      defaults: { ...config.defaults, ...catalog.defaults },
       capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
         claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
   });

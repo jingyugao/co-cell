@@ -32,7 +32,7 @@ import { loadEnvFile } from 'node:process';
 import { resolve } from 'node:path';
 import { Codex, appServerArgs } from '../packages/agentcore/src/index.mjs';
 import { getRequestListener } from '@hono/node-server';
-import { CellboxSandboxProvider } from '../packages/sandbox/src/providers/cellbox/index.js';
+import { CellboxError, CellboxSandboxProvider } from '../packages/sandbox/src/providers/cellbox/index.js';
 import { CellboxRuntimeIntegration, CELLBOX_PRODUCT_PATHS } from './sandboxes/cellbox-runtime.js';
 import { CellboxSandboxInventory } from './sandboxes/cellbox-inventory.js';
 import type { AppConfig, Settings } from '../protocol/types.js';
@@ -130,7 +130,16 @@ const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);
   if (!project || project.removedAt) throw new HttpError(404,'项目不存在');
   return project.agentProfileId ?? 'default';
-}, CELLBOX_PRODUCT_PATHS.node, agentCredentials);
+}, CELLBOX_PRODUCT_PATHS.node, agentCredentials, async (boxId, path, signal) => {
+  try {
+    return await cellboxProvider.client.readFile(boxId, path, AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof CellboxError) || !['CONFLICT', 'BUSY'].includes(error.code))
+      void runtimeLog.write({ event: 'sandbox.agent_models_read_failed', boxId, error });
+    return undefined;
+  }
+});
 let manager: SessionManager;
 let closeNativeSandboxConnections = async (_id: string): Promise<void> => {};
 const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator);

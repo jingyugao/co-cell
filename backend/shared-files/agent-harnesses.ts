@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import type { AgentHarnessConfig, AgentHarnesses, AgentHarnessInput } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
 import type { SecretCrypto } from '../secrets/crypto.js';
-import { anthropicBaseUrl, validateEndpoint, type ModelSelection } from '../models/service.js';
+import { anthropicBaseUrl, discoverModelNames, validateEndpoint, type ModelSelection } from '../models/service.js';
 import { HttpError } from '../../util/errors.js';
+import type { AssetFile } from './github-skill.js';
 
 export const harnessKinds = ['codex', 'claude-code'] as const;
 
@@ -16,14 +17,18 @@ export function harnessBaseUrl(kind: AgentKind, value: string): string {
   return normalized;
 }
 
-const runtimeInput = z.object({
+const modelName = z.string().trim().min(1).max(200).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '模型名称无效');
+const connectionInput = z.object({
   endpoint: z.string().trim().min(1).max(2048),
-  model: z.string().trim().min(1).max(200).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '模型名称无效'),
   credential: z.string().trim().max(4096).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '凭据格式无效').nullable().optional(),
 }).strict();
+export const claudeConnectionInput = connectionInput.extend({ authMode: z.enum(['api-key', 'bearer']).optional() });
+const modelInput = { model: modelName, models: z.array(modelName).min(1).max(500).optional() };
+const hasDefaultModel = (input: { model: string; models?: string[] }) => !input.models || input.models.includes(input.model);
+const defaultModelError = '默认模型必须在已选择的模型中';
 export const agentHarnessInput = z.object({
-  codex: runtimeInput.optional(),
-  'claude-code': runtimeInput.extend({ authMode: z.enum(['api-key', 'bearer']).optional() }).optional(),
+  codex: connectionInput.extend(modelInput).refine(hasDefaultModel, defaultModelError).optional(),
+  'claude-code': claudeConnectionInput.extend(modelInput).refine(hasDefaultModel, defaultModelError).optional(),
 }).strict().refine(input => Boolean(input.codex || input['claude-code']), '至少启用一个执行引擎');
 
 type StoredHarness = Omit<AgentHarnessConfig, 'hasCredential'> & {
@@ -33,10 +38,37 @@ type StoredHarness = Omit<AgentHarnessConfig, 'hasCredential'> & {
 export interface StoredAgentHarnesses {
   harnesses: AgentHarnesses<StoredHarness>;
 }
+
+export function harnessModels(entry: Pick<AgentHarnessConfig, 'model' | 'models'>) {
+  return entry.models ?? [entry.model];
+}
+
+export type AgentModelManifest = AgentHarnesses<{ model: string; models: string[] }>;
+export const agentModelFile = 'models.json';
+
+export function agentModelAsset(runtime?: StoredAgentHarnesses): AssetFile | undefined {
+  if (!runtime) return;
+  const config: AgentModelManifest = {};
+  for (const kind of harnessKinds) {
+    const entry = runtime.harnesses[kind];
+    if (entry) config[kind] = { model: entry.model, models: harnessModels(entry) };
+  }
+  if (!Object.keys(config).length) return;
+  return { path: agentModelFile, bytes: Buffer.from(JSON.stringify(config) + '\n'), executable: false };
+}
+
+export function sameClaudeConnection(a: StoredHarness, b: StoredHarness) {
+  return a.endpoint === b.endpoint && (a.authMode ?? 'api-key') === (b.authMode ?? 'api-key') && a.ciphertext === b.ciphertext;
+}
 export const agentCodexProvider = (entry: StoredHarness) =>
   'cocell_agent_' + createHash('sha256').update(JSON.stringify([entry.endpoint, entry.ciphertext])).digest('hex');
 
 const context = 'agent-harness-credential-v1';
+
+function checkCredentialOrigin(endpoint: string, credential: string | null | undefined, old?: StoredHarness) {
+  if (old?.ciphertext && credential !== null && !credential && new URL(endpoint).origin !== new URL(old.endpoint).origin)
+    throw new HttpError(400, 'Endpoint 来源已变更，请输入新凭据或清除已保存的凭据');
+}
 
 export class AgentHarnessCredentials {
   constructor(private readonly crypto: SecretCrypto) {}
@@ -50,28 +82,38 @@ export class AgentHarnessCredentials {
       const old = previous?.harnesses[kind];
       const { model, credential } = entry;
       const endpoint = harnessBaseUrl(kind, entry.endpoint);
-      if (old?.ciphertext && credential !== null && !credential && new URL(endpoint).origin !== new URL(old.endpoint).origin)
-        throw new HttpError(400, 'Endpoint 来源已变更，请输入新凭据或清除已保存的凭据');
+      checkCredentialOrigin(endpoint, credential, old);
       const ciphertext = credential === null ? undefined : credential
         ? this.crypto.seal(kind, context, Buffer.from(credential)) : old?.ciphertext;
+      const claude = kind === 'claude-code' ? validated[kind] : undefined;
       harnesses[kind] = { endpoint, model,
-        ...(kind === 'claude-code' ? { authMode: validated[kind]?.authMode ?? old?.authMode ?? 'api-key' } : {}),
+        ...(entry.models || claude ? { models: [...new Set(entry.models ?? [model])] } : {}),
+        ...(claude ? { authMode: claude.authMode ?? old?.authMode ?? 'api-key' } : {}),
         ...(ciphertext ? { ciphertext } : {}),
         ...(old?.claudeModelAliases ? { claudeModelAliases: old.claudeModelAliases } : {}) };
     }
     return { harnesses };
   }
 
-  migrate(defaults: AgentHarnesses<ModelSelection>): StoredAgentHarnesses {
+  migrate(defaults: AgentHarnesses<ModelSelection & { models?: string[] }>): StoredAgentHarnesses {
     const harnesses: AgentHarnesses<StoredHarness> = {};
     for (const kind of harnessKinds) {
       const entry = defaults[kind];
       if (!entry) continue;
-      const { model, endpoint, authMode, apiKey, claudeModelAliases } = entry;
+      const { model, endpoint, authMode, apiKey, claudeModelAliases, models } = entry;
       harnesses[kind] = { model, endpoint: harnessBaseUrl(kind, endpoint), authMode, claudeModelAliases,
+        ...(models || kind === 'claude-code' ? { models: [...new Set([model, ...(models ?? [])])] } : {}),
         ...(apiKey ? { ciphertext: this.crypto.seal(kind, context, Buffer.from(apiKey)) } : {}) };
     }
     return { harnesses };
+  }
+
+  discoverClaudeModels(input: z.infer<typeof claudeConnectionInput>, previous?: StoredAgentHarnesses) {
+    const old = previous?.harnesses['claude-code'];
+    const endpoint = harnessBaseUrl('claude-code', input.endpoint);
+    checkCredentialOrigin(endpoint, input.credential, old);
+    const key = input.credential === null ? '' : input.credential || (old ? this.open('claude-code', old) : '');
+    return discoverModelNames(endpoint, 'anthropic-messages', key, input.authMode ?? old?.authMode);
   }
 
   open(kind: AgentKind, entry: StoredHarness): string {
@@ -86,7 +128,8 @@ export function publicHarnesses(runtime: StoredAgentHarnesses | undefined): Agen
   const result: AgentHarnesses<AgentHarnessConfig> = {};
   for (const kind of harnessKinds) {
     const entry = runtime.harnesses[kind];
-    if (entry) result[kind] = { endpoint: entry.endpoint, model: entry.model, authMode: entry.authMode, hasCredential: Boolean(entry.ciphertext) };
+    if (entry) result[kind] = { endpoint: entry.endpoint, model: entry.model, authMode: entry.authMode, hasCredential: Boolean(entry.ciphertext),
+      ...(entry.models ? { models: entry.models } : {}) };
   }
   return result;
 }

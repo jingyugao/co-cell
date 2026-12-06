@@ -3,11 +3,12 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeF
 import { dirname, join } from 'node:path';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
 import type { AgentHarnesses, AgentHarnessInput, AgentProfile, RemoteSkill } from '../../protocol/agent-profile-types.js';
-import { AgentHarnessCredentials, publicHarnesses, type StoredAgentHarnesses } from './agent-harnesses.js';
+import { AgentHarnessCredentials, agentModelAsset, publicHarnesses, sameClaudeConnection, type StoredAgentHarnesses } from './agent-harnesses.js';
 import type { ModelService } from '../models/service.js';
 import { SharedFiles } from './service.js';
 import { fetchGithubSkill, maxBytes, maxFiles, skillName, type AssetFile } from './github-skill.js';
 import { HttpError } from '../../util/errors.js';
+import { anthropicBaseUrl } from '../models/service.js';
 
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
 const exists = async (path: string) =>
@@ -92,20 +93,48 @@ export class AgentProfiles {
   }
   async runtime(revision: string): Promise<StoredAgentHarnesses | undefined> {
     if (!await exists(this.assets(revision))) throw new HttpError(409, 'Agent revision 文件缺失');
-    return await this.ownRuntime(revision) ?? await readRuntime(join(this.root, 'legacy-runtime.json'));
+    const runtime = await this.ownRuntime(revision);
+    const claude = runtime?.harnesses['claude-code'];
+    if (runtime && (!claude || claude.models)) return runtime;
+    const legacy = await readRuntime(join(this.root, 'legacy-runtime.json'));
+    if (!runtime) return legacy;
+    const migrated = legacy?.harnesses['claude-code'];
+    if (!claude || !migrated?.models || !sameClaudeConnection(claude, migrated)) return runtime;
+    // Existing Boxes retain their revision and inherit the directory for their original channel.
+    return { harnesses: { ...runtime.harnesses,
+      'claude-code': { ...claude, models: [...new Set([claude.model, ...migrated.models])] } } };
+  }
+  async profileRuntime(id: string) {
+    return this.runtime((await this.readRecord(id)).revision);
   }
   async migrateModels(models: Pick<ModelService, 'agentMigrationDefaults'>) {
     await this.lock('default', async () => {
       const profile = await this.get('default');
-      if (await this.ownRuntime(profile.revision)) return;
+      const own = await this.ownRuntime(profile.revision);
       const path = join(this.root, 'legacy-runtime.json');
       let runtime = await readRuntime(path);
       if (!runtime) {
+        if (own) return;
         runtime = this.credentials!.migrate(await models.agentMigrationDefaults());
         await this.writeRecord(path, runtime, 0o600);
+      } else {
+        const claude = runtime.harnesses['claude-code'];
+        if (claude && !claude.models) {
+          const legacy = (await models.agentMigrationDefaults())['claude-code'];
+          const sameChannel = legacy && anthropicBaseUrl(legacy.endpoint) === claude.endpoint
+            && (legacy.authMode ?? 'api-key') === (claude.authMode ?? 'api-key')
+            && legacy.apiKey === this.credentials!.open('claude-code', claude);
+          claude.models = [...new Set([claude.model, ...(sameChannel ? legacy.models ?? [] : [])])];
+          await this.writeRecord(path, runtime, 0o600);
+        }
       }
-      await this.save(profile, async () => {}, runtime);
+      if (!own) await this.save(profile, async () => {}, runtime);
     });
+  }
+  async discoverClaudeModels(input: Pick<AgentHarnessInput, 'endpoint' | 'authMode' | 'credential'>, id?: string) {
+    if (!this.credentials) throw new HttpError(503, 'Agent 凭据加密尚未初始化');
+    const previous = id ? await this.profileRuntime(id) : undefined;
+    return this.credentials.discoverClaudeModels(input, previous);
   }
   async coCellSkillEnabled(revision: string): Promise<boolean> {
     return !(await exists(join(this.assets(revision), disabledSkillMarker)));
@@ -167,7 +196,7 @@ export class AgentProfiles {
   edit(id: string, action: Mutation) {
     return this.lock(id, async () => {
       const profile = await this.get(id);
-      return this.save(profile, action, await this.ownRuntime(profile.revision));
+      return this.save(profile, action, await this.runtime(profile.revision));
     });
   }
   update(id: string, info: { name: string; description: string; expectedRevision?: string; harnesses?: AgentHarnesses<AgentHarnessInput> }) {
@@ -175,8 +204,8 @@ export class AgentProfiles {
       const profile = await this.get(id);
       if (info.expectedRevision !== undefined && profile.revision !== info.expectedRevision)
         throw new HttpError(409, 'Agent 已修改，请刷新后重试');
-      const runtime = info.harnesses ? this.configureHarnesses(info.harnesses, await this.runtime(profile.revision))
-        : await this.ownRuntime(profile.revision);
+      const previous = await this.runtime(profile.revision);
+      const runtime = info.harnesses ? this.configureHarnesses(info.harnesses, previous) : previous;
       return this.save({ ...profile, name: info.name, description: info.description }, async () => {}, runtime);
     });
   }
@@ -221,6 +250,8 @@ export class AgentProfiles {
         )
           throw new HttpError(422, '每个 skill 需要 skills/<名称>/SKILL.md');
       }
+      const models = agentModelAsset(runtime);
+      if (models) files.push(models);
       const manifest = files.map((f) => [f.path, f.executable, digest(f.bytes)]);
       const revision = digest(JSON.stringify(runtime ? { files: manifest, runtime } : manifest));
       const dest = dirname(this.assets(revision));

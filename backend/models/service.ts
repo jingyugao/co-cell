@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ManagedModel, ModelCatalog, ModelCatalogInput, ModelOption, ModelAuthMode, ClaudeModelAliases } from '../../protocol/model-types.js';
+import type { ManagedModel, ModelCatalog, ModelCatalogInput, ModelOption, ModelAuthMode, ModelProtocol, ClaudeModelAliases } from '../../protocol/model-types.js';
 import { SecretCrypto } from '../secrets/crypto.js';
 import { HttpError } from '../../util/errors.js';
 import type { ModelRepository, StoredModelCatalog, StoredModelChannel } from './repository.js';
@@ -253,10 +253,12 @@ export class ModelService {
   }
 
   async agentMigrationDefaults() {
-    const { defaults, claudeDefaults } = await this.sessionModelConfig();
+    const { defaults, claudeDefaults, claudeModelOptions } = await this.sessionModelConfig();
+    const claude = claudeDefaults ? await this.claudeSelection(claudeDefaults) : undefined;
     return {
       codex: defaults.modelEntryId ? await this.selection(defaults) : undefined,
-      'claude-code': claudeDefaults ? await this.claudeSelection(claudeDefaults) : undefined,
+      'claude-code': claude && { ...claude, models: [...new Set(claudeModelOptions
+        .filter(option => option.channelId === claude.channelId).map(option => option.model))] },
     };
   }
 
@@ -280,19 +282,7 @@ export class ModelService {
     const channel = (await this.refresh()).channels.find(value => value.id === id);
     if (!channel) throw new HttpError(404, '渠道不存在');
     if (!channel.enabled) throw new HttpError(400, '渠道已停用');
-    let response: Response;
-    try {
-      const key = channel.apiKeyCiphertext ? this.decryptKey(channel) : '';
-      const url = isClaudeChannel(channel) ? `${anthropicBaseUrl(channel.endpoint)}/v1/models` : `${channel.endpoint}/models`;
-      response = await fetch(url, { method: 'GET', headers: isClaudeChannel(channel) ? anthropicHeaders(key, channel.authMode) : key ? { Authorization: `Bearer ${key}` } : {},
-        redirect: 'manual', signal: AbortSignal.timeout(15_000) });
-    } catch { throw new HttpError(502, '无法连接模型渠道'); }
-    if (!response.ok || response.status >= 300) { await response.body?.cancel(); throw new HttpError(502, '模型渠道未能返回模型列表'); }
-    try {
-      const body = await readJsonLimited(response, 1_048_576) as { data?: unknown };
-      if (!Array.isArray(body.data)) throw new Error();
-      return [...new Set(body.data.map(item => (item as { id?: unknown })?.id).filter((value): value is string => typeof value === 'string' && !!value.trim()).map(value => value.trim()))].sort();
-    } catch { throw new HttpError(502, '模型渠道返回的模型列表格式无效'); }
+    return discoverModelNames(channel.endpoint, channel.protocol, channel.apiKeyCiphertext ? this.decryptKey(channel) : '', channel.authMode);
   }
 
   async generateSessionTitle(settings: { model: string; modelEntryId?: string }, prompt: string): Promise<string | undefined> {
@@ -340,6 +330,48 @@ export class ModelService {
     try { return this.crypto.open(channel.id, keyContext, channel.apiKeyCiphertext!).toString('utf8'); }
     catch { throw new HttpError(500, '渠道 API Key 无法解密，请重新配置'); }
   }
+}
+
+export async function discoverModelNames(endpoint: string, protocol: ModelProtocol | undefined, key: string, authMode?: ModelAuthMode) {
+  const base = validateEndpoint(endpoint);
+  const claude = protocol === 'anthropic-messages';
+  let url = new URL(claude ? `${anthropicBaseUrl(base)}/v1/models` : `${base}/models`);
+  const bearer: HeadersInit = key ? { Authorization: `Bearer ${key}` } : {};
+  let headers: HeadersInit = claude ? anthropicHeaders(key, authMode) : bearer;
+  const signal = AbortSignal.timeout(15_000);
+  const models = new Set<string>();
+  const cursors = new Set<string>();
+  // DashScope serves its model directory on the same host under the OpenAI-compatible API.
+  const dashScope = claude && url.pathname === '/apps/anthropic/v1/models'
+    && /^(?:coding(?:-intl)?\.)?dashscope(?:-intl|-us)?\.aliyuncs\.com$/.test(url.hostname);
+  const compatiblePath = url.hostname.startsWith('coding') ? '/v1/models' : '/compatible-mode/v1/models';
+  for (let page = 0; page < 100; page++) {
+    let response: Response;
+    try { response = await fetch(url, { headers, redirect: 'manual', signal }); }
+    catch { throw new HttpError(502, '无法连接模型渠道'); }
+    if (!response.ok) {
+      await cancelQuietly(response);
+      if (page === 0 && dashScope && [404, 405, 501].includes(response.status)) {
+        url = new URL(compatiblePath, url.origin);
+        headers = bearer;
+        continue;
+      }
+      throw new HttpError(502, `模型渠道未能返回模型列表（HTTP ${response.status}）`);
+    }
+    try {
+      const body = await readJsonLimited(response, 1_048_576) as { data?: unknown; has_more?: boolean; last_id?: string };
+      if (!Array.isArray(body.data)) throw new Error();
+      for (const item of body.data) {
+        const id = (item as { id?: unknown })?.id;
+        if (typeof id === 'string' && id.trim()) models.add(id.trim());
+      }
+      if (!body.has_more) return [...models].sort();
+      if (!body.last_id || typeof body.last_id !== 'string' || cursors.has(body.last_id)) throw new Error();
+      cursors.add(body.last_id);
+      url.searchParams.set('after_id', body.last_id);
+    } catch { throw new HttpError(502, '模型渠道返回的模型列表格式无效'); }
+  }
+  throw new HttpError(502, '模型列表分页未结束，请检查模型渠道');
 }
 
 export async function generateSessionTitle(selected: ModelSelection | undefined, prompt: string): Promise<string | undefined> {

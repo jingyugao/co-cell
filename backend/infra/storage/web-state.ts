@@ -5,7 +5,6 @@ import type { SecretCrypto } from '../../secrets/crypto.js';
 import { MySqlModelRepository } from '../../models/repository.js';
 import { MySqlMemoryRepository } from '../../memory/repository.js';
 import { MySqlMaterialsRepository } from '../../conversation-materials/repository.js';
-import { MySqlWorkflowStore } from '../../workflows/store.js';
 import { MySqlReportRepository } from '../../reports/repository.js';
 import { MySqlFileFavoriteRepository } from '../../file-favorites/repository.js';
 import type { ImageCatalogStore, ImageRecord } from '../../images/store.js';
@@ -29,7 +28,6 @@ export interface StoredSessionBatch {
 }
 
 export interface WebStateStore {
-  isWorkflowThread?(threadId: string): Promise<boolean>;
   init(): Promise<void>; listProjects(): Promise<Project[]>; listSessions(): Promise<Session[]>;
   listProjectSessions(projectId: string): Promise<Session[]>;
   getProject(id: string): Promise<Project | undefined>; getSession(id: string): Promise<Session | undefined>;
@@ -63,7 +61,6 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   readonly modelRepository: MySqlModelRepository;
   readonly memoryRepository: MySqlMemoryRepository;
   readonly materialsRepository: MySqlMaterialsRepository;
-  readonly workflowRepository: MySqlWorkflowStore;
   readonly reportRepository: MySqlReportRepository;
   readonly fileFavoriteRepository: MySqlFileFavoriteRepository;
   readonly secretRepository: MySqlSecretRepository;
@@ -77,7 +74,6 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     this.modelRepository = new MySqlModelRepository(this.pool);
     this.memoryRepository = new MySqlMemoryRepository(this.pool);
     this.materialsRepository = new MySqlMaterialsRepository(this.pool);
-    this.workflowRepository = new MySqlWorkflowStore(this.pool);
     this.reportRepository = new MySqlReportRepository(this.pool);
     this.fileFavoriteRepository = new MySqlFileFavoriteRepository(this.pool);
     this.secretRepository = new MySqlSecretRepository(this.pool);
@@ -161,12 +157,11 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       INDEX sessions_status(status),INDEX sessions_native_thread(thread_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
     const [modeColumns] = await this.pool.query<Array<RowDataPacket & { COLUMN_NAME: string }>>(
-      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sessions' AND COLUMN_NAME IN ('collaboration_mode','fast_mode','agent_kind','managed_by_json')");
+      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sessions' AND COLUMN_NAME IN ('collaboration_mode','fast_mode','agent_kind')");
     for (const [column, definition] of [
       ['collaboration_mode', "VARCHAR(16) NOT NULL DEFAULT 'default'"],
       ['fast_mode', 'BOOLEAN NOT NULL DEFAULT FALSE'],
       ['agent_kind', "VARCHAR(32) NOT NULL DEFAULT 'codex'"],
-      ['managed_by_json', 'JSON NULL'],
     ]) {
       if (modeColumns.some(row => row.COLUMN_NAME === column)) continue;
       try { await this.pool.query(`ALTER TABLE sessions ADD COLUMN ${column} ${definition}`); }
@@ -221,11 +216,6 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   async sessionIdForThread(projectId: string, threadId: string) {
     const [rows] = await this.pool.execute<RowDataPacket[]>('SELECT id FROM sessions WHERE project_id=? AND thread_id=? LIMIT 1', [projectId, threadId]);
     return rows[0]?.id as string | undefined;
-  }
-
-  async isWorkflowThread(threadId: string) {
-    const [rows] = await this.pool.query<RowDataPacket[]>('SELECT 1 FROM sessions WHERE thread_id=? AND managed_by_json IS NOT NULL LIMIT 1', [threadId]);
-    return rows.length > 0;
   }
 
   async listProjects(): Promise<Project[]> {
@@ -576,7 +566,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   private async saveSessionRow(executor: Pick<Pool, 'query'>, session: Session, metadataOnly = false) {
     const cols = SESSION_COLUMNS.split(',').map(column => column.trim()).filter(Boolean);
     const values = sessionValues(session);
-    const updates = cols.slice(1).filter(column => column !== 'agent_kind' && column !== 'managed_by_json'
+    const updates = cols.slice(1).filter(column => column !== 'agent_kind'
       && (!metadataOnly || (column !== 'status' && column !== 'turn_count' && !column.startsWith('context_'))))
       .map(column => column === 'turn_count' ? 'turn_count=GREATEST(turn_count,VALUES(turn_count))' : `${column}=VALUES(${column})`).join(',');
     await executor.query(`INSERT INTO sessions (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON DUPLICATE KEY UPDATE ${updates}`, values);

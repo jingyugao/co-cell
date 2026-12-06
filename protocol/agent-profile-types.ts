@@ -19,6 +19,7 @@ import type { ModelAuthMode } from './model-types.js';
 export interface AgentHarnessConfig {
   endpoint: string;
   model: string;
+  models?: string[];
   hasCredential: boolean;
   authMode?: ModelAuthMode;
 }
@@ -26,6 +27,7 @@ export interface AgentHarnessConfig {
 export interface AgentHarnessInput {
   endpoint: string;
   model: string;
+  models?: string[];
   /** Authentication header selection for Claude Code. */
   authMode?: ModelAuthMode;
   /** Omit or leave blank to keep the credential. Use null to clear it. */

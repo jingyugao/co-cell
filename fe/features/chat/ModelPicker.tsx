@@ -89,8 +89,10 @@ function ModelConfiguration({ current, defaults, choices, managed, isClaude, dis
     finally { saving.current = false; setPending(false); }
   }
 
-  const value = managed ? draft.modelEntryId || '' : draft.model;
-  const selected = choices.find(option => option.id === value);
+  const currentId = managed ? draft.modelEntryId || '' : draft.model;
+  const selected = choices.find(option => option.id === currentId)
+    ?? choices.find(option => option.channelId === 'agent' && option.model === draft.model);
+  const value = selected?.id ?? currentId;
   const locked = disabled || pending;
   return createPortal(<dialog ref={ref} className="model-config" aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); if (!pending) onClose(); }}
@@ -148,7 +150,8 @@ export default function ModelPicker({ model, modelEntryId, effort, claudeEffort 
   const trigger = useRef<HTMLButtonElement>(null);
   const managed = modelOptions !== undefined;
   const choices = modelOptions ?? (models?.length ? models : MODEL_OPTIONS).map(value => ({ id: value, model: value, label: value, channelId: '', channelName: '' }));
-  const selected = choices.find(option => option.id === (managed ? modelEntryId : model));
+  const selected = choices.find(option => option.id === (managed ? modelEntryId : model))
+    ?? choices.find(option => option.channelId === 'agent' && option.model === model);
   return <div className="model-picker">
     <button ref={trigger} type="button" className="model-picker-trigger" aria-label={`配置模型，当前 ${model}${selected?.channelName ? `，${selected.channelName}` : ''}，${isClaude ? claudeEfforts[claudeEffort] : `${efforts[effort]}${fastMode ? '，Fast' : ''}`}`}
       aria-haspopup="dialog" aria-expanded={open} title={selected?.label || model} disabled={disabled} onClick={() => {

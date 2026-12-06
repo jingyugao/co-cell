@@ -7,9 +7,9 @@ import type { ModelSelection, ModelService } from './service.js';
 /** Resolve the selected channel into a provider used directly by the Sandbox. */
 export class DirectModelProvider {
   constructor(private models: Pick<ModelService, 'selection'>, private disableLegacyRetries = false,
-    private projectSelection?: (session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind' | 'managedBy'>, boxId?: string) => Promise<ModelSelection | undefined>) {}
+    private projectSelection?: (session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind'>, boxId?: string) => Promise<ModelSelection | undefined>) {}
 
-  async threadOptions(session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind' | 'managedBy'>, boxId?: string,
+  async threadOptions(session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind'>, boxId?: string,
     storeCredential?: (provider: string, credential: string) => Promise<string>): Promise<Pick<ThreadOptions, 'model' | 'modelProvider' | 'providerConfig'>> {
     const selected = this.projectSelection ? await this.projectSelection(session, boxId) : await this.models.selection(session.settings);
     if (!selected) return {};

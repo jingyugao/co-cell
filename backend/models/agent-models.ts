@@ -5,7 +5,7 @@ import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import type { ModelSelection } from './service.js';
 import { ModelService } from './service.js';
 
-type Target = Pick<Session, 'projectId' | 'sandbox' | 'agentKind' | 'managedBy'>;
+type Target = Pick<Session, 'projectId' | 'sandbox' | 'agentKind'>;
 type ModelSettings = Pick<Settings, 'model' | 'modelEntryId'>;
 const entryId = (kind: AgentKind) => 'agent-' + kind;
 const disabled = (kind: AgentKind) => new HttpError(409, '项目 Agent 未启用 ' + (kind === 'codex' ? 'Codex' : 'Claude Code'));
@@ -54,14 +54,5 @@ export class AgentModels {
       ...(installed ? { installedAgent: true } : {}),
       ...(kind === 'codex' && modelRuntime ? { agentProvider: agentCodexProvider(entry) } : {}),
     };
-  }
-
-  async workflowSelection(projectId: string, sandboxId: string | undefined, id?: string): Promise<ModelSettings> {
-    const { runtime } = await this.runtime.projectRuntime(projectId, sandboxId);
-    if (!runtime || !Object.keys(runtime.harnesses).length) return this.legacy.workflowSelection(id);
-    const { defaults } = await this.config(projectId, sandboxId);
-    if (!defaults.model) throw disabled('codex');
-    if (id && id !== defaults.modelEntryId) throw new HttpError(400, '请选择项目 Agent 的默认模型');
-    return defaults;
   }
 }

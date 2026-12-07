@@ -584,73 +584,31 @@ test('upgrade Harness submits once from a running conversation', async ({ page, 
   expect(dialogs).toEqual([]);
 });
 
-test('Agent 管理编辑技能并为项目选择一个 Agent', async ({ page, ui }) => {
-  let profile = {id:'default',name:'默认 Agent',description:'',revision:'a'.repeat(64),remoteSkills:[],coCellSkillEnabled:true};
-  const alternate = {...profile,id:'b'.repeat(36),name:'研发 Agent'};
-  const files = new Map([['AGENTS.md','原有规则']]);
-  const metadata = ([path, content]) => ({path,size:content.length,editable:true,version:profile.revision,updatedAt:'2026-01-01'});
-  await page.route('**/api/agents',route=>route.fulfill({json:[profile,alternate]}));
-  await page.route('**/api/agents/default/files**',async route=>{
-    const request = route.request(), url = new URL(request.url());
-    if(url.pathname.endsWith('/content')) {
-      const path = url.searchParams.get('path'); await route.fulfill({json:{path,content:files.get(path),version:profile.revision}});
-    } else if(request.method()==='POST') {
-      const {path,content} = request.postDataJSON(); files.set(path,content); await route.fulfill({status:201,json:{path,content,version:profile.revision}});
-    } else await route.fulfill({json:{files:[...files].map(metadata)}});
-  });
-  await page.goto('/#files');
-  await expect(page.getByRole('heading',{name:'Agent 管理'})).toBeVisible();
-  await page.route('**/api/agents/default/cocell-skill', async route => {
-    expect(route.request().method()).toBe('PUT');
-    const input = route.request().postDataJSON();
-    expect(input).toEqual({ coCellSkillEnabled: false, expectedRevision: profile.revision });
-    profile = { ...profile, coCellSkillEnabled: input.coCellSkillEnabled, revision: 'b'.repeat(64) };
-    await route.fulfill({ json: profile });
-  });
-  const skill = page.getByRole('checkbox', { name: 'CoCell Skill', exact: true });
-  const configure = page.getByRole('button', { name: '配置 CoCell Skill', exact: true });
-  await configure.click();
-  await expect(skill).toBeChecked();
-  await skill.uncheck();
-  await page.getByRole('button', { name: '保存', exact: true }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'CoCell Skill 已保存' })).toBeVisible();
-  await configure.click();
-  await expect(skill).not.toBeChecked();
-  await page.getByRole('button', { name: '取消', exact: true }).click();
-  await page.getByRole('button', { name: '新建 Agent', exact: true }).click();
-  await expect(skill).toBeChecked();
-  await page.getByRole('checkbox', { name: /复制「默认 Agent」/ }).check();
-  await expect(skill).not.toBeChecked();
-  await page.getByRole('button', { name: '取消', exact: true }).click();
-  await page.getByRole('button',{name:'新建 skill',exact:true}).click();
-  await page.getByLabel('Skill 名称',{exact:true}).fill('review');
-  await page.getByLabel('Skill 说明',{exact:true}).fill('Review a patch');
-  await page.getByLabel('文件内容',{exact:false}).fill('检查变更');
-  await page.getByRole('button',{name:'创建文件',exact:true}).click();
-  await expect.poll(()=>files.get('skills/review/SKILL.md') ?? '').toContain('name: review');
-  const source = { name: 'brand-guidelines', repository: 'https://github.com/anthropics/skills', directory: 'skills/brand-guidelines', ref: 'main' };
-  const requests = [];
-  await page.route('**/api/agents/default/remote-skills', async route => {
-    const data = route.request().postDataJSON();
-    requests.push(data);
-    const commit = (requests.length === 1 ? '1' : '2').repeat(40);
-    await route.fulfill({ json: { ...profile, revision: commit.padEnd(64, '0'), remoteSkills: [{ ...source, commit }] } });
-  });
-  await page.getByRole('button', { name: '导入 GitHub skill' }).click();
-  await page.getByLabel('Skill 名称', { exact: true }).fill(source.name);
-  await page.getByLabel('GitHub 仓库').fill(source.repository);
-  await page.getByLabel('Skill 子目录').fill(source.directory);
-  await page.getByLabel('分支、标签或 commit').fill(source.ref);
-  await page.getByRole('button', { name: '导入', exact: true }).click();
-  await expect(page.getByRole('link', { name: /11111111/ })).toBeVisible();
-  expect(requests[0]).toEqual({ ...source, expectedRevision: profile.revision });
-  await page.getByRole('button', { name: '从远程更新' }).click();
-  await expect(page.getByRole('link', { name: /22222222/ })).toBeVisible();
-  expect(requests[1].expectedRevision).toBe('1'.repeat(40).padEnd(64, '0'));
+test('Agent 管理 preserves project Agent selection for existing and new projects', async ({ page, ui }) => {
+  const profile = { id: 'default', name: '默认 Agent', description: '', revision: 'a'.repeat(64),
+    remoteSkills: [], skills: [], coCellSkillEnabled: true };
+  const alternate = { ...profile, id: 'b'.repeat(36), name: '研发 Agent' };
+  await page.route('**/api/agents', route => route.fulfill({ json: [profile, alternate] }));
   await page.goto('/#projects');
-  const card = page.getByRole('article',{name:ui.projects.get('other').name,exact:true});
-  const update = page.waitForRequest(r=>new URL(r.url()).pathname==='/api/projects/other' && r.method()==='PATCH');
+  const card = page.getByRole('article', { name: ui.projects.get('other').name, exact: true });
+  const update = page.waitForRequest(request => new URL(request.url()).pathname === '/api/projects/other' && request.method() === 'PATCH');
   await expect(card.getByRole('button', { name: '应用最新 Agent 配置' })).toHaveCount(0);
-  await card.getByLabel('项目 Agent').selectOption(alternate.id);
-  expect((await update).postDataJSON()).toEqual({agentProfileId:alternate.id});
+  const selection = card.getByLabel('项目 Agent');
+  await expect(selection).toHaveValue(profile.id);
+  await selection.selectOption(alternate.id);
+  expect((await update).postDataJSON()).toEqual({ agentProfileId: alternate.id });
+  await expect.poll(() => ui.projects.get('other').agentProfileId).toBe(alternate.id);
+  await expect(selection).toHaveValue(alternate.id);
+
+  await page.getByRole('button', { name: '＋ 创建项目', exact: true }).click();
+  const form = page.getByRole('form', { name: '创建项目', exact: true });
+  await expect(form.getByLabel('项目 Agent')).toHaveValue(profile.id);
+  await form.getByLabel('项目 Agent').selectOption(alternate.id);
+  await form.getByLabel('项目名称', { exact: true }).fill('研发项目');
+  const creation = page.waitForRequest(request => new URL(request.url()).pathname === '/api/projects' && request.method() === 'POST');
+  await form.getByRole('button', { name: '创建项目', exact: true }).click();
+  expect((await creation).postDataJSON()).toMatchObject({ name: '研发项目', agentProfileId: alternate.id });
+  await expect.poll(() => ui.count('POST', '/api/projects')).toBe(1);
+  await ui.complete('new');
+  await expect(page).toHaveURL(/\/projects\/new$/);
 });

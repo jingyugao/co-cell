@@ -1,17 +1,18 @@
 import type { ProjectSummary, SessionSummary } from '../../protocol/types';
 import { canEnterProject } from '../../util/project-sandbox';
 
-export type Page = 'chat' | 'sandboxes' | 'projects' | 'defects' | 'files' | 'favorites' | 'connections' | 'api-resources' | 'images' | 'harness' | 'memory' | 'knowledge' | 'reports';
+export type Page = 'chat' | 'sandboxes' | 'projects' | 'defects' | 'skills' | 'files' | 'favorites' | 'connections' | 'api-resources' | 'images' | 'harness' | 'memory' | 'knowledge' | 'reports';
 export type Selection = { sessionId: string | null; projectId: string | null };
 const isActiveProject = (project: ProjectSummary) => (project.status ?? (project.archivedAt ? 'archived' : 'active')) === 'active';
-const pages: Page[] = ['sandboxes', 'projects', 'defects', 'files', 'favorites', 'connections', 'api-resources', 'images', 'harness', 'memory', 'knowledge', 'reports'];
+const pages: Page[] = ['sandboxes', 'projects', 'defects', 'skills', 'files', 'favorites', 'connections', 'api-resources', 'images', 'harness', 'memory', 'knowledge', 'reports'];
 
 export function readRoute(location = window.location) {
-  const hash = location.hash.slice(1);
+  const hash = location.hash.slice(1).split('?', 1)[0];
   const page: Page = hash === 'models' ? 'files' : pages.includes(hash as Page) ? hash as Page : 'chat';
   const match = /^\/(sessions|projects)\/([A-Za-z0-9_-]{1,100})\/?$/.exec(location.pathname);
   return {
     page,
+    ...(page === 'skills' ? { hashSearch: location.hash.slice('#skills'.length) } : {}),
     sessionId: match?.[1] === 'sessions' ? match[2] : null,
     projectId: match?.[1] === 'projects' ? match[2] : null,
     explicit: location.pathname !== '/',
@@ -19,10 +20,10 @@ export function readRoute(location = window.location) {
   };
 }
 
-export function routeUrl(page: Page, selection: Selection): string {
+export function routeUrl(page: Page, selection: Selection, hashSearch = ''): string {
   const path = selection.sessionId ? `/sessions/${encodeURIComponent(selection.sessionId)}`
     : selection.projectId ? `/projects/${encodeURIComponent(selection.projectId)}` : '/';
-  return path + (page === 'chat' ? '' : `#${page}`);
+  return path + (page === 'chat' ? '' : `#${page}${page === 'skills' ? hashSearch : ''}`);
 }
 
 export function resolveSelection(route: ReturnType<typeof readRoute>, sessions: SessionSummary[], projects: ProjectSummary[]): Selection & { error?: string } {

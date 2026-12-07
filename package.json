@@ -17,6 +17,7 @@
     "sandbox:timing": "node scripts/diagnostics/sandbox-timing.mjs",
     "cliproxyapi": "node scripts/cliproxyapi/manage.mjs",
     "env:audit": "node scripts/config/audit-env.mjs",
+    "test:skills": "node --import tsx --test backend/skills/catalog.test.ts",
     "test:integration": "node scripts/integration/run.mjs ui",
     "test:integration:reads": "node scripts/integration/run.mjs reads",
     "test:integration:live": "node scripts/integration/run.mjs live",
@@ -56,6 +57,7 @@
     "undici": "7.30.2",
     "ws": "8.22.0",
     "yaml": "2.9.1",
+    "yauzl": "3.4.0",
     "zod": "4.4.3"
   },
   "devDependencies": {
@@ -64,6 +66,7 @@
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.4",
     "@types/ws": "8.18.2",
+    "@types/yauzl": "3.4.0",
     "@vitejs/plugin-react": "6.1.0",
     "tsx": "4.23.12",
     "typescript": "5.9.3",

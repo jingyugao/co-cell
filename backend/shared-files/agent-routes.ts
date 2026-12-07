@@ -1,27 +1,36 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
-import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { AgentProfiles } from './agent-profiles.js';
-import { skillName } from './github-skill.js';
+import type { AgentModelDiscoveryRequest, AgentModelDiscoveryResponse } from '../../protocol/agent-profile-types.js';
+import type { AgentProfiles } from './agent-profiles.js';
 import { SharedFiles } from './service.js';
 import { installSharedFilesRoutes } from './routes.js';
 import { HttpError } from '../../util/errors.js';
-import { agentHarnessInput, claudeConnectionInput } from './agent-harnesses.js';
+import { agentHarnessInput, claudeConnectionInput, harnessKinds } from './agent-harnesses.js';
+
+const modelDiscoveryConnectionInput = claudeConnectionInput.extend({ agentId: z.string().max(36).optional() });
+const modelDiscoveryInput = modelDiscoveryConnectionInput.extend({ kind: z.enum(harnessKinds) });
 
 export function profileFiles(catalog: AgentProfiles, id: string) {
+  function rejectSkillPath(path: string) {
+    if (path.startsWith('skills/')) throw new HttpError(400, '请在 Skill 库查看或编辑 Skill 文件');
+  }
   return {
     list: async () => catalog.files(await catalog.get(id)).list(),
-    read: async (path: string) => catalog.files(await catalog.get(id)).read(path),
+    read: async (path: string) => {
+      rejectSkillPath(path);
+      return catalog.files(await catalog.get(id)).read(path);
+    },
     write: async (path: string, content: string, expected?: string) => {
+      rejectSkillPath(path);
       const profile = await catalog.edit(id, async (assets) => {
-        await new SharedFiles(assets, true, undefined, true).write(path, content, expected);
+        await new SharedFiles(assets, true).write(path, content, expected);
       });
       return catalog.files(profile).read(path);
     },
     delete: async (path: string, expected: string) => {
+      rejectSkillPath(path);
       await catalog.edit(id, async (assets) => {
-        await new SharedFiles(assets, true, undefined, true).delete(path, expected);
+        await new SharedFiles(assets, true).delete(path, expected);
       });
       return { ok: true };
     },
@@ -30,11 +39,16 @@ export function profileFiles(catalog: AgentProfiles, id: string) {
 export function installAgentRoutes(app: Hono, catalog: AgentProfiles) {
   const label = z.string().trim().min(1).max(100),
     revision = z.string().regex(/^[a-f0-9]{64}$/);
+  const skillId = z.string().min(1).max(128);
+  const bindingChange = z.object({ expectedRevision: revision }).strict();
   app.get('/api/agents', async (c) => c.json(await catalog.list()));
+  app.post('/api/agents/discover-models', async (c) => {
+    const { kind, agentId, ...connection }: AgentModelDiscoveryRequest = modelDiscoveryInput.parse(await c.req.json());
+    return c.json<AgentModelDiscoveryResponse>({ models: await catalog.discoverModels(kind, connection, agentId) });
+  });
   app.post('/api/agents/discover-claude-models', async (c) => {
-    const { agentId, ...connection } = claudeConnectionInput.extend({ agentId: z.string().max(36).optional() })
-      .parse(await c.req.json());
-    return c.json({ models: await catalog.discoverClaudeModels(connection, agentId) });
+    const { agentId, ...connection } = modelDiscoveryConnectionInput.parse(await c.req.json());
+    return c.json<AgentModelDiscoveryResponse>({ models: await catalog.discoverModels('claude-code', connection, agentId) });
   });
   app.post('/api/agents', async (c) => {
     const p = z
@@ -57,29 +71,23 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles) {
       .parse(await c.req.json());
     return c.json(await catalog.update(c.req.param('id'), info));
   });
-  app.post('/api/agents/:id/remote-skills', async (c) => {
-    const { expectedRevision, ...source } = z
-      .object({
-        name: z.string().regex(skillName),
-        repository: z.string().max(300),
-        ref: z.string().max(255).default('HEAD'),
-        directory: z.string().max(1024).default(''),
-        expectedRevision: revision,
-      })
-      .strict()
-      .parse(await c.req.json());
-    return c.json(await catalog.importSkill(c.req.param('id'), source, expectedRevision));
+  app.post('/api/agents/:id/skill-bindings', async (c) => {
+    const input = bindingChange.extend({ skillId, revision: revision.optional() }).parse(await c.req.json());
+    return c.json(await catalog.bindSkill(c.req.param('id'), input));
   });
-  app.delete('/api/agents/:id/skills/:name', async (c) => {
-    const name = z.string().regex(skillName).parse(c.req.param('name'));
-    const { expectedRevision } = z.object({ expectedRevision: revision }).parse(await c.req.json());
-    return c.json(
-      await catalog.edit(c.req.param('id'), async (dir, profile) => {
-        if (profile.revision !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
-        await rm(join(dir, 'skills', name), { recursive: true, force: true });
-        profile.remoteSkills = profile.remoteSkills.filter((s) => s.name !== name);
-      }),
-    );
+  app.put('/api/agents/:id/skill-bindings/:skillId', async (c) => {
+    const { expectedRevision } = bindingChange.parse(await c.req.json());
+    return c.json(await catalog.updateSkill(c.req.param('id'), skillId.parse(c.req.param('skillId')), expectedRevision));
+  });
+  app.delete('/api/agents/:id/skill-bindings/:skillId', async (c) => {
+    const { expectedRevision } = bindingChange.parse(await c.req.json());
+    return c.json(await catalog.unbindSkill(c.req.param('id'), skillId.parse(c.req.param('skillId')), expectedRevision));
+  });
+  app.post('/api/agents/:id/remote-skills', () => {
+    throw new HttpError(410, '请在 Skill 库导入后绑定到 Agent');
+  });
+  app.delete('/api/agents/:id/skills/:name', () => {
+    throw new HttpError(410, '请通过绑定接口移除 Agent Skill');
   });
   installSharedFilesRoutes(app, (id) => profileFiles(catalog, id), '/api/agents/:id/files');
 }

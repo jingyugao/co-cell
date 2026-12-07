@@ -11,10 +11,14 @@ import { Hono } from 'hono';
 import { installAgentRoutes } from './agent-routes.js';
 import { AgentHarnessCredentials } from './agent-harnesses.js';
 import { SecretCrypto } from '../secrets/crypto.js';
-import { ModelService } from '../models/service.js';
+import { ModelService, type discoverModelNames } from '../models/service.js';
 import type { StoredModelCatalog } from '../models/repository.js';
 import { HttpError } from '../../util/errors.js';
 import { AgentModels } from '../models/agent-models.js';
+import { AgentProfiles, assetFiles } from './agent-profiles.js';
+import { SkillCatalog } from '../skills/catalog.js';
+import { createApp } from '../app.js';
+import type { AppConfig } from '../../protocol/types.js';
 
 test('mounted shared files migrate once, retain edits/deletions and publish readable atomic configuration', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-shared-'));
@@ -90,7 +94,7 @@ test('Agent profiles migrate effective rules once, publish isolated revisions an
     const results = await Promise.allSettled(['first','second'].map(content => files.write('AGENTS.md',content,original.version)));
     assert.deepEqual(results.map(r=>r.status).sort(),['fulfilled','rejected']);
     assert.equal(await readFile(join(catalog.assets(initial.revision),'AGENTS.md'),'utf8'),'bundled');
-    assert.equal((await catalog.files(initial).read('skills/review/SKILL.md')).content,'review');
+    assert.equal(await readFile(join(catalog.assets(initial.revision), 'skills/review/SKILL.md'), 'utf8'), 'review');
     const current = await catalog.get(clone.id);
     assert.equal(current.coCellSkillEnabled, true);
     const selected = await catalog.setCoCellSkill(clone.id, false, current.revision);
@@ -111,6 +115,239 @@ test('Agent profiles migrate effective rules once, publish isolated revisions an
     rejectPublish = false;
     assert.equal((await catalog.setCoCellSkill(clone.id, true, selected.revision)).revision, current.revision);
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test('Agent revisions pin Skill metadata and bytes across updates, copies, and unbinds', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-agent-bindings-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const coordinator = new MemoryCoordinator();
+  t.after(() => coordinator.close());
+  const skills = new SkillCatalog(root, { coordinator });
+  let rejectPublish = false;
+  const agents = new AgentProfiles(root, coordinator, async () => {
+    if (rejectPublish) throw new Error('OSS unavailable');
+  }, undefined, skills);
+  await agents.init();
+  const initial = await agents.get('default');
+  const input = { name: 'review', description: 'Original description', content: 'original bytes\n' };
+  const first = await skills.create(input);
+  const second = await skills.create(input);
+  const helper = await skills.create({ ...input, name: 'helper' });
+  const bound = await agents.bindSkill(initial.id, { skillId: first.id, expectedRevision: initial.revision });
+  assert.notEqual(bound.revision, initial.revision);
+  assert.deepEqual(bound.skills, [{ skillId: first.id, revision: first.revision, latestRevision: first.revision,
+    name: input.name, description: input.description, source: { kind: 'local' }, updateAvailable: false }]);
+  await assert.rejects(agents.bindSkill(initial.id, { skillId: second.id, expectedRevision: bound.revision }), /同名/);
+  await assert.rejects(agents.unbindSkill(initial.id, first.id, initial.revision), /Agent 已修改/);
+  const without = await agents.unbindSkill(initial.id, first.id, bound.revision);
+  assert.deepEqual(without.skills, []);
+  assert.deepEqual(await readdir(join(agents.assets(without.revision), 'skills')), []);
+  const swapped = await agents.bindSkill(initial.id, { skillId: second.id, expectedRevision: without.revision });
+  assert.notEqual(swapped.revision, bound.revision);
+  assert.deepEqual(await assetFiles(agents.assets(swapped.revision)), await assetFiles(agents.assets(bound.revision)));
+
+  const both = await agents.bindSkill(initial.id, { skillId: helper.id, expectedRevision: swapped.revision });
+  const copy = await agents.create('Copy', '', initial.id);
+  assert.equal(copy.revision, both.revision);
+  assert.deepEqual(copy.skills, both.skills);
+  const putFirst = await agents.unbindSkill(copy.id, second.id, copy.revision);
+  assert.equal((await agents.bindSkill(copy.id, { skillId: second.id, expectedRevision: putFirst.revision })).revision, both.revision);
+
+  const described = await skills.update(second.id, { ...input, description: 'New description', expectedRevision: second.revision });
+  const original = await agents.get(initial.id);
+  assert.equal(original.revision, both.revision);
+  assert.deepEqual(original.skills.find(skill => skill.skillId === second.id), { ...bound.skills[0], skillId: second.id,
+    latestRevision: described.revision, updateAvailable: true });
+  assert.equal((await agents.bindSkill(initial.id, { skillId: second.id, expectedRevision: both.revision })).revision, both.revision);
+  const rebound = await agents.updateSkill(initial.id, second.id, both.revision);
+  assert.notEqual(rebound.revision, both.revision);
+  assert.deepEqual(await assetFiles(agents.assets(rebound.revision)), await assetFiles(agents.assets(both.revision)));
+
+  const renamed = await skills.update(second.id, { ...input, name: 'renamed', content: 'changed\n', expectedRevision: described.revision });
+  const oldName = (await agents.get(copy.id)).skills.find(skill => skill.skillId === second.id);
+  assert.equal(oldName?.name, 'review');
+  assert.equal(oldName?.latestRevision, renamed.revision);
+  const historical = await agents.create('Historical', '');
+  const pinned = await agents.bindSkill(historical.id, { skillId: second.id, revision: second.revision, expectedRevision: historical.revision });
+  assert.deepEqual(pinned.skills.map(skill => [skill.name, skill.revision]), [['review', second.revision]]);
+  rejectPublish = true;
+  await assert.rejects(agents.updateSkill(initial.id, second.id, rebound.revision), /OSS unavailable/);
+  assert.equal((await agents.get(initial.id)).revision, rebound.revision);
+  rejectPublish = false;
+  const updated = await agents.updateSkill(initial.id, second.id, rebound.revision);
+  assert.equal(updated.skills.find(skill => skill.skillId === second.id)?.name, 'renamed');
+  assert.deepEqual((await readdir(join(agents.assets(updated.revision), 'skills'))).sort(), ['helper', 'renamed']);
+  assert.equal(await readFile(join(agents.assets(updated.revision), 'skills/renamed/SKILL.md'), 'utf8'), 'changed\n');
+  assert.equal(await readFile(join(agents.assets(both.revision), 'skills/review/SKILL.md'), 'utf8'), input.content);
+  assert.equal((await agents.get(copy.id)).revision, both.revision);
+});
+
+test('Agent binding routes require revisions and Skill deletion observes current bindings', { timeout: 5000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-agent-skill-api-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const coordinator = new MemoryCoordinator();
+  t.after(() => coordinator.close());
+  const skills = new SkillCatalog(root, { coordinator });
+  let duringPublish: (() => Promise<void>) | undefined;
+  const agents = new AgentProfiles(root, coordinator, async () => { await duringPublish?.(); }, undefined, skills);
+  await agents.init();
+  const app = createApp({ dataDirectory: root } as never, {} as AppConfig, ['localhost'],
+    { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) },
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, agents, undefined, undefined, skills);
+  const request = (method: string, path: string, body?: unknown) => app.request(path, {
+    method, headers: { host: 'localhost', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const skill = await skills.create({ name: 'sample', description: '', content: 'sample\n' });
+  const { revision } = await agents.get('default');
+  const base = '/api/agents/default';
+  assert.equal((await request('POST', `${base}/remote-skills`, { name: 'sample', repository: 'https://github.com/example/repo',
+    expectedRevision: '0'.repeat(64) })).status, 410);
+  assert.equal((await request('DELETE', `${base}/skills/sample`, { expectedRevision: revision })).status, 410);
+  assert.equal((await request('POST', `${base}/skill-bindings`, { skillId: skill.id })).status, 400);
+  assert.equal((await request('POST', `${base}/skill-bindings`, { skillId: 'builtin:cocell', expectedRevision: revision })).status, 403);
+  const added = await request('POST', `${base}/skill-bindings`, { skillId: skill.id, revision: skill.revision, expectedRevision: revision });
+  assert.equal(added.status, 200);
+  const bound = await added.json();
+  assert.equal(bound.skills[0].revision, skill.revision);
+
+  const path = 'skills/sample/SKILL.md';
+  assert.deepEqual((await (await request('GET', `${base}/files`)).json()).files.map((file: { path: string }) => file.path), ['AGENTS.md']);
+  assert.equal((await request('GET', `${base}/files/content?path=${path}`)).status, 400);
+  assert.equal((await request('GET', `/api/shared-files/content?path=${path}`)).status, 400);
+  assert.equal((await request('POST', `${base}/files`, { path, content: 'bypass' })).status, 400);
+  assert.equal((await request('PUT', `${base}/files`, { path, content: 'bypass', version: skill.revision })).status, 400);
+  assert.equal((await request('DELETE', `${base}/files`, { path, version: skill.revision })).status, 400);
+
+  const edited = await skills.update(skill.id, { name: skill.name, description: '', content: 'new\n', expectedRevision: skill.revision });
+  const endpoint = `${base}/skill-bindings/${skill.id}`;
+  assert.equal((await request('PUT', endpoint, { expectedRevision: revision })).status, 409);
+  const advanced = await request('PUT', endpoint, { expectedRevision: bound.revision });
+  assert.equal(advanced.status, 200);
+  const updated = await advanced.json();
+  assert.equal(updated.skills[0].revision, edited.revision);
+  const copy = await agents.create('Copy', '', 'default');
+  const removeSkill = () => request('DELETE', `/api/skills/${skill.id}`, { expectedRevision: edited.revision });
+  assert.equal((await removeSkill()).status, 409);
+  assert.equal((await request('DELETE', endpoint, { expectedRevision: updated.revision })).status, 200);
+  assert.equal((await removeSkill()).status, 409);
+  await agents.unbindSkill(copy.id, skill.id, copy.revision);
+  assert.equal((await removeSkill()).status, 200);
+  assert.equal(await readFile(join(agents.assets(bound.revision), path), 'utf8'), 'sample\n');
+  assert.equal(await readFile(join(agents.assets(updated.revision), path), 'utf8'), 'new\n');
+
+  const pending = await skills.create({ name: 'pending', description: '', content: 'pending' });
+  const previous = await agents.get('default');
+  duringPublish = async () => {
+    const result = await request('DELETE', `/api/skills/${pending.id}`, { expectedRevision: pending.revision });
+    assert.equal(result.status, 200);
+  };
+  assert.equal((await request('POST', `${base}/skill-bindings`, { skillId: pending.id,
+    expectedRevision: previous.revision })).status, 404);
+  assert.deepEqual(await agents.get('default'), previous);
+});
+
+test('legacy Agent initialization reuses registered packages after interrupted publication', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-agent-legacy-skills-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const coordinator = new MemoryCoordinator();
+  t.after(() => coordinator.close());
+  const legacy = new AgentProfiles(root, coordinator);
+  await legacy.init();
+  const instructions = Buffer.from('\ufeff# Rules\r\n\r\nSee docs/legacy.bin.\r\n');
+  const binary = Buffer.from([0xff, 0, 0x42]);
+  await legacy.edit('default', async assets => {
+    await writeFile(join(assets, 'AGENTS.md'), instructions);
+    await writeFile(join(assets, 'docs/legacy.bin'), binary, { mode: 0o755 });
+    for (const name of ['local-review', 'remote-review']) {
+      const dir = join(assets, 'skills', name);
+      await mkdir(join(dir, 'nested'), { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), '---\r\ndescription: From legacy\r\n---\r\n');
+      await writeFile(join(dir, 'nested/asset.bin'), binary, { mode: 0o755 });
+    }
+  });
+  const recordPath = join(legacy.root, 'profiles/default.json');
+  const record = JSON.parse(await readFile(recordPath, 'utf8'));
+  delete record.skillBindings;
+  const source = { name: 'remote-review', repository: 'https://github.com/example/repo.git/', directory: '/skills/review/',
+    ref: 'release', commit: 'b'.repeat(40) };
+  await writeFile(recordPath, JSON.stringify({ ...record, remoteSkills: [source] }));
+  const before = await legacy.get('default');
+  const copy = await legacy.create('Legacy copy', '', before.id);
+  const previousFiles = await assetFiles(legacy.assets(before.revision));
+  const skills = new SkillCatalog(root, { coordinator, importer: async () => { throw Error('unexpected refetch'); } });
+  const failing = new AgentProfiles(root, coordinator, async () => { throw Error('OSS unavailable'); }, undefined, skills);
+  await assert.rejects(failing.init(), /OSS unavailable/);
+  assert.equal((await legacy.get('default')).revision, before.revision);
+  const registered = await skills.list();
+  assert.equal(registered.length, 2);
+  const local = registered.find(skill => skill.source.kind === 'local')!;
+  await skills.update(local.id, { name: local.name, description: 'Edit before retry', content: 'new', expectedRevision: local.revision });
+
+  const agents = new AgentProfiles(root, coordinator, undefined, undefined, skills);
+  const replica = new AgentProfiles(root, coordinator, undefined, undefined, new SkillCatalog(root, { coordinator }));
+  await Promise.all([agents.init(), replica.init()]);
+  const migrated = await agents.get('default');
+  assert.notEqual(migrated.revision, before.revision);
+  assert.equal((await agents.get(copy.id)).revision, migrated.revision);
+  assert.deepEqual(await assetFiles(agents.assets(migrated.revision)), previousFiles);
+  assert.deepEqual(await assetFiles(agents.assets(before.revision)), previousFiles);
+  const migratedLocal = migrated.skills.find(skill => skill.skillId === local.id);
+  assert.equal(migratedLocal?.revision, local.revision);
+  assert.equal(migratedLocal?.description, 'From legacy');
+  assert.equal(migratedLocal?.updateAvailable, true);
+  assert.deepEqual(migrated.skills.find(skill => skill.name === source.name)?.source, { kind: 'github',
+    repository: 'https://github.com/example/repo', directory: 'skills/review', ref: source.ref, commit: source.commit });
+  await agents.init();
+  assert.equal((await agents.get('default')).revision, migrated.revision);
+  assert.equal((await skills.list()).length, 2);
+  const docEdit = await agents.edit('default', assets => writeFile(join(assets, 'docs/new.md'), 'new doc'));
+  assert.deepEqual((await assetFiles(agents.assets(docEdit.revision))).filter(file => file.path !== 'docs/new.md'), previousFiles);
+  assert.deepEqual(docEdit.skills, migrated.skills);
+});
+
+test('Agent model discovery routes validate kind and preserve the Claude request contract', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-agent-discovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const discover = t.mock.fn<typeof discoverModelNames>(async () => ['vendor/z', 'vendor/a']);
+  const credentials = new AgentHarnessCredentials(new SecretCrypto(Buffer.alloc(32, 5).toString('base64')), discover);
+  const agents = new AgentProfiles(root, undefined, undefined, credentials);
+  await agents.init();
+  const agent = await agents.create('Discovery fixture', '', undefined, undefined, {
+    codex: { endpoint: 'https://models.example/codex/v1', model: 'codex', credential: 'fixture-codex-key' },
+    'claude-code': { endpoint: 'https://models.example/claude', model: 'claude', credential: 'fixture-claude-key' },
+  });
+  const app = createApp({ dataDirectory: root } as never, {} as AppConfig, ['localhost'],
+    { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) },
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, agents);
+  const request = (route: string, body: unknown) => app.request(`/api/agents/${route}`, {
+    method: 'POST', headers: { host: 'localhost', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const codex = { agentId: agent.id, endpoint: 'https://models.example/codex/v1/responses/', credential: '' };
+  const claude = { agentId: agent.id, endpoint: 'https://models.example/claude/v1/messages/', authMode: 'bearer' };
+
+  for (const [route, body] of [
+    ['discover-models', { ...codex, kind: 'codex' }],
+    ['discover-models', { ...codex, kind: 'codex', endpoint: 'https://other.example/v1', credential: null }],
+    ['discover-models', { kind: 'codex', endpoint: 'https://other.example/v1', credential: 'fixture-new-key' }],
+    ['discover-models', { ...claude, kind: 'claude-code' }],
+    ['discover-claude-models', claude],
+  ] as const) {
+    const response = await request(route, body);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { models: ['vendor/a', 'vendor/z'] });
+  }
+  assert.equal((await request('discover-models', codex)).status, 400);
+  assert.equal((await request('discover-models', { ...codex, kind: 'other' })).status, 400);
+  assert.deepEqual(discover.mock.calls.map(call => call.arguments), [
+    ['https://models.example/codex/v1', 'responses', 'fixture-codex-key', undefined],
+    ['https://other.example/v1', 'responses', '', undefined],
+    ['https://other.example/v1', 'responses', 'fixture-new-key', undefined],
+    ['https://models.example/claude', 'anthropic-messages', 'fixture-claude-key', 'bearer'],
+    ['https://models.example/claude', 'anthropic-messages', 'fixture-claude-key', 'bearer'],
+  ]);
+  assert.deepEqual(await agents.get(agent.id), agent);
 });
 
 test('Agent migration and credential edits affect new Boxes while installed Boxes keep their revision', async () => {

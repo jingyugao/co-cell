@@ -9,6 +9,7 @@ tmp
 deploy/local
 deploy/mybox
 *.log
+*.token
 .env
 .env.*
 !.env.example

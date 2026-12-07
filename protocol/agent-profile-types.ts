@@ -1,3 +1,7 @@
+import type { ModelAuthMode } from './model-types.js';
+import type { SkillSource } from './skill-types.js';
+import type { AgentKind } from './types.js';
+
 export interface RemoteSkill {
   name: string;
   repository: string;
@@ -5,17 +9,25 @@ export interface RemoteSkill {
   directory: string;
   commit: string;
 }
+export interface AgentSkill {
+  skillId: string;
+  revision: string;
+  latestRevision: string;
+  name: string;
+  description: string;
+  source: SkillSource;
+  updateAvailable: boolean;
+}
 export interface AgentProfile {
   id: string;
   name: string;
   description: string;
   revision: string;
-  remoteSkills: RemoteSkill[];
+  readonly remoteSkills: readonly RemoteSkill[];
+  skills: AgentSkill[];
   coCellSkillEnabled: boolean;
   harnesses?: AgentHarnesses<AgentHarnessConfig>;
 }
-import type { ModelAuthMode } from './model-types.js';
-
 export interface AgentHarnessConfig {
   endpoint: string;
   model: string;
@@ -32,6 +44,18 @@ export interface AgentHarnessInput {
   authMode?: ModelAuthMode;
   /** Omit or leave blank to keep the credential. Use null to clear it. */
   credential?: string | null;
+}
+
+export interface AgentModelDiscoveryRequest {
+  kind: AgentKind;
+  agentId?: string;
+  endpoint: string;
+  authMode?: ModelAuthMode;
+  credential?: string | null;
+}
+
+export interface AgentModelDiscoveryResponse {
+  models: string[];
 }
 
 /** An omitted harness is disabled. */

@@ -56,6 +56,9 @@ import { SharedFiles } from './shared-files/service.js';
 import { publishSharedDirectory } from './shared-files/mount.js';
 import { requireHarnessRelease } from './shared-files/harness.js';
 import { loadSharedMountConfig } from './shared-files/config.js';
+import { HarnessBuiltinSkills } from './skills/builtin.js';
+import { SkillCatalog } from './skills/catalog.js';
+import { SkillImports, skillImportOssConfig } from './skills/imports.js';
 
 try { loadEnvFile(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 const hindsightSync = process.env.HINDSIGHT_SYNC_ENABLED ?? 'false';
@@ -103,6 +106,8 @@ const appServerEnv = {...(apiKey && !process.env.OPENAI_BASE_URL ? {CODEX_API_KE
 if (!await loadSharedMountConfig()) throw new Error('CoCell requires the shared directory for the mounted Harness');
 const sharedDataRoot = '/app/shared';
 await requireHarnessRelease(sharedDataRoot);
+const skills = new SkillCatalog(sharedDataRoot, { coordinator, builtin: new HarnessBuiltinSkills(sharedDataRoot) });
+const skillImports = new SkillImports(sharedDataRoot, skills, { coordinator, oss: skillImportOssConfig() });
 const webState = createWebStateStore(mysqlUrl);
 const apiResources = webState.apiResources(secretCrypto);
 const resourceProxy = createResourceProxy(apiResources, createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE));
@@ -124,7 +129,7 @@ const publish = () => publishSharedDirectory(sharedDataRoot, resolve('data'),
 if (coordinator) await coordinator.run('cocell-shared-startup-config', publish);
 else await publish();
 const agentCredentials = new AgentHarnessCredentials(secretCrypto);
-const agents = new AgentProfiles(sharedDataRoot,coordinator,agentOssPublisher(),agentCredentials);
+const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills);
 await agents.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);
@@ -290,7 +295,8 @@ const publicHost=new URL(publicUrl).host;
 const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean);
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
   inventory, new SharedFiles(sharedDataRoot, true, coordinator), notifications,
-  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, apiResources, agents, projectDefects, agentModels);
+  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, apiResources, agents, projectDefects, agentModels,
+  skills, skillImports);
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);
 else { const { createServer: createViteServer } = await import('vite'); vite = await createViteServer({ server: { middlewareMode: true, ws:false, hmr:false }, appType: 'spa' }); }

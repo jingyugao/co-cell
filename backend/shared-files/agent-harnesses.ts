@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
-import type { AgentHarnessConfig, AgentHarnesses, AgentHarnessInput } from '../../protocol/agent-profile-types.js';
+import type { AgentHarnessConfig, AgentHarnesses, AgentHarnessInput, AgentModelDiscoveryRequest } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
 import type { SecretCrypto } from '../secrets/crypto.js';
 import { anthropicBaseUrl, discoverModelNames, validateEndpoint, type ModelSelection } from '../models/service.js';
@@ -39,6 +39,8 @@ export interface StoredAgentHarnesses {
   harnesses: AgentHarnesses<StoredHarness>;
 }
 
+export type AgentModelDiscoveryInput = Omit<AgentModelDiscoveryRequest, 'kind' | 'agentId'>;
+
 export function harnessModels(entry: Pick<AgentHarnessConfig, 'model' | 'models'>) {
   return entry.models ?? [entry.model];
 }
@@ -71,7 +73,7 @@ function checkCredentialOrigin(endpoint: string, credential: string | null | und
 }
 
 export class AgentHarnessCredentials {
-  constructor(private readonly crypto: SecretCrypto) {}
+  constructor(private readonly crypto: SecretCrypto, private readonly discover: typeof discoverModelNames = discoverModelNames) {}
 
   configure(input: AgentHarnesses<AgentHarnessInput>, previous?: StoredAgentHarnesses): StoredAgentHarnesses {
     const validated = agentHarnessInput.parse(input);
@@ -108,12 +110,16 @@ export class AgentHarnessCredentials {
     return { harnesses };
   }
 
-  discoverClaudeModels(input: z.infer<typeof claudeConnectionInput>, previous?: StoredAgentHarnesses) {
-    const old = previous?.harnesses['claude-code'];
-    const endpoint = harnessBaseUrl('claude-code', input.endpoint);
-    checkCredentialOrigin(endpoint, input.credential, old);
-    const key = input.credential === null ? '' : input.credential || (old ? this.open('claude-code', old) : '');
-    return discoverModelNames(endpoint, 'anthropic-messages', key, input.authMode ?? old?.authMode);
+  async discoverModels(kind: AgentKind, input: AgentModelDiscoveryInput, previous?: StoredAgentHarnesses): Promise<string[]> {
+    const old = previous?.harnesses[kind];
+    const endpoint = harnessBaseUrl(kind, input.endpoint);
+    const credential = input.credential === null ? null : input.credential?.trim();
+    checkCredentialOrigin(endpoint, credential, old);
+    const key = credential === null ? '' : credential || (old ? this.open(kind, old) : '');
+    const claude = kind === 'claude-code';
+    const models = await this.discover(endpoint, claude ? 'anthropic-messages' : 'responses', key,
+      claude ? input.authMode ?? old?.authMode : undefined);
+    return [...models].sort();
   }
 
   open(kind: AgentKind, entry: StoredHarness): string {

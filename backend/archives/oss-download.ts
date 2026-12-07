@@ -5,7 +5,8 @@ import type { RemoteArchiveRef } from '../../protocol/remote-archive-types.js';
 const hmac = (key: string | Buffer, value: string) => createHmac('sha256', key).update(value).digest();
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
-export function signedOssRequest(method:'GET'|'PUT', bucket:string, objectKey:string, region:string, endpoint:string, accessKey:string, secretKey:string, body?:Buffer) {
+export function signedOssRequest(method:'GET'|'PUT'|'DELETE', bucket:string, objectKey:string, region:string, endpoint:string, accessKey:string, secretKey:string, body?:Buffer,
+  signal = AbortSignal.timeout(method === 'GET' ? 300_000 : 30_000)) {
   const payloadHash = body ? createHash('sha256').update(body).digest('hex') : 'UNSIGNED-PAYLOAD';
   const origin = new URL(endpoint);
   if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash)
@@ -22,7 +23,7 @@ export function signedOssRequest(method:'GET'|'PUT', bucket:string, objectKey:st
   const signature = createHmac('sha256', signingKey).update(['AWS4-HMAC-SHA256', now, scope, sha256(canonical)].join('\n')).digest('hex');
   return fetch(new URL(uri, origin), { method, ...(body ? { body: Uint8Array.from(body) } : {}), headers: {
     ...headers, authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
-  }, redirect: 'error', signal: AbortSignal.timeout(method === 'GET' ? 300_000 : 30_000) });
+  }, redirect: 'error', signal });
 }
 
 export async function downloadOssArchive(ref: RemoteArchiveRef, destination: string,

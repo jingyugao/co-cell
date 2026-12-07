@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
-import type { AgentHarnessConfig, AgentHarnesses, AgentHarnessInput } from '../../../protocol/agent-profile-types';
+import { useEffect, useId, useRef, useState } from 'react';
+import type {
+  AgentHarnessConfig, AgentHarnesses, AgentHarnessInput, AgentModelDiscoveryRequest, AgentModelDiscoveryResponse,
+} from '../../../protocol/agent-profile-types';
 import type { AgentKind } from '../../../protocol/types';
 import { api } from '../../lib/api';
 
@@ -16,13 +18,27 @@ export function harnessDraft(saved?: AgentHarnesses<AgentHarnessConfig>): Harnes
   return { codex: field('codex'), 'claude-code': field('claude-code') };
 }
 
+function enabledModels({ models, model }: Fields) {
+  return [...new Set((models ?? [model]).map(name => name.trim()).filter(Boolean))];
+}
+
+function defaultModel(model: string, models: string[]) {
+  const name = model.trim();
+  return models.includes(name) ? name : models[0] ?? '';
+}
+
 export function harnessInput(draft: HarnessDraft): AgentHarnesses<AgentHarnessInput> {
   const input: AgentHarnesses<AgentHarnessInput> = {};
   for (const kind of kinds) {
-    const { enabled, endpoint, model, models, credential, authMode } = draft[kind];
-    if (enabled) input[kind] = { endpoint: endpoint.trim(), model: model.trim(),
-      ...(models ? { models } : {}),
-      ...(authMode ? { authMode } : {}), ...(credential === null || credential?.trim() ? { credential } : {}) };
+    const fields = draft[kind];
+    const { enabled, endpoint, credential, authMode } = fields;
+    if (!enabled) continue;
+    const models = enabledModels(fields);
+    const model = defaultModel(fields.model, models);
+    if (!model) continue;
+    input[kind] = { endpoint: endpoint.trim(), model, models: models.sort(),
+      ...(kind === 'claude-code' && authMode ? { authMode } : {}),
+      ...(credential === null || credential?.trim() ? { credential } : {}) };
   }
   return input;
 }
@@ -33,17 +49,23 @@ function AgentModelFields({ kind, fields, agentId, onChange }: {
   agentId?: string;
   onChange: (patch: Partial<Fields>) => void;
 }) {
-  const { endpoint, credential, authMode, model } = fields;
+  const { endpoint, credential, authMode } = fields;
   const label = harnessLabels[kind];
+  const radioName = useId();
   const [discovered, setDiscovered] = useState<string[] | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('');
   const [manual, setManual] = useState('');
+  const [knownModels, setKnownModels] = useState(() => enabledModels(fields));
   const request = useRef<AbortController>(null);
-  const selected = fields.models ?? (model ? [model] : []);
-  const candidates = [...new Set([...selected, ...(discovered ?? [])])];
-  const visible = candidates.filter(name => name.toLowerCase().includes(filter.trim().toLowerCase()));
+  const selected = enabledModels(fields);
+  const model = defaultModel(fields.model, selected);
+  const selectedSet = new Set(selected);
+  const returned = new Set(discovered);
+  const candidates = [...new Set([...knownModels, ...returned])];
+  const query = filter.trim().toLowerCase();
+  const visible = candidates.filter(name => name.toLowerCase().includes(query));
   useEffect(() => {
     setDiscovered(null);
     setPending(false);
@@ -59,9 +81,12 @@ function AgentModelFields({ kind, fields, agentId, onChange }: {
     setError('');
     setPending(true);
     try {
-      const result = await api<{ models: string[] }>('/api/agents/discover-claude-models', {
+      const connection: AgentModelDiscoveryRequest = {
+        kind, agentId, endpoint, authMode: kind === 'claude-code' ? authMode : undefined, credential,
+      };
+      const result = await api<AgentModelDiscoveryResponse>('/api/agents/discover-models', {
         method: 'POST', signal: controller.signal,
-        body: JSON.stringify({ agentId, endpoint, authMode, credential }),
+        body: JSON.stringify(connection),
       });
       if (!controller.signal.aborted) setDiscovered(result.models);
     } catch (err) {
@@ -72,56 +97,71 @@ function AgentModelFields({ kind, fields, agentId, onChange }: {
   }
 
   function selectModels(models: string[]) {
-    onChange({ models, model: models.includes(model) ? model : models[0] ?? '' });
+    onChange({ models, model: defaultModel(model, models) });
   }
-  function addModel() {
-    const name = manual.trim();
-    if (!name || selected.includes(name)) return;
+  function enableModel(name: string) {
+    if (!knownModels.includes(name)) setKnownModels([...knownModels, name]);
     selectModels([...selected, name]);
+  }
+  const manualName = manual.trim();
+  const canAdd = Boolean(manualName) && !selectedSet.has(manualName);
+  function addModel() {
+    if (!canAdd) return;
+    enableModel(manualName);
     setManual('');
   }
 
   return <div className="agent-models">
-    <label>{label} 默认模型
-      {fields.models ? <select aria-label={`${label} 默认模型`} required value={model} onChange={event => onChange({ model: event.target.value })}>
-        {!selected.length && <option value="">请选择支持的模型</option>}
-        {selected.map(name => <option key={name} value={name}>{name}</option>)}
-      </select> : <input required maxLength={200} value={model} onChange={event => onChange({ model: event.target.value })} />}
-    </label>
     <div className="agent-models-actions">
       <strong>支持的模型</strong>
-      {kind === 'claude-code' && <button type="button" className="secondary-button" disabled={pending || !endpoint.trim()} onClick={() => void discover()}>
-        {pending ? '获取中…' : '获取渠道候选'}
-      </button>}
+      <button type="button" className="secondary-button" disabled={pending || !endpoint.trim()} onClick={() => void discover()}>
+        {pending ? '获取中…' : '获取全部模型'}
+      </button>
     </div>
     {error && <p role="alert">{error}</p>}
-    {discovered && <small role="status">渠道返回 {discovered.length} 个模型，已选择 {selected.length} 个</small>}
-    {candidates.length > 5 && <input aria-label={`筛选 ${label} 模型`} value={filter} onChange={event => setFilter(event.target.value)} placeholder="筛选模型…" />}
-    {visible.length > 0 && <div className="agent-models-list">
-      {visible.map(name => <label key={name} className="agent-skill-option">
-        <input type="checkbox" checked={selected.includes(name)} disabled={name.length > 200} onChange={event =>
-          selectModels(event.target.checked ? [...selected, name] : selected.filter(item => item !== name))} />
-        <span>{name}</span>
-      </label>)}
-    </div>}
+    <small role="status">{discovered && `渠道返回 ${discovered.length} 个模型，`}已启用 {selected.length} 个</small>
+    {selected.length === 0 && <p className="agent-note">请至少启用一个模型。</p>}
+    {(candidates.length > 0 || filter) && <input aria-label={`筛选 ${label} 模型`} value={filter}
+      onChange={event => setFilter(event.target.value)} placeholder="筛选模型…" />}
+    {visible.length > 0 && <ul className="agent-models-list" aria-label={`${label} 模型`}>
+      {visible.map(name => {
+        const checked = selectedSet.has(name);
+        return <li key={name} className="agent-model-row">
+          <label>
+            <input type="checkbox" aria-label={name} checked={checked} disabled={!checked && name.length > 200}
+              onChange={event => {
+                if (event.target.checked) enableModel(name);
+                else selectModels(knownModels.filter(item => item !== name && selectedSet.has(item)));
+              }} />
+            <span>{name}{discovered && !returned.has(name) && <small>当前渠道未返回</small>}</span>
+          </label>
+          <label>
+            <input type="radio" name={radioName} aria-label={`设为默认模型：${name}`} checked={name === model} disabled={!checked}
+              onChange={() => onChange({ model: name })} />
+            默认
+          </label>
+        </li>;
+      })}
+    </ul>}
     <div className="agent-models-actions">
       <input aria-label={`手动添加 ${label} 模型`} placeholder="手动输入模型 ID" maxLength={200} value={manual}
         onChange={event => setManual(event.target.value)} onKeyDown={event => {
           if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); addModel(); }
         }} />
-      <button type="button" className="secondary-button" disabled={!manual.trim() || selected.includes(manual.trim())} onClick={addModel}>添加模型</button>
+      <button type="button" className="secondary-button" disabled={!canAdd} onClick={addModel}>添加模型</button>
     </div>
   </div>;
 }
 
-export default function AgentHarnessFields({ draft, disabled, agentId, onChange }: {
+export default function AgentHarnessFields({ draft, disabled, agentId, engine, onChange }: {
   draft: HarnessDraft;
   disabled: boolean;
   agentId?: string;
+  engine?: AgentKind;
   onChange: (value: HarnessDraft) => void;
 }) {
-  return <div className="agent-harnesses">
-    {kinds.map(kind => {
+  return <div className={engine ? 'agent-harnesses agent-harnesses-scoped' : 'agent-harnesses'}>
+    {(engine ? [engine] : kinds).map(kind => {
       const fields = draft[kind];
       const update = (patch: Partial<Fields>) => onChange({ ...draft, [kind]: { ...fields, ...patch } });
       return <fieldset className="agent-harness-fields" key={kind} disabled={disabled}>

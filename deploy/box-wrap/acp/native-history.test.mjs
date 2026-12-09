@@ -394,6 +394,37 @@ test('legacy writer with an unconfirmed web turn cannot reattach using an old he
   }
 });
 
+test('legacy web history without a writer has an unknown anchor and cannot silently resume', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-no-writer-'));
+  const workspace = join(root, 'workspace'), config = join(root, 'config'), state = join(root, 'state');
+  const project = join(config, 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'));
+  const nativeId = randomUUID(), webId = randomUUID(), importedWebId = randomUUID(), token = 'x'.repeat(40), previous = process.env.CLAUDE_CONFIG_DIR;
+  let host;
+  try {
+    await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(join(config, 'sessions')); await mkdir(state);
+    const now = new Date().toISOString();
+    await writeFile(join(project, nativeId + '.jsonl'), JSON.stringify({ type: 'user', uuid: randomUUID(), cwd: workspace,
+      sessionId: nativeId, timestamp: now, message: { content: 'terminal branch' } }) + '\n');
+    await writeFile(join(state, webId + '.json'), JSON.stringify({ id: webId, cwd: workspace, threadId: nativeId,
+      turns: [{ id: randomUUID(), prompt: 'old web turn', images: [], status: 'completed', items: [], startedAt: now }] }));
+    await writeFile(join(state, importedWebId + '.json'), JSON.stringify({ id: importedWebId, cwd: workspace, threadId: nativeId, importSource: nativeId,
+      turns: [{ id: randomUUID(), prompt: 'old imported web turn', images: [], status: 'completed', items: [], startedAt: now }] }));
+    process.env.CLAUDE_CONFIG_DIR = config;
+    host = await startClaudeAcpHost({ directory: state, workspace, localToken: token, port: 0 });
+    const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' };
+    for (const id of [webId, importedWebId]) {
+      const response = await fetch(`http://127.0.0.1:${host.port}/sessions/${id}/writer`, { method: 'POST', headers, body: JSON.stringify({ mode: 'cocell' }) });
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).code, 'ACTIVITY_UNKNOWN');
+      assert.deepEqual(JSON.parse(await readFile(join(state, id + '.json'), 'utf8')).writer, { mode: 'terminal' });
+    }
+  } finally {
+    await host?.close();
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('a user can submit a complete command-shaped example without provenance', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-claude-command-quote-'));
   const workspace = join(root, 'workspace'), config = join(root, 'config'), nativeId = randomUUID();

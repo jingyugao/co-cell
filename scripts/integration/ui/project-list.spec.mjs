@@ -317,3 +317,68 @@ test('WSL Claude pagination loads older history after an empty SSE snapshot', as
   await expect(page.getByText('最近消息')).toBeVisible();
   await expect(button(page, '加载更早消息')).toHaveCount(0);
 });
+
+test('WSL Claude SSE catches up missing pages and finishes a displaced running turn', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
+  ui.projects.set(project.id, project);
+  const turn = (id, prompt, second) => ({ id, prompt, images: [], items: [], status: 'completed',
+    startedAt: `2026-01-01T00:00:0${second}Z` });
+  const running = { ...turn('one', '正在运行的消息', 1), status: 'running' };
+  const middle = turn('three', '断线期间的消息', 3), latest = turn('four', '最新消息', 4);
+  const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
+    settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'idle' },
+    turns: [running, turn('two', '旧消息', 2)], historyNextCursor: 'before:one' };
+  ui.sessions.set(session.id, session);
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  await page.route('**/api/sessions/old-session/events', route => route.fulfill({ contentType: 'text/event-stream', body:
+    `data: ${JSON.stringify({ type: 'snapshot', session })}\n\ndata: ${JSON.stringify({ type: 'state', session: {
+      ...session, turns: [latest], historyNextCursor: 'before:four' } })}\n\n` }));
+  const cursors = [];
+  await page.route('**/api/sessions/old-session/turns?cursor=*', route => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    cursors.push(cursor);
+    return route.fulfill({ json: cursor === 'before:four'
+      ? { turns: [turn('two', '旧消息', 2), middle], nextCursor: 'before:two' }
+      : { turns: [{ ...running, status: 'completed' }], nextCursor: null } });
+  });
+  await page.goto('/sessions/old-session');
+  await expect(page.getByText('断线期间的消息')).toBeVisible();
+  await expect(page.getByText('最新消息')).toBeVisible();
+  await expect(page.locator('.working-indicator')).toHaveCount(0);
+  expect(cursors.slice(0, 2)).toEqual(['before:four', 'before:two']);
+});
+
+test('WSL Claude catches up when HTTP history arrives after an empty SSE snapshot', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
+  ui.projects.set(project.id, project);
+  const turn = (id, prompt, second) => ({ id, prompt, images: [], items: [], status: 'completed',
+    startedAt: `2026-01-01T00:00:0${second}Z` });
+  const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
+    settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
+    threadId: '00000000-0000-4000-8000-000000000001', turns: [turn('one', '初次历史', 1)], historyNextCursor: null };
+  ui.sessions.set(session.id, session);
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  await page.addInitScript(empty => {
+    window.EventSource = class {
+      constructor() {
+        window.emitTestSession = message => this.onmessage?.({ data: JSON.stringify(message) });
+        queueMicrotask(() => window.emitTestSession({ type: 'snapshot', session: empty }));
+      }
+      close() {}
+    };
+  }, { ...session, turns: [], historyNextCursor: null });
+  await page.route('**/api/sessions/old-session/turns?cursor=*', route => route.fulfill({ json: {
+    turns: [turn('one', '初次历史', 1), turn('two', '中间历史', 2)], nextCursor: null,
+  } }));
+  await page.goto('/sessions/old-session');
+  await expect(page.getByText('初次历史')).toBeVisible();
+  await page.evaluate(value => window.emitTestSession({ type: 'state', session: value }),
+    { ...session, turns: [turn('three', '新首页', 3)], historyNextCursor: 'before:three' });
+  await expect(page.getByText('中间历史')).toBeVisible();
+  await expect(page.getByText('新首页')).toBeVisible();
+});

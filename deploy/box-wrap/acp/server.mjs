@@ -98,12 +98,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     // Pre-fix state did not advance the handoff head after a web turn. Native
     // imported IDs can be distinguished from ACP-owned turn IDs; if a web turn
     // exists, that old head is not a safe reattach anchor.
-    if (local && state.threadId && state.writer && !state.writer.headConfirmed) {
+    if (local && state.threadId && !state.writer?.headConfirmed && (state.writer || state.turns.length)) {
       const history = state.cwd && await readHistory(state.cwd, state.threadId).catch(() => undefined);
-      const unconfirmedWebWrite = !history || state.turns.some(turn => !history.userRecordIds.has(turn.id));
-      if (unconfirmedWebWrite) state.writer = { mode: 'terminal' };
-      else state.writer.headConfirmed = Boolean(state.writer.headUuid);
-      changed = true;
+      const unconfirmedWebWrite = (!state.writer && !state.importSource) || !history || state.turns.some(turn => !history.userRecordIds.has(turn.id));
+      if (unconfirmedWebWrite) { state.writer = { mode: 'terminal' }; changed = true; }
+      else if (state.writer) { state.writer.headConfirmed = Boolean(state.writer.headUuid); changed = true; }
     }
     for (const turn of state.turns) {
       if (turn.status === 'running') {

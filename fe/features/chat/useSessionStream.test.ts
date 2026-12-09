@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Session, Turn } from '../../../protocol/types.js';
-import { mergeSession } from './useSessionStream.js';
+import { mergeSession, reconcileHostHistory } from './useSessionStream.js';
 import { applySdkEvent } from '../../../util/session-events.js';
 
 const now = '2026-09-24T00:00:00.000Z';
@@ -77,4 +77,60 @@ test('the first Host history page replaces an empty metadata cursor', () => {
   const merged = mergeSession({ ...local, turns: [], historyNextCursor: null },
     { ...local, turns: [turn('latest', now)], historyNextCursor: 'before:latest' }, true);
   assert.equal(merged.historyNextCursor, 'before:latest');
+});
+
+test('a size-limited SSE first page fetches the missing middle before preserving the older cursor', async () => {
+  const local = { ...base, settings: { ...base.settings, executionMode: 'local' as const } };
+  const entries = Array.from({ length: 22 }, (_, i) => turn(String(i + 1), new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString()));
+  entries[21].items[0] = { id: 'large', type: 'agent_message', text: 'x'.repeat(1024 * 1024 + 1) };
+  const previous = { ...local, turns: entries.slice(0, 20), historyNextCursor: 'before:1' };
+  const incoming = { ...local, turns: [entries[21]], historyNextCursor: 'before:22' };
+  const cursors: string[] = [];
+  const result = await reconcileHostHistory(previous, incoming, async cursor => {
+    cursors.push(cursor);
+    return { turns: entries.slice(1, 21), nextCursor: 'before:2' };
+  });
+  assert.deepEqual(cursors, ['before:22']);
+  assert.deepEqual(result.turns.map(value => value.id), entries.map(value => value.id));
+  assert.equal(result.historyNextCursor, 'before:1');
+});
+
+test('an extra running turn outside the first-page boundary does not hide a gap', async () => {
+  const local = { ...base, settings: { ...base.settings, executionMode: 'local' as const } };
+  const entries = Array.from({ length: 5 }, (_, i) => turn(String(i + 1), new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString()));
+  const running = { ...entries[1], status: 'running' as const };
+  const previous = { ...local, turns: [entries[0], running], historyNextCursor: null };
+  const incoming = { ...local, turns: [running, entries[4]], historyNextCursor: 'before:5' };
+  const result = await reconcileHostHistory(previous, incoming, async cursor => {
+    assert.equal(cursor, 'before:5');
+    return { turns: [running, entries[2], entries[3]], nextCursor: 'before:2' };
+  });
+  assert.deepEqual(result.turns.map(value => value.id), entries.map(value => value.id));
+});
+
+test('reconnect catches up multiple pages and resolves displaced running turns and their questions', async () => {
+  const local = { ...base, settings: { ...base.settings, executionMode: 'local' as const } };
+  for (const status of ['completed', 'failed', 'cancelled'] as const) {
+    const entries = Array.from({ length: 7 }, (_, i) => turn(String(i + 1), new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString()));
+    const question = { id: 'q', questions: [{ title: 'Continue?' }], createdAt: now, blocking: true };
+    const running = { ...entries[0], status: 'running' as const, userInputRequests: [{ ...question, status: 'pending' as const }] };
+    const finished = { ...running, status, userInputRequests: [{ ...question, status: 'answered' as const, answer: 'expired' }] };
+    const previous = { ...local, turns: [running, entries[1]], historyNextCursor: 'before:1' };
+    const incoming = { ...local, turns: entries.slice(5), historyNextCursor: 'before:6' };
+    const pages = new Map([
+      ['before:6', { turns: entries.slice(3, 5), nextCursor: 'before:4' }],
+      ['before:4', { turns: entries.slice(1, 3), nextCursor: 'before:2' }],
+      ['before:2', { turns: [finished], nextCursor: null }],
+    ]);
+    const cursors: string[] = [];
+    const result = await reconcileHostHistory(previous, incoming, async cursor => {
+      cursors.push(cursor);
+      return pages.get(cursor)!;
+    });
+    assert.deepEqual(cursors, ['before:6', 'before:4', 'before:2']);
+    assert.deepEqual(result.turns.map(value => value.id), entries.map(value => value.id));
+    assert.equal(result.turns[0].status, status);
+    assert.equal(result.turns[0].userInputRequests?.[0].status, 'answered');
+    assert.equal(result.historyNextCursor, 'before:1');
+  }
 });

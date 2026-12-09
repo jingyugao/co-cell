@@ -3,10 +3,13 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { readClaudeModelSettings } from './model-settings.mjs';
+import { readClaudeNativeHistory } from './native-history.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,8 +21,14 @@ const inputText = value => [{ type: 'text', text: value }];
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
 /** The process lives in the Box and owns the adapter independently of HTTP clients. */
-export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel, host = '127.0.0.1', port = 4501 } = {}) {
+export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel,
+  host = '127.0.0.1', port = 4501, localToken } = {}) {
   if (!directory || !isAbsolute(directory)) throw new Error('An absolute ACP state directory is required');
+  const local = localToken !== undefined;
+  const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
+  const authorization = local ? Buffer.from('Bearer ' + localToken) : undefined;
+  if (local && (!/^[!-~]{32,}$/.test(localToken) || !workspace || await realpath(workspace) !== workspace))
+    throw new Error('A capability token and canonical local workspace are required');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const sessions = new Map();
   const versions = new Map();
@@ -79,6 +88,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (!name.endsWith('.json') || !sessionIdPattern.test(name.slice(0, -5))) continue;
     const state = JSON.parse(await readFile(join(directory, name), 'utf8'));
     if (state.id !== name.slice(0, -5) || !Array.isArray(state.turns)) throw new Error(`Invalid ACP state ${name}`);
+    if (local && state.cwd !== null && state.cwd !== workspace) throw new Error('Invalid local ACP working directory');
     let changed = false;
     for (const turn of state.turns) {
       if (turn.status === 'running') {
@@ -118,14 +128,21 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     }
     throw failure(404, '问题不存在');
   }
-  function workerEnv(extra) {
+  function workerEnv(extra, managed = false) {
     if (extra !== undefined && (!extra || typeof extra !== 'object' || Array.isArray(extra))) throw failure(400, '模型配置无效');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('CODEX_') && !key.startsWith('CELLBOX_') && !key.startsWith('COCELL_') && !key.startsWith('OPENAI_') && !key.startsWith('ANTHROPIC_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' && key !== 'NODE_OPTIONS' && key !== 'NODE_PATH' && key !== 'LD_PRELOAD' && key !== 'LD_LIBRARY_PATH'));
     if (agentHome) env.HOME = agentHome;
     if (claude) env.CLAUDE_CODE_EXECUTABLE = claude;
     if (process.env.COCELL_HARNESS_BIN) env.COCELL_HARNESS_BIN = process.env.COCELL_HARNESS_BIN;
     if (sharedDirectory) env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
-    env.CLAUDE_CONFIG_DIR = join(dirname(directory), 'claude');
+    env.CLAUDE_CONFIG_DIR = configDirectory;
+    if (local && !managed) for (const key of [...envNames, 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODEL_OPTION', 'CLAUDE_CODE_OAUTH_TOKEN']) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+    if (managed) {
+      for (const key of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']) delete env[key];
+      env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1';
+    }
     env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
     for (const [key, value] of Object.entries(extra ?? {})) {
       if (!envNames.has(key) || typeof value !== 'string' || value.length > 8192 || value.includes('\0')) throw failure(400, '模型配置无效');
@@ -134,15 +151,16 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     return env;
   }
   function redactWorkerError(error, env) {
-    const secrets = [env?.ANTHROPIC_API_KEY, env?.ANTHROPIC_AUTH_TOKEN].filter(secret => typeof secret === 'string' && secret.trim());
+    const secrets = [env?.ANTHROPIC_API_KEY, env?.ANTHROPIC_AUTH_TOKEN, env?.CLAUDE_CODE_OAUTH_TOKEN].filter(secret => typeof secret === 'string' && secret.trim());
     return secrets.reduce((message, secret) => message.replaceAll(secret, '[redacted]'), String(error.message || error)).slice(0, 1024);
   }
   function createWorker(state, env) {
-    const child = spawn(command, [], { cwd: state.cwd, env: workerEnv(env), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const childEnv = workerEnv(env, Boolean(env?.ANTHROPIC_BASE_URL));
+    const child = spawn(command, [], { cwd: state.cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
     const worker = { child, signature, id: 0, pending: new Map(), questions: new Map(), token: randomUUID(), sessionId: null, active: false, exited: false };
     worker.done = new Promise(resolve => { worker.resolveExit = resolve; });
-    worker.onError = error => redactWorkerError(error, env);
+    worker.onError = error => redactWorkerError(error, childEnv);
     worker.send = message => {
       if (worker.exited || !child.stdin.writable) throw new Error('Claude ACP 连接已关闭');
       child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -310,10 +328,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   }
   async function ensureWorker(state, env, model, effort) {
     if (shuttingDown) throw new Error('Claude 运行时正在关闭');
+    if (local && await realpath(workspace) !== workspace) throw new Error('Claude 工作目录已变化');
     let worker = workers.get(state.id);
     if (worker) clearTimeout(worker.idleTimer);
-    const signature = env === undefined ? undefined : createHash('sha256').update(JSON.stringify(env)).digest('hex');
-    if (worker && !worker.exited && signature && worker.signature !== signature) {
+    const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
+    if (worker && !worker.exited && worker.signature !== signature) {
       // Drain the previous adapter before loading the same transcript with new credentials.
       await retireWorker(state, worker);
       worker = undefined;
@@ -348,7 +367,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           try { await save(state); } catch (error) { state.threadId = null; throw error; }
         });
       }
-      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: 'bypassPermissions' });
+      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: local ? 'default' : 'bypassPermissions' });
       await configureWorker(worker, model, effort);
       worker.initialized = true;
       return worker;
@@ -448,10 +467,47 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     });
   }
   function ensureId(value) { if (!sessionIdPattern.test(value ?? '')) throw failure(400, '会话 ID 无效'); }
+  async function requestBody(req, allowEmpty = false) {
+    let size = 0; const chunks = [];
+    for await (const chunk of req) { size += chunk.length; if (size > 1024 * 1024) throw failure(413, '请求过大'); chunks.push(chunk); }
+    if (!size && allowEmpty) return {};
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    catch { throw failure(400, '请求格式无效'); }
+  }
+  async function nativeConversations(cursor) {
+    if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 4096)) throw failure(400, '分页参数无效');
+    if (await realpath(workspace) !== workspace) throw failure(409, '工作目录已变化');
+    const worker = createWorker({ id: randomUUID(), cwd: workspace, turns: [] });
+    try {
+      await worker.rpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'cocell', version: '1' } }, 10000);
+      const page = await worker.rpc('session/list', { cwd: workspace, ...(cursor ? { cursor } : {}) }, 10000);
+      if (!Array.isArray(page?.sessions) || page.sessions.length > 1000) throw new Error('Claude 会话列表无效');
+      const candidates = page.sessions.filter(item => item.cwd === workspace && sessionIdPattern.test(item.sessionId ?? ''));
+      const conversations = [];
+      for (const item of candidates) {
+        try {
+          const history = await readClaudeNativeHistory(configDirectory, workspace, item.sessionId);
+          conversations.push({ nativeId: item.sessionId, title: String(item.title || history.title).slice(0, 100),
+            updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : history.updatedAt });
+        } catch { /* Exclude unreadable and unverified native sessions. */ }
+      }
+      return { conversations, nextCursor: page.nextCursor ?? null };
+    } catch { throw failure(503, '无法读取 Claude 原生会话列表'); }
+    finally { await retireWorker({ id: '' }, worker); }
+  }
   async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
+    if (authorization && !url.pathname.startsWith('/internal/questions/')) {
+      const supplied = Buffer.from(req.headers.authorization ?? '');
+      if (supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) throw failure(403, '无权限');
+    }
     if (req.method === 'GET' && url.pathname === '/health') return { protocol: 'cocell-claude-acp-v1', supportsEffort: true, active: [...sessions.values()].some(state => state.steers?.some(item => item.status === 'sending') || state.turns.some(turn => turn.status === 'running' || turn.userInputRequests?.some(request => request.status === 'queued' && ['queued', 'sending'].includes(request.deliveryStatus)))) };
-    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile))?$/.exec(url.pathname);
+    if (local && req.method === 'POST' && url.pathname === '/conversations/list') {
+      const body = await requestBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'cursor')) throw failure(400, '请求格式无效');
+      return nativeConversations(body.cursor);
+    }
+    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|import))?$/.exec(url.pathname);
     if (!match) throw failure(404, '未找到');
     const [, group, id, action] = match;
     ensureId(id);
@@ -465,7 +521,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (state.threadId) {
         if (!sessionIdPattern.test(state.threadId) || !isAbsolute(state.cwd ?? '')) throw failure(409, '原生会话标识无效');
         const project = state.cwd.replace(/[^a-zA-Z0-9]/g, '-');
-        const transcript = join(dirname(directory), 'claude', 'projects', project, state.threadId + '.jsonl');
+        const transcript = join(configDirectory, 'projects', project, state.threadId + '.jsonl');
         let file;
         try {
           file = await open(transcript, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -504,11 +560,29 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       });
     }
     if (req.method !== 'POST') throw failure(404, '未找到');
-    let size = 0; const chunks = [];
-    for await (const chunk of req) { size += chunk.length; if (size > 1024 * 1024) throw failure(413, '请求过大'); chunks.push(chunk); }
-    let body;
-    try { body = size === 0 && group === 'sessions' && action === 'stop' ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { throw failure(400, '请求格式无效'); }
+    const body = await requestBody(req, group === 'sessions' && action === 'stop');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure(400, '请求格式无效');
+    if (local && group === 'sessions' && action === 'import') {
+      if (Object.keys(body).some(key => key !== 'sourceNativeId')) throw failure(400, '请求格式无效');
+      const nativeId = body.sourceNativeId;
+      ensureId(nativeId);
+      return locked('native-imports', async () => {
+        const existing = sessions.get(id);
+        if (existing?.threadId === nativeId && existing.importSource === nativeId)
+          return { nativeId, title: existing.importTitle };
+        if (existing && (existing.threadId || existing.turns.length)) throw failure(409, '会话已有对话');
+        if ([...sessions.values()].some(state => state.id !== id && state.threadId === nativeId)) throw failure(409, '原生会话已绑定');
+        if (await realpath(workspace) !== workspace) throw failure(409, '工作目录已变化');
+        let history;
+        try { history = await readClaudeNativeHistory(configDirectory, workspace, nativeId); }
+        catch { throw failure(404, '无法读取此工作目录的原生对话'); }
+        const state = { id, cwd: workspace, threadId: nativeId, turns: history.turns, importSource: nativeId, importTitle: history.title };
+        await save(state);
+        sessions.set(id, state);
+        return { nativeId, title: history.title };
+      });
+    }
+    if (action === 'import') throw failure(404, '未找到');
     if (group === 'sessions' && body.effort !== undefined && !effortLevels.has(body.effort)) throw failure(400, '推理强度无效');
     if (group === 'internal/questions') {
       const worker = workers.get(id);
@@ -525,10 +599,21 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         return { id: request.id };
       });
     }
-    if (body.installedAgent === true && ['turns', 'answers', 'reconcile'].includes(action)) {
-      if (!agentModel) throw failure(409, 'Sandbox 未安装 Claude Code 运行配置');
-      body.env = claudeEnvironment(agentModel);
-      body.model = agentModel.model;
+    if (['turns', 'answers', 'reconcile'].includes(action)) {
+      if (local && (body.cwd !== workspace || body.installedAgent !== undefined || body.images?.length
+        || (body.env !== undefined && (!body.env?.ANTHROPIC_BASE_URL || body.env.ANTHROPIC_MODEL !== body.model))))
+        throw failure(400, 'WSL 会话工作目录或模型配置无效');
+      const useRuntimeDefault = local && body.model === undefined && body.env === undefined;
+      if (body.installedAgent === true) {
+        if (!agentModel) throw failure(409, 'Sandbox 未安装 Claude Code 运行配置');
+        body.env = claudeEnvironment(agentModel);
+        body.model = agentModel.model;
+      }
+      if (useRuntimeDefault) {
+        const { model, env } = await readClaudeModelSettings(configDirectory);
+        body.model = model ?? body.model;
+        body.env = { ...body.env, ...env, ...(body.model ? { ANTHROPIC_MODEL: body.model } : {}) };
+      }
     }
     const operation = await locked(id, async () => {
       let state = sessions.get(id);

@@ -14,7 +14,7 @@ export class SystemTools {
     execute: (boxId: string, tool: string, args: string[]) => Promise<ToolResult>;
   }) {}
   async withTools<T>(action: (run: SystemToolCommand) => Promise<T>): Promise<T> {
-    const matches = (await this.options.projects()).filter(project => project.name === 'system' && project.status === 'active');
+    const matches = (await this.options.projects()).filter(project => !project.workspaceId && project.name === 'system' && project.status === 'active');
     if (matches.length !== 1) throw new HttpError(409, '请保留一个使用中的 system 项目，并绑定 Sandbox');
     const project = await this.options.enter(matches[0].id);
     if (!project.sandbox || project.sandbox.status !== 'ready') throw new HttpError(503, 'system 项目的 Sandbox 尚未就绪');

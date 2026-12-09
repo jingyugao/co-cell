@@ -39,7 +39,7 @@ export const PROJECT_COLUMNS = `id,name,type,week_of,requirement_url,requirement
  sandbox_last_active_at,sandbox_paused_at,sandbox_reclaimed_at,sandbox_artifacts_cleaned_at,sandbox_create_json,image_catalog_id,image_name,image_category,image_version_id,image_version,
  template_id,revision_id,image_reference,image_migration_required,
  sandbox_operation_json,sandbox_backup_json,latest_backup_json,remote_archives_json,pending_sandbox_cleanup_json,
- pending_volume_cleanup_json,archive_cleanup_source_id,lifecycle_history_json,removed_at,completed_at,archived_at,created_at,updated_at,agent_profile_id`;
+ pending_volume_cleanup_json,archive_cleanup_source_id,lifecycle_history_json,removed_at,completed_at,archived_at,created_at,updated_at,agent_profile_id,workspace_id,runtime_id`;
 export function projectValues(project: Project): unknown[] {
   // image_version_id retains the selector; revision_id stores its concrete resolved revision.
   return [project.id, project.name, project.type ?? 1, project.weekOf ?? null, project.requirementUrl,
@@ -57,7 +57,7 @@ export function projectValues(project: Project): unknown[] {
       template: s.template, image: s.image, workingDirectory: s.workingDirectory, creation: s.creation,
     }))), json(project.pendingVolumeCleanup), project.archiveCleanupSourceId ?? null, json(project.lifecycleHistory),
     date(project.removedAt), date(project.completedAt), date(project.archivedAt), date(project.createdAt), date(project.updatedAt),
-    project.agentProfileId === 'default' ? null : project.agentProfileId ?? null];
+    project.agentProfileId === 'default' ? null : project.agentProfileId ?? null, project.workspaceId ?? null, project.runtimeId ?? null];
 }
 export function projectFromRow(row: Record<string, unknown>): Project {
   const mounts = fromJson<SandboxMount[]>(row.mounts_json, []);
@@ -80,6 +80,7 @@ export function projectFromRow(row: Record<string, unknown>): Project {
   const archivedAt = iso(row.archived_at);
   return {
     id: String(row.id), name: String(row.name), type: Number(row.type) as Project['type'],
+    ...(row.workspace_id ? { workspaceId: String(row.workspace_id), runtimeId: String(row.runtime_id) } : {}),
     agentProfileId: row.agent_profile_id == null ? 'default' : String(row.agent_profile_id),
     ...(row.week_of ? { weekOf: row.week_of instanceof Date ? row.week_of.toISOString().slice(0, 10) : String(row.week_of).slice(0, 10) } : {}),
     requirementUrl: row.requirement_url == null ? null : String(row.requirement_url),

@@ -23,6 +23,39 @@ import { HttpError } from '../../util/errors.js';
 import { abortable } from '../../util/abortable.js';
 import type { WorkspaceFileResult } from '../workspaces/files.js';
 
+export function mapAppServerTurn(rawTurn: any): Turn {
+  const status = rawTurn.status === 'completed' ? 'completed'
+    : rawTurn.status === 'inProgress' ? 'running'
+      : ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(rawTurn.status) ? 'cancelled' : 'failed';
+  const turn: Turn = { id: rawTurn.id, prompt: '', images: [], status, items: [], codexAccepted: true,
+    startedAt: new Date((rawTurn.startedAt ?? 0) * 1000).toISOString(),
+    ...(rawTurn.completedAt ? { completedAt: new Date(rawTurn.completedAt * 1000).toISOString() } : {}),
+    ...(rawTurn.error?.message ? { error: rawTurn.error.message } : {}) };
+  const adapter = new AppServerEventAdapter();
+  let hasOriginalPrompt = false;
+  for (const entry of rawTurn.items ?? []) {
+    const item = entry.item ?? entry;
+    if (item.type === 'userMessage') {
+      const text = (item.content ?? []).filter((part: any) => part.type === 'text').map((part: any) => part.text ?? '').join('');
+      if (!hasOriginalPrompt) {
+        turn.prompt = text;
+        turn.userInputItemId = item.id;
+        turn.images = (item.content ?? []).flatMap((part: any) =>
+          part.type === 'localImage' && typeof part.path === 'string' ? [part.path]
+            : part.type === 'image' && typeof part.url === 'string' ? [part.url] : []);
+        hasOriginalPrompt = true;
+      } else {
+        (turn.additionalUserInputs ??= []).push(text);
+        (turn.additionalUserInputPositions ??= []).push({ beforeItemIndex: turn.items.length, itemId: item.id });
+      }
+      continue;
+    }
+    const converted = adapter.convert(item);
+    if (converted) turn.items.push(converted);
+  }
+  return withNativeUserInput(turn);
+}
+
 export interface ServiceProxyAccess {
   url: string;
   headers: Record<string, string>;
@@ -487,38 +520,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     }
   }
 
-  private mapAppServerTurn(rawTurn: any): Turn {
-    const status = rawTurn.status === 'completed' ? 'completed'
-      : rawTurn.status === 'inProgress' ? 'running'
-        : ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(rawTurn.status) ? 'cancelled' : 'failed';
-    const turn: Turn = { id: rawTurn.id, prompt: '', images: [], status, items: [], codexAccepted: true,
-      startedAt: new Date((rawTurn.startedAt ?? 0) * 1000).toISOString(),
-      ...(rawTurn.completedAt ? { completedAt: new Date(rawTurn.completedAt * 1000).toISOString() } : {}),
-      ...(rawTurn.error?.message ? { error: rawTurn.error.message } : {}) };
-    const adapter = new AppServerEventAdapter();
-    let hasOriginalPrompt = false;
-    for (const entry of rawTurn.items ?? []) {
-      const item = entry.item ?? entry;
-      if (item.type === 'userMessage') {
-        const text = (item.content ?? []).filter((part: any) => part.type === 'text').map((part: any) => part.text ?? '').join('');
-        if (!hasOriginalPrompt) {
-          turn.prompt = text;
-          turn.userInputItemId = item.id;
-          turn.images = (item.content ?? []).flatMap((part: any) =>
-            part.type === 'localImage' && typeof part.path === 'string' ? [part.path]
-              : part.type === 'image' && typeof part.url === 'string' ? [part.url] : []);
-          hasOriginalPrompt = true;
-        } else {
-          (turn.additionalUserInputs ??= []).push(text);
-          (turn.additionalUserInputPositions ??= []).push({ beforeItemIndex: turn.items.length, itemId: item.id });
-        }
-        continue;
-      }
-      const converted = adapter.convert(item);
-      if (converted) turn.items.push(converted);
-    }
-    return withNativeUserInput(turn);
-  }
+  private mapAppServerTurn = mapAppServerTurn;
 
   private async readAppServerTurns(client: CodexAppServerClient, threadId: string, latestOnly = false): Promise<Turn[]> {
     const response = await client.request('thread/turns/list', { threadId, itemsView: 'full',

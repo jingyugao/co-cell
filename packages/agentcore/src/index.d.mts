@@ -41,6 +41,8 @@ export interface NativeTurnOptions {
  collaborationMode?: { mode: 'default' | 'plan'; settings: { model: string; reasoning_effort: string | null; developer_instructions: null } };
 }
 export function nativeTurnOptions(options: Pick<ThreadOptions, 'model' | 'modelReasoningEffort' | 'collaborationMode' | 'fastMode'>, model?: string): NativeTurnOptions;
+export interface NativeCodexModel { model: string; isDefault: boolean }
+export function nativeModelList(client: CodexAppServerClient): Promise<NativeCodexModel[]>;
 export class Codex { constructor(options?: CodexOptions); startThread(options?: ThreadOptions): Thread; resumeThread(id: string, options?: ThreadOptions): Thread; close(): Promise<void>; }
 export class Thread { readonly id: string | null; steer(text: string, onInputRequest?: InputRequestHook): Promise<boolean>; runStreamed(input: Input, options?: { signal?: AbortSignal; outputSchema?: unknown; onInputRequest?: InputRequestHook }): Promise<{ events: AsyncGenerator<AgentEvent> }>; }
 export function appServerArgs(config?: Record<string, unknown>, configOverrides?: string[]): string[];

@@ -205,7 +205,7 @@ def pack(artifacts, node, output, assets=None):
             script(root / "agent-cli" / executable,
                    'root=${0%/*}/..\nexec "$root/bin/node" "$root/agent-cli.mjs" ' + kind + ' "$@"')
         for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs",
-                     "acp/host.mjs", "acp/server.mjs",
+                     "acp/host.mjs", "acp/server.mjs", "acp/native-history.mjs", "acp/model-settings.mjs",
                      "acp/questions.mjs", "hooks/codex-exec-link.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)

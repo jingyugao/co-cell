@@ -32,8 +32,8 @@ function preserveClientFailures(canonical: Session, current: Session | null): Se
   return { ...canonical, turns: [...turns, ...missing].sort((a, b) => a.startedAt.localeCompare(b.startedAt)) };
 }
 
-export function mergeSession(current: Session | null, incoming: Session): Session {
-  if (!current || current.id !== incoming.id || incoming.settings.executionMode !== 'sandbox') return preserveClientFailures(incoming, current);
+export function mergeSession(current: Session | null, incoming: Session, hostCodex = false): Session {
+  if (!current || current.id !== incoming.id || (incoming.settings.executionMode !== 'sandbox' && !hostCodex)) return preserveClientFailures(incoming, current);
   if (current.threadId && current.threadId !== incoming.threadId) return incoming;
   const key = (turn: Turn) => turn.nativeTurnId ?? turn.id;
   const turns = new Map(current.turns.map(turn => [key(turn), turn]));
@@ -68,13 +68,14 @@ export function mergeSession(current: Session | null, incoming: Session): Sessio
   return preserveClientFailures(merged, current);
 }
 
-export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, onState, onError }: {
+export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, hostCodex = false, onState, onError }: {
   selected: string | null;
   enabled: boolean;
   historyReady?: boolean;
   native?: boolean;
   /** The native WebSocket hook owns the quiet-boundary bootstrap history read. */
   nativeHistoryManaged?: boolean;
+  hostCodex?: boolean;
   onState: () => Promise<void>;
   onError: (error: string) => void;
 }) {
@@ -126,7 +127,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
           turnChanged = nextKey !== historyKey;
           // Reading native history updates sandbox metadata and emits state.
           // Only a turn transition should trigger another history read.
-          refreshHistory = historyReadyRef.current && data.type === 'state' && nextKey !== historyKey && data.session.status !== 'running';
+          refreshHistory = !hostCodex && historyReadyRef.current && data.type === 'state' && nextKey !== historyKey && data.session.status !== 'running';
           historyKey = nextKey;
           const nextWorkspaceKey = JSON.stringify([nextKey, data.session.title, data.session.archivedAt,
             data.session.sandbox?.id, data.session.sandbox?.status]);
@@ -136,8 +137,8 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         if (turnChanged) ++revision;
         const eventRevision = revision;
         setSession(current => data.type === 'state' || data.type === 'snapshot'
-          ? mergeSession(current, canonicalHistory.current === selected
-            ? { ...data.session, historyError: current?.historyError } : data.session) : applyStream(current, data));
+          ? mergeSession(current, !hostCodex && canonicalHistory.current === selected
+            ? { ...data.session, historyError: current?.historyError } : data.session, hostCodex) : applyStream(current, data));
         if (refreshWorkspace) void onStateRef.current().catch(() => {});
         if (refreshHistory) {
           // Native history now includes the completed call and its block costs.
@@ -151,7 +152,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       } catch { onErrorRef.current('会话事件解析失败，请刷新页面重试。'); }
     };
     return () => { alive = false; source.close(); };
-  }, [selected, enabled, native, nativeHistoryManaged]);
+  }, [selected, enabled, native, nativeHistoryManaged, hostCodex]);
 
   // Open the conversation immediately through SSE, but defer native history
   // reads while the project's runtime is still being created or resumed.
@@ -160,11 +161,11 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     let alive = true;
     setLoadingHistory(true);
     api<Session>(`/api/sessions/${selected}`)
-      .then(value => { if (alive) { markPageLoad('historyReadyMs', selected); canonicalHistory.current = selected; setSession(current => mergeSession(current, value)); } })
+      .then(value => { if (alive) { markPageLoad('historyReadyMs', selected); canonicalHistory.current = selected; setSession(current => mergeSession(current, value, hostCodex)); } })
       .catch(error => { if (alive) { pageLoadFailure('history', 'failed', selected); onErrorRef.current(errorMessage(error)); } })
       .finally(() => { if (alive) setLoadingHistory(false); });
     return () => { alive = false; };
-  }, [selected, enabled, historyReady, nativeHistoryManaged]);
+  }, [selected, enabled, historyReady, nativeHistoryManaged, hostCodex]);
 
   const loadOlder = async (beforeMerge?: () => void) => {
     const cursor = session?.historyNextCursor;
@@ -180,7 +181,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       beforeMerge?.();
       setSession(current => {
         if (current?.id !== id) return current;
-        return { ...mergeSession(current, { ...current, turns: page.turns }), historyNextCursor: page.nextCursor };
+        return { ...mergeSession(current, { ...current, turns: page.turns }, hostCodex), historyNextCursor: page.nextCursor };
       });
       return true;
     } catch (error) { if (selectedRef.current === id) onErrorRef.current(errorMessage(error)); return false; }
@@ -190,9 +191,9 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   const updateSession = useCallback((value: Session | null | ((current: Session | null) => Session | null)) => {
     setSession(current => {
       const next = typeof value === 'function' ? value(current) : value;
-      return next && next !== current ? mergeSession(current, next) : next;
+      return next && next !== current ? mergeSession(current, next, hostCodex) : next;
     });
-  }, []);
+  }, [hostCodex]);
 
   return { session, setSession: updateSession, connected, loadOlder, loadingOlder, loadingHistory };
 }

@@ -1,5 +1,6 @@
 import { generateSessionTitle, type ModelService } from '../models/service.js';
 import type { AgentModels } from '../models/agent-models.js';
+import { isNativeCodexModel } from '../models/native-codex.js';
 import { traced, traceEvent } from '@co-cell/sandbox';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -8,10 +9,12 @@ import { join, resolve, sep, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type ProjectSummary, type Session, type SessionSummary, type SessionTurnPage, type Settings, type StreamMessage, type SubagentConversation, type Turn } from '../../protocol/types.js';
 import { CLAUDE_HOST_PORT, type ClaudeBoxClient } from '../execution/claude-box.js';
+import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
+import type { AgentKind } from '../../protocol/types.js';
 import type { SandboxRuntime, ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
-import { canAutoResumeProject } from '../../util/project-sandbox.js';
+import { canAutoResumeProject, projectRuntimeType } from '../../util/project-sandbox.js';
 import type { ProjectResumeObserver } from '../../protocol/resume-types.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 
@@ -179,6 +182,43 @@ export class SessionManager {
 	get remoteArchives() { return this.sandbox?.remoteArchives; }
   private claude?: ClaudeBoxClient;
   setClaudeRuntime(client: ClaudeBoxClient) { this.claude = client; }
+  private registeredHost?: RegisteredHostExecution;
+  setRegisteredHostExecution(runtime: RegisteredHostExecution) { this.registeredHost = runtime; }
+  registeredHostEnabled(id?: string) { return Boolean(id && this.registeredHost && this.projects.find(id)?.workspaceId); }
+  private registeredHostSession(session: Session) {
+    return Boolean(session.projectId && (session.settings.modelEntryId === registeredHostModel.modelEntryId
+      || this.projects.find(session.projectId)?.workspaceId));
+  }
+  private requireRegisteredHost() {
+    if (!this.registeredHost) throw new HttpError(503, 'Host Connector 执行未启用');
+    return this.registeredHost;
+  }
+  async registeredHostEngines(project: Pick<Project, 'workspaceId' | 'runtimeId'>): Promise<AgentKind[]> {
+    if (!project.workspaceId || !project.runtimeId || !this.registeredHost) return [];
+    const [runtime] = await this.registeredHost.store.list([project.runtimeId]);
+    return runtime?.status === 'revoked' ? [] : runtime?.engines ?? [];
+  }
+  async hostClaudeDefaults(project: Project, signal: AbortSignal) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+    return this.registeredHost?.claudeDefaults(project.id, deadline);
+  }
+
+  async projectCodexModels(project: Project, signal: AbortSignal) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    if (project.workspaceId) return this.registeredHost?.codexModels(project.id, deadline);
+    if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
+  }
+
+  private async validateNativeCodexModel(projectId: string | undefined, settings: Settings) {
+    if (!projectId || !isNativeCodexModel(settings)) throw new HttpError(400, '请选择当前 Codex 运行时中的模型');
+    const project = this.projects.get(projectId);
+    if (project.executionMode === 'sandbox' && this.agentModels
+      && !(await this.agentModels.config(projectId, project.sandbox?.id)).defaults.model)
+      throw new HttpError(409, '项目 Agent 未启用 Codex');
+    const models = await this.projectCodexModels(project, AbortSignal.timeout(3000)).catch(() => undefined);
+    if (!models) throw new HttpError(503, '无法读取当前 Codex 运行时的模型，请稍后重试');
+    if (!models.some(option => option.model === settings.model)) throw new HttpError(400, '当前 Codex 运行时未提供此模型');
+  }
   private models?: ModelService;
   private agentModels?: AgentModels;
   setModelService(models: ModelService) { this.models = models; }
@@ -189,9 +229,12 @@ export class SessionManager {
 
   get sharedStateEnabled() { return Boolean(this.coordinator); }
   get nativeWebSocketEnabled() { return Boolean(this.sandbox?.prepareNativeSession && this.sandbox.openNativeConnection); }
-  private isNativeSession(session: Session) { return session.agentKind !== 'claude-code' && this.nativeWebSocketEnabled && session.settings.executionMode === 'sandbox'; }
+  private isNativeSession(session: Session) {
+    return session.agentKind !== 'claude-code'
+      && this.nativeWebSocketEnabled && session.settings.executionMode === 'sandbox';
+  }
 
-  private externalSession(session: Session) { return session.agentKind === 'claude-code' || this.isNativeSession(session); }
+  private externalSession(session: Session) { return this.registeredHostSession(session) || session.agentKind === 'claude-code' || this.isNativeSession(session); }
 
   async refreshSharedState(): Promise<void> {
     if (!this.coordinator || this.closing) return;
@@ -700,6 +743,11 @@ export class SessionManager {
 
   async answerUserInput(id: string, turnId: string, requestId: string, answer: string, answers?: string[]): Promise<Session> {
     const metadata = await this.readMetadata(id);
+    if (this.registeredHostSession(metadata)) {
+      await this.withRegisteredHostSession(metadata, async session =>
+        this.requireRegisteredHost().answer(session, turnId, requestId, answers ?? [answer], await this.hostClaudeSelection(session)));
+      return this.read(id);
+    }
     if (metadata.agentKind === 'claude-code') {
       await this.claudeControl(metadata, async (client, session, box) => {
         const selected = await this.boundClaudeModel(session);
@@ -958,8 +1006,8 @@ export class SessionManager {
     if (this.deleting.has(id)) throw new HttpError(409, '会话正在删除');
     let stored = await this.state.getSession(id);
     if (!stored) throw new HttpError(404, '会话不存在');
-    if (this.externalSession(stored)) stored = sessionMetadata(stored);
     if (stored.projectId) await this.projects.refreshOne(stored.projectId);
+    if (this.externalSession(stored)) stored = sessionMetadata(stored);
     if (this.active.has(id) && !this.isNativeSession(stored)) return this.get(id);
     // Legacy synchronous helpers receive a request-local baseline, never an observer update.
     this.sessions.set(id, stored);
@@ -979,7 +1027,7 @@ export class SessionManager {
   async readActivities(ids: string[], signal: AbortSignal): Promise<SessionActivityEntry[]> {
     const { sessions, projects } = await this.state.getSessionsWithProjects([...new Set(ids)]);
     const entries = new Map<string, SessionActivityEntry>();
-    const candidates = new Map<string, { stored: Session; boxId: string }>();
+    const candidates = new Map<string, { stored: Session; boxId?: string }>();
     const boxes = new Map<string, NonNullable<Session['sandbox']>>();
     for (const stored of sessions) {
       const { id, threadId, projectId } = stored;
@@ -990,13 +1038,17 @@ export class SessionManager {
       }
       entries.set(id, { sessionId: id, status: threadId ? 'unknown' : 'idle', hasPendingInput: false });
       const project = projectId ? projects.get(projectId) : undefined;
+      if (project?.workspaceId || this.registeredHostSession(stored)) {
+        if (project && !project.removedAt && ['active', 'completed'].includes(project.status ?? 'active')) candidates.set(id, { stored });
+        continue;
+      }
       const sandbox = projectId ? project?.sandbox : stored.sandbox;
       if (!threadId || !sandbox || project?.removedAt || project?.status === 'deleting'
         || project?.sandboxOperation?.status === 'running') continue;
       boxes.set(sandbox.id, sandbox);
       candidates.set(id, { stored, boxId: sandbox.id });
     }
-    if (!boxes.size || signal.aborted) return [...entries.values()];
+    if (!candidates.size || signal.aborted) return [...entries.values()];
 
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
     const sandboxes = [...boxes.values()];
@@ -1006,15 +1058,18 @@ export class SessionManager {
         ? this.sandbox.querySandboxes(sandboxes)
         : Promise.all(sandboxes.map(box => querySandbox(this.sandbox, box, true))), deadline);
       for (const box of observed) if (box.status === 'ready') readyBoxes.set(box.id, box);
-    } catch {
-      return [...entries.values()];
-    }
+    } catch { /* Host activity is independent of Cellbox availability. */ }
 
-    const queue = [...candidates.values()].filter(candidate => readyBoxes.has(candidate.boxId));
+    const queue = [...candidates.values()].filter(candidate => !candidate.boxId || readyBoxes.has(candidate.boxId));
     const pendingForms = new Map<string, Session>();
     await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
       while (queue.length && !deadline.aborted) {
         const { stored, boxId } = queue.shift()!;
+        if (!boxId) {
+          const view = await this.readRegisteredHostSession(stored, undefined, deadline, 1);
+          entries.set(stored.id, { sessionId: stored.id, ...sessionActivity(view) });
+          continue;
+        }
         const observation = await this.readRuntimeActivity(stored, readyBoxes.get(boxId)!, deadline);
         if (!observation) continue;
         const { activity, replyView } = observation;
@@ -1126,8 +1181,8 @@ export class SessionManager {
   }
   /** Browser and API connections own observations. Only the Box owns the ACP process. */
   private async claudeControl<T>(metadata: Session, action: (client: ClaudeBoxClient, session: Session, box: string) => Promise<T>): Promise<T> {
-    if (!this.claude || !metadata.projectId) throw new HttpError(503, 'Claude Code 尚未配置');
     const client = this.claude;
+    if (!client || !metadata.projectId) throw new HttpError(503, 'Claude Code 尚未配置');
     let result!: T;
     await this.withProjectOperation(metadata.projectId, async () => {
       await this.ensureProjectSandbox(metadata.projectId!);
@@ -1145,6 +1200,27 @@ export class SessionManager {
   private get claudeModels(): ModelService {
     if (!this.models) throw new HttpError(503, '模型管理尚未初始化');
     return this.models;
+  }
+
+  private async hostClaudeSelection(session: Pick<Session, 'agentKind' | 'settings'>, selectable = false) {
+    if (session.agentKind !== 'claude-code') return;
+    if (session.settings.modelEntryId === registeredHostModel.modelEntryId) return;
+    return this.claudeModels.claudeSelection(session.settings, selectable);
+  }
+
+  private async hostModelSettings(session: Pick<Session, 'agentKind' | 'projectId'>, settings: Settings) {
+    const fixed = registeredHostSettings(settings, settings.workingDirectory);
+    if (session.agentKind !== 'claude-code') {
+      if (!isNativeCodexModel(settings)) {
+        if (settings.modelEntryId && settings.modelEntryId !== fixed.modelEntryId)
+          throw new HttpError(400, '请选择当前 Codex 运行时中的模型');
+        return fixed;
+      }
+      await this.validateNativeCodexModel(session.projectId, settings);
+      return { ...fixed, model: settings.model, modelEntryId: settings.modelEntryId };
+    }
+    const selected = await this.hostClaudeSelection({ ...session, settings }, true);
+    return selected ? { ...fixed, model: selected.model, modelEntryId: selected.modelEntryId } : fixed;
   }
 
   private async boundClaudeModel(session: Session) {
@@ -1171,15 +1247,18 @@ export class SessionManager {
     void task.finally(() => this.inputTasks.delete(task));
   }
 
-  private async readClaudeSession(metadata: Session, watch?: SubscriptionWatch): Promise<Session> {
+  private async readClaudeSession(metadata: Session, watch?: SubscriptionWatch, signal?: AbortSignal): Promise<Session> {
     const session = await this.refreshSessionSandbox(metadata);
     if (!session.threadId) return { ...session, turns: [], status: 'idle' };
+    const box = session.sandbox?.id;
     try {
-      if (!session.sandbox || !this.claude) throw new Error('Sandbox 不可用');
-      session.sandbox = await querySandbox(this.sandbox, session.sandbox, true);
-      if (session.sandbox.status !== 'ready') throw new Error('请先恢复项目 Sandbox');
-      const box = session.sandbox.id;
-      const result = await this.claude.snapshot(box, session.id, watch?.box === box && watch.snapshot?.updatedAt === session.updatedAt ? watch.etag : undefined);
+      const client = this.claude;
+      if (!box || !client) throw new Error('Sandbox 不可用');
+      if (session.sandbox) {
+        session.sandbox = await querySandbox(this.sandbox, session.sandbox, true);
+        if (session.sandbox.status !== 'ready') throw new Error('请先恢复项目 Sandbox');
+      }
+      const result = await client.snapshot(box, session.id, watch?.box === box && watch.snapshot?.updatedAt === session.updatedAt ? watch.etag : undefined, signal);
       if (!result && watch?.snapshot) return watch.snapshot;
       if (!result) throw new Error('缺少 Claude 会话快照');
       const turns = result.snapshot.turns;
@@ -1191,7 +1270,7 @@ export class SessionManager {
       return view;
     } catch (error) {
       if (watch) watch.etag = undefined;
-      const turns = watch?.box === session.sandbox?.id ? watch?.snapshot?.turns ?? [] : [];
+      const turns = watch?.box === box ? watch?.snapshot?.turns ?? [] : [];
       return { ...session, status: 'unknown', turns, historyError: error instanceof Error ? error.message : 'Claude 会话暂时不可用' };
     }
   }
@@ -1202,6 +1281,72 @@ export class SessionManager {
     collectNativeUserInputAnswers(turns, answers);
     return { ...sessionMetadata(session), turns: turns.map(turn => withNativeUserInput(turn, answers)),
       status: sessionStatusFromTurns(turns), historyNextCursor: page.nextCursor ?? null };
+  }
+
+  private async readRegisteredHostSession(session: Session, watch?: SubscriptionWatch, signal?: AbortSignal, limit = 20): Promise<Session> {
+    try {
+      const page = await this.requireRegisteredHost().history(session, undefined, limit, signal);
+      const metadata = { ...session, threadId: page.nativeId };
+      const view = session.agentKind === 'claude-code'
+        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length,
+          status: sessionStatusFromTurns(page.turns), historyNextCursor: null }
+        : this.nativeSessionView(metadata, page);
+      if (page.status === 'active') view.status = 'running';
+      if (watch) watch.snapshot = view;
+      return view;
+    } catch (error) {
+      return { ...(watch?.snapshot ?? sessionMetadata(session)), status: 'unknown',
+        historyError: error instanceof HttpError ? error.message : 'Host 原生历史暂时不可用，请重连后刷新' };
+    }
+  }
+
+  async discoverRegisteredConversations(projectId: string, agentKind: AgentKind, cursor?: string, signal?: AbortSignal) {
+    return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
+  }
+
+  async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
+    const runtime = this.requireRegisteredHost();
+    let session!: Session;
+    await this.withProjectOperation(projectId, async () => {
+      await this.projects.refreshOne(projectId);
+      const project = this.projects.get(projectId);
+      if (!project.workspaceId || project.status !== 'active') throw new HttpError(409, '项目工作区当前不可导入');
+      const prior = await runtime.store.importedSession(projectId, requestId, agentKind, sourceNativeId);
+      if (prior) { session = prior; return; }
+      const id = stableHostId('direct-import', projectId, requestId);
+      const imported = await runtime.import(projectId, id, agentKind, sourceNativeId, requestId);
+      if (imported.nativeId !== sourceNativeId) throw new HttpError(502, '原生会话 ID 与导入请求不符');
+      session = this.newRegisteredHostSession(project, agentKind, id, imported.title?.trim().slice(0, 100) || '原生会话');
+      session.threadId = imported.nativeId;
+      await runtime.store.bindConversation(session, imported.nativeId, requestId);
+      this.sessions.set(id, session);
+      this.savedSessions.set(id, structuredClone(session));
+      void this.logger?.write({ event: 'session.native_conversation_imported', runtimeId: project.runtimeId,
+        projectId, sessionId: id, requestId, agentKind });
+    });
+    return sessionMetadata(session);
+  }
+
+  private newRegisteredHostSession(project: Project, agentKind: AgentKind, id: string, title: string): Session {
+    const now = new Date().toISOString();
+    return { id, projectId: project.id, title, agentKind, threadId: null, status: 'idle', turns: [], archivedAt: null,
+      startedAt: now, createdAt: now, updatedAt: now, settings: registeredHostSettings(this.defaults, project.workingDirectory) };
+  }
+
+  private async withRegisteredHostSession<T>(metadata: Session, operation: (session: Session) => Promise<T>) {
+    const projectId = metadata.projectId!;
+    let result!: T;
+    await this.withProjectOperation(projectId, async () => {
+      result = await this.nativeControl(metadata.id, async () => {
+        const session = await this.readMetadata(metadata.id);
+        this.projects.assertAvailable(projectId, true);
+        const project = this.projects.get(projectId);
+        if (this.closing || session.archivedAt || !project.workspaceId || project.status !== 'active')
+          throw new HttpError(409, '项目或会话当前不可执行');
+        return operation(session);
+      }, false);
+    });
+    return result;
   }
 
   private async readNativeSession(metadata: Session): Promise<Session> {
@@ -1224,6 +1369,7 @@ export class SessionManager {
 
   async read(id: string): Promise<Session> {
     const session = await this.readMetadata(id);
+    if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session);
     if (session.agentKind === 'claude-code') return this.readClaudeSession(session);
     if (this.isNativeSession(session)) return this.readNativeSession(session);
     if (session.settings.executionMode === 'sandbox') {
@@ -1276,6 +1422,10 @@ export class SessionManager {
 
   async olderTurns(id: string, cursor: string): Promise<SessionTurnPage> {
     const session = await this.readMetadata(id);
+    if (this.registeredHostSession(session) && session.agentKind !== 'claude-code') {
+      const page = await this.requireRegisteredHost().history(session, cursor, 20);
+      return { turns: this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
+    }
     if (session.agentKind === 'claude-code' || session.settings.executionMode !== 'sandbox' || !session.threadId) throw new HttpError(400, '此会话没有可分页的 Sandbox 历史');
     const page = await this.readSandboxHistory(session, { cursor, limit: 20 });
     if (this.isNativeSession(session)) {
@@ -1304,6 +1454,7 @@ export class SessionManager {
 
   async compaction(id: string, selector: CompactionSelector, threadId?: string, signal?: AbortSignal): Promise<CompactionContent> {
     const session = await this.refreshSessionSandbox(await this.readMetadata(id));
+    if (this.registeredHostSession(session)) throw new HttpError(404, 'WSL 会话暂不提供压缩详情');
     if (session.agentKind === 'claude-code') throw new HttpError(404, 'Claude 会话暂不提供压缩详情');
     if (!session.threadId) throw new HttpError(404, '会话没有原生线程');
     const read = this.projects.beginRead(session.projectId);
@@ -1330,7 +1481,7 @@ export class SessionManager {
 
   async subagents(id: string): Promise<SubagentConversation[]> {
     const session = await this.refreshSessionSandbox(await this.readMetadata(id));
-    if (session.agentKind === 'claude-code' || !session.threadId) return [];
+    if (this.registeredHostSession(session) || session.agentKind === 'claude-code' || !session.threadId) return [];
     if (session.settings.executionMode === 'sandbox') {
       if (!session.sandbox) return [];
       if (!this.sandbox?.subagents) return [];
@@ -1397,6 +1548,7 @@ export class SessionManager {
    */
   private async calculateBilling(id: string): Promise<SessionCostBreakdown> {
     const session = await this.readMetadata(id);
+    if (this.registeredHostSession(session)) throw new HttpError(422, 'WSL 会话暂不提供费用估算');
     if (session.agentKind === 'claude-code') throw new HttpError(422, 'Claude 会话暂不提供费用估算');
     let turns = session.turns;
     if (session.settings.executionMode === 'sandbox' && session.threadId) {
@@ -1525,12 +1677,14 @@ export class SessionManager {
     return [...this.projects.list()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(project => this.projectSummary(project));
   }
 
+  observeRegisteredProject(id: string) { return this.projects.refreshOne(id, true); }
+
   async listProjectsWithArchives(): Promise<ProjectSummary[]> {
     const summaries = (await this.state.listProjects()).filter(project => !project.removedAt)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(project => this.projectSummary(project));
     let backupPolicy: ProjectSummary['backupPolicy'];
     let backupPolicyError: string | undefined;
-    if (this.remoteArchives?.policy) {
+    if (this.remoteArchives?.policy && summaries.some(p => !p.workspaceId)) {
       try { backupPolicy = await this.remoteArchives.policy(); }
       catch (error) { backupPolicyError = error instanceof Error ? error.message : 'Cellbox 备份策略暂不可用'; }
     }
@@ -1546,7 +1700,7 @@ export class SessionManager {
       for (const project of summaries) if (project.sandbox)
         project.sandbox = observations.get(project.sandbox.id) ?? { ...project.sandbox, status: 'unknown' };
     }
-    return summaries.map(project => ({ ...project, ...(backupPolicy ? { backupPolicy } : {}),
+    return summaries.map(project => project.workspaceId ? project : ({ ...project, ...(backupPolicy ? { backupPolicy } : {}),
       ...(backupPolicyError ? { backupPolicyError } : {}) }));
   }
 
@@ -1563,7 +1717,12 @@ export class SessionManager {
   }
 
   private projectSummary(project: Project): ProjectSummary {
-    return structuredClone({ ...project, status: project.status ?? (project.archivedAt ? 'archived' : 'active'), archivedAt: project.archivedAt ?? null, sessionCount: [...this.sessions.values()].filter(session => session.projectId === project.id).length,
+    const runtimeType = projectRuntimeType(project);
+    const status = project.status ?? (project.archivedAt ? 'archived' : 'active');
+    const workspaceBound = !project.removedAt && (status === 'active' || status === 'completed');
+    return structuredClone({ ...project, runtimeType, status, archivedAt: project.archivedAt ?? null, sessionCount: [...this.sessions.values()].filter(session => session.projectId === project.id).length,
+      ...(project.workspaceId ? { workspaceBindingStatus: workspaceBound ? 'bound' : 'unbound' } : {}),
+      ...(runtimeType === 'wsl' ? { hostExecution: 'unavailable' } : {}),
       latestBackup: project.latestBackup,
       archiveVersions: project.remoteArchives?.map((archive, index, all) => ({
         id: archive.id, version: all.length - index, createdAt: archive.createdAt,
@@ -1933,10 +2092,10 @@ export class SessionManager {
     });
   }
 
-  private async removeSession(id: string) {
+  private async removeSession(id: string, removeImages = true) {
     await this.writer.wait(id);
     await this.state.deleteSession(id);
-    await Promise.all([...new Set([join(this.imagesDirectory, id), join(this.dataDirectory, 'images', id)])]
+    if (removeImages) await Promise.all([...new Set([join(this.imagesDirectory, id), join(this.dataDirectory, 'images', id)])]
       .map(directory => rm(directory, { recursive: true, force: true })));
     this.sessions.delete(id);
     this.historyErrors.delete(id);
@@ -2006,7 +2165,13 @@ export class SessionManager {
     return { ...settings, workingDirectory: directory };
   }
 
-  async create(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; title?: string } = {}): Promise<Session> {
+  async create(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; title?: string; clientRequestId?: string } = {}): Promise<Session> {
+    if (input.projectId) await this.projects.refreshOne(input.projectId);
+    if (input.projectId && this.projects.find(input.projectId)?.workspaceId) {
+      let session!: Session;
+      await this.withProjectOperation(input.projectId, async () => { session = await this.createLocal(input); });
+      return session;
+    }
     return this.createLocal(input);
   }
 
@@ -2019,14 +2184,33 @@ export class SessionManager {
     return this.createLocal({ projectId, title, settings: { executionMode: 'sandbox' } }, id);
   }
 
-  private async createLocal(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; title?: string }, reservedId?: string): Promise<Session> {
+  private async createLocal(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; title?: string; clientRequestId?: string }, reservedId?: string): Promise<Session> {
     if (this.closing) throw new HttpError(503, '服务正在关闭');
     if (input.projectId) await this.projects.refreshOne(input.projectId);
     let project = input.projectId ? this.projects.get(input.projectId) : undefined;
-    let release = this.projects.acquire(project?.id);
+    let release = this.projects.acquire(project?.id, Boolean(project?.workspaceId && this.registeredHost));
     try {
       if (project && ((input.settings?.executionMode && input.settings.executionMode !== project.executionMode)
         || (input.settings?.workingDirectory && posix.normalize(input.settings.workingDirectory) !== project.workingDirectory))) throw new HttpError(400, '会话必须使用项目的执行环境和工作目录');
+      if (project?.workspaceId) {
+        if (project.status !== 'active') throw new HttpError(409, '项目当前不可执行');
+        const kind = input.agentKind ?? 'codex';
+        const id = input.clientRequestId ? stableHostId('create-session', project.id, input.clientRequestId) : randomUUID();
+        const prior = input.clientRequestId ? await this.state.getSession(id) : undefined;
+        if (prior) {
+          if (prior.projectId !== project.id || prior.agentKind !== kind) throw new HttpError(409, '创建请求已用于其他会话');
+          return sessionMetadata(prior);
+        }
+        if (!(await this.registeredHostEngines(project)).includes(kind)) throw new HttpError(403, 'Host Connector 尚未提供此执行引擎');
+        const session = this.newRegisteredHostSession(project, kind, id, input.title ?? '新任务');
+        if (input.settings) session.settings = await this.hostModelSettings(session, {
+          ...session.settings, ...input.settings,
+          ...(input.settings.model !== undefined ? { modelEntryId: input.settings.modelEntryId } : {}),
+        });
+        await this.save(session);
+        this.sessions.set(id, session);
+        return session;
+      }
       const executionMode = project?.executionMode ?? input.settings?.executionMode ?? this.defaults.executionMode;
       const claude = input.agentKind === 'claude-code';
       if (claude && (!this.claude || executionMode !== 'sandbox'))
@@ -2062,8 +2246,13 @@ export class SessionManager {
   }
 
   private async assertNativeIdle(session: Session, checkTurnAfterError = false): Promise<void> {
+    if (this.registeredHostSession(session)) {
+      const view = await this.readRegisteredHostSession(session, undefined, undefined, 1);
+      if (view.historyError || view.status === 'running') throw new HttpError(409, '无法确认 Host 会话空闲，请检查任务状态');
+      return;
+    }
     if (session.agentKind === 'claude-code' && session.threadId && session.sandbox) {
-      if ((await querySandbox(this.sandbox, session.sandbox)).status === 'paused') return;
+      if (session.sandbox && (await querySandbox(this.sandbox, session.sandbox)).status === 'paused') return;
       const current = await this.readClaudeSession(session);
       if (current.historyError || current.status === 'running' || current.turns.some(turn =>
         turn.userInputRequests?.some(request => request.deliveryStatus === 'queued' || request.deliveryStatus === 'sending')))
@@ -2093,17 +2282,18 @@ export class SessionManager {
 
   async update(id: string, input: { title?: string; settings?: Partial<Settings>; archived?: boolean }): Promise<Session> {
     const session = this.sessions.get(id) ?? await this.readMetadata(id);
-    if (session.agentKind === 'claude-code') return this.nativeControl(id, () => this.updateLocal(id, input), false);
+    if (session.agentKind === 'claude-code' || this.registeredHostSession(session)) return this.nativeControl(id, () => this.updateLocal(id, input), false);
     return this.sessionMutation(id, () => this.updateLocal(id, input), false);
   }
 
   private async updateLocal(id: string, input: { title?: string; settings?: Partial<Settings>; archived?: boolean }): Promise<Session> {
-    const projectId = this.lookup(id).projectId;
+    const session = this.lookup(id);
+    const projectId = session.projectId;
+    const registered = this.registeredHostSession(session);
     if (projectId) {
       await this.projects.refreshOne(projectId);
-      this.projects.assertAvailable(projectId);
+      this.projects.assertAvailable(projectId, registered);
     }
-    const session = this.lookup(id);
     await this.assertNativeIdle(session, input.settings !== undefined && input.archived === undefined);
     if (this.active.has(id) || session.status === 'running') throw new HttpError(409, '请先停止当前任务再修改会话');
     if (input.archived && session.turns.some(turn => turn.status === 'running')) {
@@ -2118,10 +2308,19 @@ export class SessionManager {
       !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort'].includes(key)))
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
-    if (changedModel) selected = this.agentModels && session.settings.executionMode === 'sandbox'
+    if (changedModel && !registered) selected = this.agentModels && session.settings.executionMode === 'sandbox'
       ? await this.agentModels.selection(session, proposed, 'update') : session.agentKind === 'claude-code'
       ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
-    const settings = input.settings ? await this.validateSettings({ ...proposed, ...(selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) }) : normalizeExecutionSettings(session.settings);
+    let settings = normalizeExecutionSettings(session.settings);
+    if (registered) {
+      const fixed = { ...proposed, workingDirectory: session.settings.workingDirectory };
+      settings = changedModel ? await this.hostModelSettings(session, fixed) : {
+        ...registeredHostSettings(fixed, fixed.workingDirectory),
+        model: session.settings.model, modelEntryId: session.settings.modelEntryId,
+      };
+    } else if (input.settings) {
+      settings = await this.validateSettings({ ...proposed, ...(selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) });
+    }
     this.lookup(id);
     // Re-check after filesystem validation so a concurrent turn cannot change settings mid-run.
     if (this.active.has(id)) throw new HttpError(409, '任务正在执行');
@@ -2135,14 +2334,15 @@ export class SessionManager {
   }
 
   async delete(id: string) {
-    return this.sessionMutation(id, () => this.deleteLocal(id));
+    const session = this.sessions.get(id) ?? await this.readMetadata(id);
+    return this.sessionMutation(id, () => this.deleteLocal(id), !this.registeredHostSession(session));
   }
 
   private async deleteLocal(id: string) {
     const session = this.lookup(id);
     await this.assertNativeIdle(session);
     if (this.active.has(id) || session.status === 'running') throw new HttpError(409, '请先停止当前任务');
-    const release = this.projects.acquire(session.projectId);
+    const release = this.projects.acquire(session.projectId, this.registeredHostSession(session));
     this.deleting.add(id);
     try {
       await Promise.allSettled([...(this.uploads.get(id) ?? [])]);
@@ -2151,7 +2351,7 @@ export class SessionManager {
         if (!this.sandbox) throw new HttpError(503, 'Sandbox 未配置，无法删除沙箱；会话记录已保留');
         await this.sandbox.delete(session);
       }
-      await this.removeSession(id);
+      await this.removeSession(id, !this.registeredHostSession(session));
     } finally { this.deleting.delete(id); release(); }
   }
 
@@ -2161,7 +2361,7 @@ export class SessionManager {
     this.subscribers.set(id, subscribers);
     subscribers.add(callback);
     callback({ type: 'snapshot', session: this.subscriptionPolls.get(id)?.snapshot ?? this.get(id) });
-    if ((session.agentKind === 'claude-code' || this.coordinator || this.nativeWebSocketEnabled) && !this.subscriptionPolls.has(id)) {
+    if ((this.externalSession(session) || this.coordinator || this.nativeWebSocketEnabled) && !this.subscriptionPolls.has(id)) {
       const poll: SubscriptionWatch = {
         timer: setInterval(() => {
           if (this.closing || poll.pending) return;
@@ -2191,9 +2391,12 @@ export class SessionManager {
     if (this.active.has(id)) { watch.observation?.controller.abort(); return; }
     const stored = await this.state.getSession(id);
     if (!stored || this.closing || !this.subscribers.has(id) || this.active.has(id)) return;
-    if (stored.agentKind === 'claude-code') {
-      const view = await this.readClaudeSession(stored, watch);
-      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, watch.etag]);
+    const registered = this.registeredHostSession(stored);
+    if (registered || stored.agentKind === 'claude-code') {
+      const view = registered ? await this.readRegisteredHostSession(stored, watch)
+        : await this.readClaudeSession(stored, watch);
+      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt,
+        !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
       if (this.subscriptionPolls.get(id) === watch && watch.last !== key) {
         watch.last = key;
         this.publish(id, { type: 'state', session: view });
@@ -2307,6 +2510,7 @@ export class SessionManager {
 
   private async uploadImageLocal(id: string, content: Uint8Array, extension: string): Promise<string> {
     const session = this.lookup(id);
+    if (this.registeredHostSession(session)) throw new HttpError(400, 'WSL 会话暂仅支持文字');
     if (session.projectId && this.projects.get(session.projectId).status === 'archived') throw new HttpError(409, '项目已归档，请先恢复项目');
     const release = this.projects.acquire(session.projectId);
     const uploads = this.uploads.get(id) ?? new Set<Promise<string>>();
@@ -2368,6 +2572,19 @@ export class SessionManager {
 
   async startTurn(id: string, prompt: string, images: string[] = [], clientRequestId?: string): Promise<string> {
     const metadata = await this.readMetadata(id);
+    if (this.registeredHostSession(metadata)) {
+      if (images.length) throw new HttpError(400, 'WSL 会话暂仅支持文字');
+      return this.withRegisteredHostSession(metadata, async session => {
+        const result = await this.requireRegisteredHost().submit(session, prompt, clientRequestId ?? randomUUID(), await this.hostClaudeSelection(session));
+        const previous = await this.state.getSession(session.id);
+        if (previous) this.savedSessions.set(session.id, previous);
+        session.threadId = result.nativeId ?? previous?.threadId ?? session.threadId;
+        session.updatedAt = new Date().toISOString();
+        if (session.title === '新任务') session.title = prompt.slice(0, 50);
+        await this.save(session).catch(() => { void this.logger?.write({ event: 'session.host_metadata_save_failed', sessionId: id }); });
+        return result.turnId;
+      });
+    }
     if (metadata.agentKind === 'claude-code') return this.claudeControl(metadata, async (client, session, box) => {
       const selected = await this.boundClaudeModel(session);
       if (!session.threadId) {
@@ -2502,6 +2719,7 @@ export class SessionManager {
 
   async stop(id: string) {
     const session = await this.readMetadata(id);
+    if (this.registeredHostSession(session)) return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().stop(current, randomUUID()));
     if (session.agentKind === 'claude-code') return this.claudeControl(session, (client, current, box) => client.stop(box, current.id));
     if (this.isNativeSession(session)) {
       const page = await this.sandbox!.history(structuredClone(session), { limit: 1 });

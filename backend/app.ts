@@ -1,4 +1,5 @@
 import { installProjectDefectRoutes, type ProjectDefects } from './projects/defects.js';
+import { registeredHostModel, registeredHostSettings } from './host-runtimes/execution.js';
 import type { AgentProfiles } from './shared-files/agent-profiles.js';
 import { installAgentRoutes, profileFiles } from './shared-files/agent-routes.js';
 import { installApiResourceRoutes } from './resource-proxy/routes.js';
@@ -17,6 +18,9 @@ import type { ImageCatalog } from './images/service.js';
 import { traceHttpRequest } from './infra/diagnostics/tracing.js';
 import { pageLoadReportSchema, recordPageLoad, type PageLoadLogWriter } from './infra/diagnostics/page-load.js';
 import { Hono } from 'hono';
+import type { HostGateway } from './host-runtimes/gateway.js';
+import { installHostRuntimeRoutes } from './host-runtimes/routes.js';
+import { ConnectorError } from './host-runtimes/store.js';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { AppConfig } from '../protocol/types.js';
@@ -47,7 +51,7 @@ import type { AgentBuilder } from './agent-builder/service.js';
 import { installAgentBuilderRoutes } from './agent-builder/routes.js';
 import { installSkillRoutes, skillZipUploadBodyLimit, skillZipUploadPath } from './skills/routes.js';
 
-export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
+export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions & { hostGateway?: HostGateway }, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
   agentBuilder?: AgentBuilder) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
@@ -56,12 +60,13 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   app.use('/api/*', traceHttpRequest);
   if (operatorAccess) installOperatorAccess(app, {
     ...operatorAccess,
+    hostConnectorEnabled: Boolean(operatorAccess.hostGateway),
     serviceProxy: (projectId, port, path, request) =>
       proxyProjectService(manager, projectId, port, path, request, '', true),
   });
   if (manager.sharedStateEnabled) app.use('/api/*', async (c, next) => {
     const pathname = new URL(c.req.url).pathname;
-    if (pathname.startsWith('/api/agent-builder/')) return next();
+    if (pathname.startsWith('/api/connector/') || pathname.startsWith('/api/runtimes') || pathname.startsWith('/api/agent-builder/')) return next();
     // These project-scoped routes refresh their own project from durable state.
     // Session reads and controls also load their own durable record.
     const projectScoped = c.req.method === 'GET' && /^\/api\/projects\/[^/]+$/.test(pathname)
@@ -102,6 +107,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     return regularBodyLimit(c, next);
   });
   app.onError((error, c) => {
+    if (error instanceof ConnectorError) return c.json({ code: error.code, error: error.message }, error.status as 400);
     const detail = providerError(error);
     if (detail) return c.json({ error: detail.message, code: detail.code, ...(detail.upstreamStatus ? { upstreamStatus: detail.upstreamStatus } : {}) }, detail.status as 400);
     if (error instanceof HttpError) return c.json({ error: error.message }, error.status as 400);
@@ -112,10 +118,19 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   });
 
   app.get('/api/config', async c => {
-    if (!models) return c.json(config);
     const projectId = c.req.query('projectId');
+    if (!models && !projectId) return c.json(config);
     const project = projectId ? manager.listProjects().find(item => item.id === projectId) : undefined;
     if (projectId && !project) throw new HttpError(404, '项目不存在');
+    if (project?.workspaceId) {
+      const engines = await manager.registeredHostEngines(project);
+      return c.json({ ...config, defaults: registeredHostSettings(config.defaults, project.workingDirectory),
+        claudeDefaults: registeredHostModel, capabilities: { ...config.capabilities, codex: engines.includes('codex'),
+          claudeCode: engines.includes('claude-code'), nativeWebSocket: false, sandboxPreviews: false } });
+    }
+    if (project?.hostExecution === 'unavailable') return c.json({ ...config, models: [], modelOptions: [], claudeModelOptions: [],
+      capabilities: { ...config.capabilities, codex: false, claudeCode: false, nativeWebSocket: false, sandboxPreviews: false } });
+    if (!models) return c.json(config);
     const catalog = agentModels && (!project || project.executionMode === 'sandbox')
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
     return c.json({ ...config, ...catalog, models: [...new Set(catalog.modelOptions.map(option => option.model))],
@@ -132,6 +147,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     recordPageLoad(runtimeLog, parsed.data, c.req.header('user-agent'));
     return c.body(null, 204);
   });
+  if (operatorAccess?.hostGateway) installHostRuntimeRoutes(app, operatorAccess.hostGateway, manager);
   if (apiResources) installApiResourceRoutes(app, apiResources);
   if (models) installModelRoutes(app, models);
   installMemoryRoutes(app, memory);
@@ -139,7 +155,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installReportRoutes(app, reports);
   installFileFavoriteRoutes(app, manager, fileFavorites);
   installProjectsRoutes(app, manager, operatorAccess?.previewSubdomains
-    ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents);
+    ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents, undefined, operatorAccess?.hostGateway?.store);
   if (projectDefects) installProjectDefectRoutes(app, projectDefects);
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);

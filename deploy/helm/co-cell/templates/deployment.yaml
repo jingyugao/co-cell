@@ -97,6 +97,8 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "3001"
+            - name: COCELL_HOST_GATEWAY_URL
+              value: {{ printf "http://%s:3001" (include "co-cell.hostGatewayName" .) | quote }}
             - name: NODE_ENV
               value: production
             - name: COCELL_MULTI_API

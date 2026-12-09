@@ -32,6 +32,24 @@ export function nativeTurnOptions(options, model = options.model) {
   };
 }
 
+export async function nativeModelList(client) {
+  const models = new Map();
+  let cursor;
+  for (let pageIndex = 0; pageIndex < 10; pageIndex++) {
+    const page = await client.request('model/list', { limit: 100, ...(cursor ? { cursor } : {}) });
+    if (!Array.isArray(page?.data)) throw new Error('Invalid Codex model list');
+    for (const entry of page.data) {
+      if (typeof entry?.model !== 'string' || !entry.model.trim() || entry.model.length > 200 || entry.model.includes('\0') || entry.hidden) continue;
+      models.set(entry.model, { model: entry.model, isDefault: entry.isDefault === true });
+    }
+    const next = page.nextCursor;
+    if (!next) break;
+    if (typeof next !== 'string' || cursor === next) throw new Error('Invalid Codex model cursor');
+    cursor = next;
+  }
+  return [...models.values()];
+}
+
 async function sendInputRequest(client, method, params, hook, threadRequest, nativeTurnId) {
   if (hook) await hook({ phase: 'sending', method, params: structuredClone(params), ...(threadRequest ? { threadRequest: structuredClone(threadRequest) } : {}) });
   let response;

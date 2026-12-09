@@ -1,0 +1,293 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { access, link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import type { z } from 'zod';
+import { connectorExecution, type executionWorkspace, type HostExecutionOperation } from '../protocol/runtime-connector.ts';
+import { startClaudeAcpHost } from '../deploy/box-wrap/acp/server.mjs';
+import { ConnectorCodex } from './connector-codex.ts';
+
+type Workspace = z.infer<typeof executionWorkspace>;
+type Kind = HostExecutionOperation['agentKind'];
+type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
+type ErrorData = { status: number; code: string; message: string };
+type NativeBinding = { projectId: string; sessionId: string; kind: Kind; nativeId: string; requestId?: string; title?: string };
+type OperationRecord = { digest: string; value?: unknown; error?: ErrorData };
+
+export class HostOperationError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) { super(message); this.status = status; this.code = code; }
+}
+
+const unknown = () => new HostOperationError(502, 'RESULT_UNKNOWN', '原生操作结果未知，请检查会话历史');
+const conflict = () => new HostOperationError(409, 'BINDING_CONFLICT', '原生会话已有其他可写绑定');
+const unavailable = () => new HostOperationError(409, 'ENGINE_UNAVAILABLE', 'Host 未安装此原生执行引擎');
+
+export function visibleHostError(error: unknown): ErrorData {
+  if (error instanceof HostOperationError) return { status: error.status, code: error.code, message: error.message };
+  const details = error as { status?: number; code?: string } | undefined;
+  switch (details?.code) {
+    case 'WORKSPACE_DENIED': return { status: 403, code: details.code, message: '原生会话不属于已登记工作目录' };
+    case 'SESSION_ACTIVE': return { status: 409, code: details.code, message: '原生会话仍被占用，请结束原 CLI 写入后重试' };
+    case 'ACTIVITY_UNKNOWN': return { status: 409, code: details.code, message: '无法确认原生会话已空闲' };
+    case 'NATIVE_NOT_FOUND': return { status: 404, code: details.code, message: '原生会话不存在或无法读取' };
+    case 'MODEL_UNAVAILABLE': return { status: 409, code: details.code, message: '当前 Codex 运行时不再提供所选模型，请重新选择' };
+    default: return { status: 502, code: 'RESULT_UNKNOWN', message: '原生操作结果未知，请检查会话历史' };
+  }
+}
+
+async function executable(command: string) {
+  const paths = isAbsolute(command) ? [command] : [...(process.env.PATH ?? '').split(delimiter), join(homedir(), '.local', 'bin')]
+    .filter(isAbsolute).map(directory => join(directory, command));
+  for (const file of paths) if (await access(file, constants.X_OK).then(() => true, () => false)) return file;
+}
+
+async function readRecord<T>(file: string): Promise<T | undefined> {
+  try { return JSON.parse(await readFile(file, 'utf8')) as T; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw unknown();
+  }
+}
+
+async function syncDirectory(directory: string) {
+  const handle = await open(directory, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function publish(file: string, value: unknown, exclusive = false) {
+  const temp = file + '.' + randomUUID();
+  const handle = await open(temp, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
+    finally { await handle.close(); }
+    if (exclusive) await link(temp, file);
+    else await rename(temp, file);
+    await syncDirectory(dirname(file));
+  } finally { await unlink(temp).catch(() => {}); }
+}
+
+export class ConnectorExecution {
+  static async create(directory: string) {
+    const [codex, acp, claude] = await Promise.all([executable('codex'),
+      executable(process.env.COCELL_CLAUDE_ACP_COMMAND || 'claude-agent-acp'), executable('claude')]);
+    const bindings = join(directory, 'bindings');
+    await mkdir(bindings, { recursive: true, mode: 0o700 });
+    return new ConnectorExecution(directory, codex, acp, claude);
+  }
+
+  private codex?: Promise<ConnectorCodex>;
+  private readonly claudeHosts = new Map<string, Promise<LocalClaude>>();
+  private readonly writing = new Set<string>();
+  private readonly directory: string;
+  private readonly codexCommand?: string;
+  private readonly acpCommand?: string;
+  private readonly claudeCommand?: string;
+  readonly engines: Kind[];
+
+  private constructor(directory: string, codexCommand?: string, acpCommand?: string, claudeCommand?: string) {
+    this.directory = directory;
+    this.codexCommand = codexCommand;
+    this.acpCommand = acpCommand;
+    this.claudeCommand = claudeCommand;
+    this.engines = [...(codexCommand ? ['codex' as const] : []), ...(acpCommand && claudeCommand ? ['claude-code' as const] : [])];
+  }
+
+  private codexClient() {
+    if (!this.codexCommand) throw unavailable();
+    if (!this.codex) this.codex = ConnectorCodex.start(this.codexCommand).catch(error => { this.codex = undefined; throw error; });
+    return this.codex;
+  }
+
+  private claudeHost(workspace: Workspace) {
+    if (!this.acpCommand || !this.claudeCommand) throw unavailable();
+    const key = workspace.workspaceId + '-' + workspace.projectId;
+    const existing = this.claudeHosts.get(key);
+    if (existing) return existing;
+    const token = randomBytes(32).toString('base64url');
+    const started = startClaudeAcpHost({ directory: join(this.directory, key, 'claude'), workspace: workspace.path,
+      host: '127.0.0.1', port: 0, command: this.acpCommand, claude: this.claudeCommand, localToken: token })
+      .then(runtime => ({ ...runtime, token })).catch(error => { this.claudeHosts.delete(key); throw error; });
+    this.claudeHosts.set(key, started);
+    return started;
+  }
+
+  private async claudeCall(workspace: Workspace, route: string, signal: AbortSignal, body?: object, beforeDispatch?: () => void) {
+    const host = await this.claudeHost(workspace);
+    signal.throwIfAborted();
+    beforeDispatch?.();
+    const response = await fetch(`http://127.0.0.1:${host.port}${route}`, { signal, redirect: 'error',
+      headers: { authorization: 'Bearer ' + host.token, 'content-type': 'application/json' },
+      ...(body && { method: 'POST', body: JSON.stringify(body) }) });
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (reader) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > connectorExecution.maxBytes) throw new HostOperationError(413, 'RESPONSE_TOO_LARGE', '原生历史响应超过限制');
+        chunks.push(value);
+      }
+    } finally { await reader?.cancel().catch(() => {}); }
+    const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (response.ok) return result;
+    if (response.status === 404) throw new HostOperationError(404, 'NATIVE_NOT_FOUND', 'Claude 原生会话或请求不存在');
+    if (response.status === 409) {
+      if (['SESSION_ACTIVE', 'ACTIVITY_UNKNOWN', 'BINDING_CONFLICT'].includes(result?.code))
+        throw new HostOperationError(409, result.code, typeof result.error === 'string' ? result.error.slice(0, 320) : 'Claude 会话当前不可导入');
+      throw new HostOperationError(409, 'CLAUDE_REQUEST_CONFLICT', typeof result.error === 'string' ? result.error.slice(0, 320) : 'Claude 请求当前不可执行');
+    }
+    if (response.status === 400 || response.status === 403 || response.status === 422)
+      throw new HostOperationError(response.status, 'CLAUDE_REQUEST_REJECTED', 'Claude 拒绝本次操作');
+    throw unknown();
+  }
+
+  private async operation<T>(directory: string, key: string, payload: unknown, signal: AbortSignal,
+    run: (beforeDispatch: () => void) => Promise<T>): Promise<T> {
+    const file = join(directory, key + '.json');
+    const digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    try { await publish(file, { digest }, true); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const saved = await readRecord<OperationRecord>(file);
+      if (!saved) throw unknown();
+      if (saved.digest !== digest) throw new HostOperationError(409, 'REQUEST_CONFLICT', '请求标识已用于不同操作');
+      if (saved.error) throw new HostOperationError(saved.error.status, saved.error.code, saved.error.message);
+      if (saved.value !== undefined) return saved.value as T;
+      throw unknown();
+    }
+    let dispatched = false, value: T;
+    const beforeDispatch = () => { signal.throwIfAborted(); dispatched = true; };
+    try { value = await run(beforeDispatch); }
+    catch (error) {
+      const visible = visibleHostError(error);
+      // Keep ambiguous writes reserved, including an unknown nested thread creation.
+      if (dispatched || error instanceof HostOperationError && error.code === 'RESULT_UNKNOWN') {
+        await publish(file, { digest, error: visible });
+      } else {
+        await unlink(file);
+        await syncDirectory(directory);
+        if (visible.code === 'RESULT_UNKNOWN') throw new HostOperationError(503, 'NATIVE_UNAVAILABLE', '原生操作尚未发送，请重试');
+      }
+      throw new HostOperationError(visible.status, visible.code, visible.message);
+    }
+    await publish(file, { digest, value });
+    return value;
+  }
+
+  private async bind(directory: string, binding: NativeBinding) {
+    const native = this.bindingFile(binding.kind, binding.nativeId);
+    try { await publish(native, binding, true); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const previous = await readRecord<NativeBinding>(native);
+      if (previous?.sessionId !== binding.sessionId || previous.projectId !== binding.projectId || previous.requestId !== binding.requestId) throw conflict();
+    }
+    await publish(join(directory, 'binding.json'), binding);
+  }
+
+  private bindingFile(kind: Kind, nativeId: string) {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(nativeId)) throw conflict();
+    return join(this.directory, 'bindings', `${kind}-${nativeId.toLowerCase()}.json`);
+  }
+
+  async execute(workspace: Workspace, operation: HostExecutionOperation, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const kind = operation.agentKind;
+    if (!this.engines.includes(kind)) throw unavailable();
+    if (operation.action === 'claude-defaults') return this.claudeCall(workspace, '/model-defaults', signal);
+    if (operation.action === 'codex-models') return (await this.codexClient()).models();
+    if (operation.action === 'discover') {
+      if (kind === 'codex') return (await this.codexClient()).discover(workspace.path, operation.cursor);
+      return this.claudeCall(workspace, '/conversations/list', signal, { cursor: operation.cursor });
+    }
+    const directory = join(this.directory, workspace.workspaceId + '-' + workspace.projectId, kind, operation.sessionId);
+    const path = '/sessions/' + operation.sessionId;
+    const readBinding = async () => {
+      const value = await readRecord<NativeBinding>(join(directory, 'binding.json'));
+      if (value && (value.sessionId !== operation.sessionId || value.projectId !== workspace.projectId || value.kind !== kind)) throw conflict();
+      return value;
+    };
+    if (operation.action === 'history') {
+      const binding = await readBinding();
+      if (kind === 'codex') {
+        if (!binding) return { nativeId: null, turns: [], nextCursor: null };
+        return { nativeId: binding.nativeId,
+          ...await (await this.codexClient()).history(workspace.path, binding.nativeId, operation.cursor, operation.limit) };
+      }
+      try {
+        const snapshot = await this.claudeCall(workspace, path, signal);
+        if (binding && binding.nativeId !== snapshot.threadId) throw conflict();
+        if (snapshot.threadId && !binding) {
+          await mkdir(directory, { recursive: true, mode: 0o700 });
+          await this.bind(directory, { projectId: workspace.projectId, sessionId: operation.sessionId, kind, nativeId: snapshot.threadId });
+        }
+        return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: null };
+      } catch (error) {
+        if (!binding && error instanceof HostOperationError && error.code === 'NATIVE_NOT_FOUND') return { nativeId: null, turns: [], nextCursor: null };
+        throw error;
+      }
+    }
+    const key = workspace.projectId + ':' + operation.sessionId;
+    if (this.writing.has(key)) throw new HostOperationError(409, 'SESSION_BUSY', '会话已有操作正在确认');
+    this.writing.add(key);
+    try {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const binding = await readBinding();
+      signal.throwIfAborted();
+      if (operation.action === 'import') {
+        const { sourceNativeId, sessionId, requestId } = operation;
+        if (binding) {
+          if (binding.nativeId !== sourceNativeId || binding.requestId !== requestId) throw conflict();
+          return { nativeId: binding.nativeId, title: binding.title };
+        }
+        const claim = await readRecord<NativeBinding>(this.bindingFile(kind, sourceNativeId));
+        if (claim && (claim.sessionId !== sessionId || claim.projectId !== workspace.projectId || claim.requestId !== requestId)) throw conflict();
+        // The ACP import writes its own CoCell binding after a read-only transcript
+        // check. Reconciliation may re-read that binding after an interrupted reply.
+        const result = kind === 'codex'
+          ? await (await this.codexClient()).validateImport(workspace.path, sourceNativeId)
+          : await this.claudeCall(workspace, path + '/import', signal, { sourceNativeId });
+        if ('nativeId' in result && result.nativeId !== undefined && result.nativeId !== sourceNativeId) throw conflict();
+        await this.bind(directory, { projectId: workspace.projectId, sessionId, kind,
+          nativeId: sourceNativeId, requestId, title: result.title });
+        return { nativeId: sourceNativeId, title: result.title };
+      }
+      const { claudeConfig, ...receipt } = { claudeConfig: undefined, ...operation };
+      return await this.operation(directory, operation.requestId, receipt, signal, async beforeDispatch => {
+        signal.throwIfAborted();
+        if (kind === 'codex') {
+          const codex = await this.codexClient();
+          if (operation.action === 'submit') {
+            const nativeId = binding?.nativeId ?? await this.operation(directory, 'create', kind, signal, async beforeCreate => {
+              const id = await codex.create(workspace.path, beforeCreate);
+              await this.bind(directory, { projectId: workspace.projectId, sessionId: operation.sessionId, kind, nativeId: id });
+              return id;
+            });
+            signal.throwIfAborted();
+            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, operation.codexModel, beforeDispatch) };
+          }
+          if (!binding) return {};
+          if (operation.action === 'stop') await codex.stop(workspace.path, binding.nativeId, beforeDispatch);
+          else await codex.answer(workspace.path, binding.nativeId, operation.turnId, operation.inputId, operation.answers, beforeDispatch);
+          return {};
+        }
+        if (operation.action === 'submit') {
+          return this.claudeCall(workspace, path + '/turns', signal, { cwd: workspace.path, id: operation.requestId,
+            prompt: operation.prompt, ...claudeConfig }, beforeDispatch);
+        }
+        if (operation.action === 'stop') return this.claudeCall(workspace, path + '/stop', signal, {}, beforeDispatch);
+        return this.claudeCall(workspace, path + '/answers', signal, { cwd: workspace.path,
+          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig }, beforeDispatch);
+      });
+    } finally { this.writing.delete(key); }
+  }
+
+  async close() {
+    await Promise.allSettled([this.codex?.then(codex => codex.close()), ...[...this.claudeHosts.values()].map(host => host.then(value => value.close()))]);
+  }
+}

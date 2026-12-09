@@ -178,7 +178,12 @@ export interface ProjectSandboxBackup {
   updatedAt: string;
 }
 
+export type ProjectRuntimeType = 'wsl' | 'cellbox' | 'local';
+
 export interface Project {
+  /** A Host workspace registered by a Connector. */
+  workspaceId?: string;
+  runtimeId?: string;
   /** Older project records use the default Agent. */
   agentProfileId?: string;
   id: string;
@@ -190,6 +195,8 @@ export interface Project {
   requirementUrl: string | null;
   /** Current status of the linked Feishu (Meegle) work item, when available. */
   requirementStatus?: string | null;
+  /** Legacy records derive this from their workspace binding and execution mode. */
+  runtimeType?: ProjectRuntimeType;
   executionMode: 'sandbox' | 'local';
   workingDirectory: string;
   /** `archivedAt` is retained for legacy records and archive grouping. */
@@ -253,6 +260,9 @@ export type AgentInstallationSummary = { agentId: string; revision: string };
  * 201, other operations return 200 with a terminal result, or a request error.
  * Running operations may still be observed through read-only queries after a disconnect. */
 export interface ProjectSummary extends Project { sessionCount: number; activeSessionId: string | null;
+  hostRuntime?: import('./runtime-connector.js').HostRuntimeSummary;
+  workspaceBindingStatus?: import('./runtime-connector.js').WorkspaceBindingStatus;
+  hostExecution?: 'connector' | 'unavailable';
   backupPolicy?: import('./remote-archive-types.js').VolumeBackupPolicy;
   backupPolicyError?: string;
   /** Cellbox archive versions, newest first. */

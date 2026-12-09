@@ -10,8 +10,8 @@ import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { mergeRecord } from '../infra/storage/record-merge.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 
-export type ProjectInput = { agentProfileId?: string; name?: string; requirementUrl?: string | null; type?: ProjectType; imageSelection?: ProjectImageSelection };
-export type ProjectUpdate = Partial<Omit<ProjectInput, 'imageSelection'>> & { status?: ProjectStatus };
+export type ProjectInput = { agentProfileId?: string; name?: string; requirementUrl?: string | null; type?: ProjectType; imageSelection?: ProjectImageSelection; runtimeType?: 'cellbox' };
+export type ProjectUpdate = Partial<Omit<ProjectInput, 'imageSelection' | 'runtimeType'>> & { status?: ProjectStatus };
 
 /** Owns project records and guards operations against concurrent deletion. */
 export class ProjectService {
@@ -71,8 +71,8 @@ export class ProjectService {
   }
 
   /** Refresh one shared project without scanning the project table. */
-  async refreshOne(id: string) {
-    if (!this.shared) return;
+  async refreshOne(id: string, force = false) {
+    if (!this.shared && !force) return;
     const baseline = this.saved.get(id);
     const snapshot = await this.state.getProject(id);
     await this.writer.run(id, async () => {
@@ -96,9 +96,10 @@ export class ProjectService {
   }
   find(id: string): Project | undefined { return structuredClone(this.records.get(id)); }
   isDeleting(id: string): boolean { return this.deleting.has(id) || this.records.get(id)?.status === 'deleting'; }
-  assertAvailable(id: string): void {
+  assertAvailable(id: string, hostSession = false): void {
     const project = this.get(id);
     if (project.removedAt) throw new HttpError(404, '项目不存在');
+    if (project.workspaceId && !hostSession) throw new HttpError(403, '此操作不适用于已登记的 Host 工作区');
     if (this.isDeleting(id)) throw new HttpError(409, '项目正在删除，请完成或重试删除');
   }
   activeSessionId(id: string): string | null { return this.activeSessions.get(id)?.values().next().value ?? null; }
@@ -117,8 +118,8 @@ export class ProjectService {
     this.records.set(project.id, structuredClone(project));
   }
 
-  acquire(id?: string): () => void {
-    if (id) this.assertAvailable(id);
+  acquire(id?: string, hostSession = false): () => void {
+    if (id) this.assertAvailable(id, hostSession);
     return () => {};
   }
 
@@ -313,6 +314,8 @@ export class ProjectService {
   }
 
   async create(input: ProjectInput, settings: Settings): Promise<Project> {
+    if (input.runtimeType === 'cellbox' && settings.executionMode !== 'sandbox')
+      throw new HttpError(400, 'Cellbox 项目需要 Sandbox 执行环境');
     // A bound project's name is authoritative requirement metadata, fetched before any state is saved.
     const type = input.type ?? (input.requirementUrl ? 2 : 1);
     const requirementUrl = input.requirementUrl?.trim() || null;

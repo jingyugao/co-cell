@@ -6,6 +6,10 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "co-cell.hostGatewayName" -}}
+{{- printf "%s-host-gateway" (include "co-cell.fullname" . | trunc 50 | trimSuffix "-") -}}
+{{- end -}}
+
 {{- define "co-cell.labels" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}

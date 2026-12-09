@@ -7,10 +7,11 @@
     "jsx": "react-jsx",
     "strict": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["fe", "backend", "protocol", "util", "packages/sandbox/src", "vite.config.ts"]
+  "include": ["fe", "backend", "protocol", "util", "packages/sandbox/src", "scripts/cocell.ts", "vite.config.ts"]
 }

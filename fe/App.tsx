@@ -25,12 +25,13 @@ import ConversationHistory from './features/chat/ConversationHistory';
 import type { FileSelection } from './features/chat/Markdown';
 import { SubagentHistoryButton, useSubagentConversations } from './features/chat/SubagentConversations';
 import SettingsModal from './features/chat/SettingsModal';
+import NativeConversationImport from './features/chat/NativeConversationImport';
 import { effectiveSettings } from './features/chat/settings';
 import SandboxManager from './features/sandboxes/SandboxManager';
 import ProjectsPage from './features/projects/ProjectsPage';
 import ResumeTimeline from './features/projects/ResumeTimeline';
 import ProjectPicker from './features/projects/ProjectPicker';
-import { canAutoResumeProject, canEnterProject, isProjectSandboxReady } from '../util/project-sandbox';
+import { canAutoResumeProject, canEnterProject, isCellboxProject, isProjectSandboxReady, isWslExecutionUnavailable } from '../util/project-sandbox';
 import { projectSandboxActions } from '../util/project-sandbox-actions';
 import AgentManagement from './features/shared-files/AgentManagement';
 import SkillsPage from './features/skills/SkillsPage';
@@ -54,10 +55,10 @@ const archivedAt = (value: ArchivableSession) => value.archivedAt || '';
 const dateTime = (value: string) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '—';
 const turnPrompt = (session: Session | null) => session?.turns.at(-1)?.prompt || '继续';
 
-async function submitClaudeTurn(sessionId: string, prompt: string, images: string[]) {
+async function submitIdentifiedTurn(sessionId: string, prompt: string, images: string[], agentKind: AgentKind) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({ prompt, images })));
   const fingerprint = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
-  const storageKey = `cocell-claude-submissions:${sessionId}`;
+  const storageKey = agentKind === 'claude-code' ? `cocell-claude-submissions:${sessionId}` : `cocell-host-submissions:${sessionId}`;
   let pending: Record<string, string> = {};
   try { pending = JSON.parse(sessionStorage.getItem(storageKey) || '{}'); } catch { /* A fresh ID remains safe. */ }
   const clientRequestId = pending[fingerprint] || crypto.randomUUID();
@@ -206,6 +207,7 @@ export default function App() {
   const bootstrapProject = useRef<ProjectSummary | null>(null);
   const [sidebar, setSidebar] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [nativeImportOpen, setNativeImportOpen] = useState(false);
   const [openFile, setOpenFile] = useState<ProjectFileSelection | null>(null);
   const [sessionMenuOpen, setSessionMenuOpen] = useState<string | null>(null);
   const [conversationScope, setConversationScope] = useState<'recent' | 'project'>('recent');
@@ -243,19 +245,21 @@ export default function App() {
     return projects;
   }, [refreshSessions, refreshProjects]);
   const project = projects.find(item => item.id === selectedProject) ?? null;
+  const wslExecutionUnavailable = project ? isWslExecutionUnavailable(project) : false;
+  const hostProject = project?.hostExecution === 'connector';
   const modelBoxId = project?.sandbox?.creation ? undefined : project?.sandbox?.id;
   const modelScope = project ? JSON.stringify([project.id, modelBoxId ?? project.agentProfileId]) : '';
   const modelProjectId = project?.id;
   const config = modelScope && projectConfig?.scope === modelScope ? projectConfig.config : baseConfig;
   const modelConfigPending = Boolean(modelScope && projectConfig?.scope !== modelScope);
   useEffect(() => {
-    if (!modelProjectId || page !== 'chat') return;
+    if (!modelProjectId || page !== 'chat' || wslExecutionUnavailable) return;
     const controller = new AbortController();
     void api<AppConfig>(`/api/config?projectId=${encodeURIComponent(modelProjectId)}`, { signal: controller.signal })
       .then(config => { if (!controller.signal.aborted) setProjectConfig({ scope: modelScope, config }); })
       .catch(error => { if (!controller.signal.aborted) setError(message(error)); });
     return () => controller.abort();
-  }, [modelProjectId, modelScope, page]);
+  }, [modelProjectId, modelScope, page, wslExecutionUnavailable]);
 
   const selectedSummary = sessions.find(item => item.id === selected);
   const [defectSource, setDefectSource] = useState<{ sessionId: string; reference: DefectReference } | null>(null);
@@ -270,7 +274,7 @@ export default function App() {
     return () => controller.abort();
   }, [defectProjectId, page, selected]);
   const defectReference = defectSource?.sessionId === selected ? defectSource?.reference : undefined;
-  const projectReadOnly = Boolean(project && !canEnterProject(project));
+  const projectReadOnly = wslExecutionUnavailable || Boolean(project && !canEnterProject(project));
   const projectDeleting = project?.status === 'deleting';
   const entryProjectId = !loading && page === 'chat' && project && canEnterProject(project) ? project.id : null;
   const entry = useProjectEntry(entryProjectId, entryProjectId ?? '', enterProject, bootstrapProject.current);
@@ -309,6 +313,7 @@ export default function App() {
   const nativeHistoryManaged = nativeConnectEnabled && historyReady;
   const { session, setSession, connected: streamConnected, loadOlder, loadingOlder, loadingHistory } = useSessionStream({
     selected, enabled: !loading, historyReady, native: nativeEnabled, nativeHistoryManaged,
+    hostCodex: Boolean(hostProject && agentKind === 'codex'),
     onState: async () => { await refreshWorkspace(); }, onError: setError,
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
@@ -389,7 +394,7 @@ export default function App() {
   }, [loading, selected, session?.id, loadingHistory, historyReady, nativeHistoryManaged, nativeConnectEnabled, native.connected, conversationTurns.length]);
   const archivedSession = Boolean((session ?? selectedSummary)?.archivedAt);
   const sandbox = settings?.executionMode === 'sandbox';
-  const localReadOnly = Boolean(config?.sandbox?.enabled && settings && !sandbox);
+  const localReadOnly = Boolean(config?.sandbox?.enabled && settings && !sandbox && !hostProject);
   function applySelection(target: Selection) {
     if (target.sessionId !== activeId.current || target.projectId !== activeProjectId.current) {
       setSession(null); setDraftSettings(null); setClaudeDraftModel(null); setClaudeDraftEffort('default'); setAttachments([]); setOpenFile(null);
@@ -609,7 +614,11 @@ export default function App() {
     if (projectReadOnly) throw new Error('项目当前只读，不能创建会话。');
     if (modelConfigPending) throw new Error('项目 Agent 配置尚未加载');
     if (!codexAvailable && !claudeAvailable) throw new Error('请先为项目 Agent 配置执行引擎');
-    const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ projectId: project.id, agentKind, settings }) });
+    const createKey = `cocell-host-session-create:${project.id}:${agentKind}`;
+    const clientRequestId = project.hostExecution === 'connector' ? sessionStorage.getItem(createKey) || crypto.randomUUID() : undefined;
+    if (clientRequestId) sessionStorage.setItem(createKey, clientRequestId);
+    const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ projectId: project.id, agentKind, settings, ...(clientRequestId && { clientRequestId }) }) });
+    if (clientRequestId) sessionStorage.removeItem(createKey);
     if (selectionCurrent()) {
       moveToSession(created.id);
       navigate(currentPage.current, { sessionId: created.id, projectId: project.id }, true); setSession(created);
@@ -629,7 +638,7 @@ export default function App() {
         await native.waitUntilConnected(target.id);
         if (!selectionCurrent(target.id)) return;
         await native.send(submittedPrompt, submittedImages);
-      } else if (target.agentKind === 'claude-code') await submitClaudeTurn(target.id, submittedPrompt, submittedImages);
+      } else if (target.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(target.id, submittedPrompt, submittedImages, target.agentKind ?? 'codex');
       else await api(`/api/sessions/${target.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt: submittedPrompt, images: submittedImages }) });
       setSessionDraft(target.id, '');
       if (selectionCurrent(target.id)) { setAttachments([]); followOutput.current = true; }
@@ -666,7 +675,7 @@ export default function App() {
         await native.waitUntilConnected(session.id);
         if (selectionCurrent()) await native.send(prompt, []);
       }
-      else if (session.agentKind === 'claude-code') await submitClaudeTurn(session.id, prompt, []);
+      else if (session.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(session.id, prompt, [], session.agentKind ?? 'codex');
       else await api(`/api/sessions/${session.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt, images: [] }) });
       await refreshWorkspace();
     }
@@ -693,7 +702,7 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function upload(files: FileList | null) {
-    if (!files?.length || archivedSession || projectReadOnly) return;
+    if (!files?.length || archivedSession || projectReadOnly || hostProject) return;
     if (files.length + attachments.length > 5) { setError('每条消息最多添加 5 张图片。'); return; }
     if (Array.from(files).some(file => file.size === 0 || file.size > 10 * 1024 * 1024)) { setError('图片大小须在 1 字节到 10 MB 之间。'); return; }
     setBusy(true); setError('');
@@ -748,13 +757,13 @@ export default function App() {
     ...baseSuggestions.slice(1),
   ] : baseSuggestions;
 
-  if (watchMode && page === 'chat') return <WatchView session={session} onSessionUpdate={setSession} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} projectName={project ? projectDisplayName(project) : undefined} busy={busy} readOnly={projectReadOnly} allowStopWhileReadOnly={projectDeleting} onStop={() => void stop()} onRetry={() => void watchContinue(turnPrompt(session))} onOpenPhone={() => { const url = routeUrl('chat', { sessionId: selected, projectId: selectedProject }); window.location.assign(url); }} />;
+  if (watchMode && page === 'chat' && !wslExecutionUnavailable) return <WatchView session={session} onSessionUpdate={setSession} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} projectName={project ? projectDisplayName(project) : undefined} busy={busy} readOnly={projectReadOnly} allowStopWhileReadOnly={projectDeleting} onStop={() => void stop()} onRetry={() => void watchContinue(turnPrompt(session))} onOpenPhone={() => { const url = routeUrl('chat', { sessionId: selected, projectId: selectedProject }); window.location.assign(url); }} />;
   return <div className={`app-shell${page === 'chat' ? ' chat-shell' : ''}`} ref={shell}>
     {sidebar && <button className="sidebar-backdrop" aria-label="关闭导航" onClick={() => setSidebar(false)} />}
     <aside className={`sidebar ${sidebar ? 'open' : ''}`}>
       <div className="brand"><Mark small /><strong>CoCell</strong><span className="demo-tag">WEB</span><button className="icon-button mobile-only" onClick={() => setSidebar(false)} aria-label="关闭导航"><Icon name="close" /></button></div>
       <div className="workspace-switcher" role="tablist" aria-label="工作区域"><button role="tab" aria-selected={!systemManagement} className={!systemManagement ? 'selected' : ''} onClick={() => navigate('chat')}>工作台</button><button role="tab" aria-selected={systemManagement} className={systemManagement ? 'selected' : ''} onClick={() => navigate('sandboxes')}>系统管理</button></div>
-      {!systemManagement ? <><button className="new-session" disabled={busy || projectDeleting} onClick={() => project ? selectSession(null) : navigate('projects')}><Icon name="plus" />新建会话<span>↗</span></button><div className="sidebar-label">当前项目</div><ProjectPicker projects={projects} selected={selectedProject} onSelect={openProject} /><button className={`sandbox-nav ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} onClick={() => navigate('projects')}><Icon name="folder" />项目管理</button><div className="conversation-tabs" role="tablist" aria-label="对话范围"><button role="tab" aria-selected={conversationScope === 'recent'} className={conversationScope === 'recent' ? 'selected' : ''} onClick={() => setConversationScope('recent')}>最近对话</button><button role="tab" aria-selected={conversationScope === 'project'} className={conversationScope === 'project' ? 'selected' : ''} onClick={() => setConversationScope('project')}>项目会话</button></div><ConversationList items={conversationScope === 'recent' ? recentSessions : activeSessions} archivedItems={conversationScope === 'project' ? archivedSessions : undefined} selected={selected} liveSession={liveListSession} projectName={conversationScope === 'recent' ? projectName : undefined} emptyMessage={conversationScope === 'recent' ? '还没有最近对话。' : project ? '此项目还没有会话。' : '请先选择项目。'} busy={busy || projectDeleting} menuOpen={sessionMenuOpen} onMenuOpen={setSessionMenuOpen} onSelect={selectSession} onArchive={id => void archiveSessionById(id)} /></> : <><div className="sidebar-label">系统管理</div><button className={`sandbox-nav ${page === 'sandboxes' ? 'active' : ''}`} aria-current={page === 'sandboxes' ? 'page' : undefined} onClick={() => navigate('sandboxes')}><Icon name="panel" />沙箱管理</button><button className={`sandbox-nav ${page === 'images' ? 'active' : ''}`} aria-current={page === 'images' ? 'page' : undefined} onClick={() => navigate('images')}><Icon name="branch" />镜像管理</button><button className={`sandbox-nav ${page === 'harness' ? 'active' : ''}`} aria-current={page === 'harness' ? 'page' : undefined} onClick={() => navigate('harness')}><Icon name="code" />Harness 管理</button><button className={`sandbox-nav ${page === 'connections' ? 'active' : ''}`} aria-current={page === 'connections' ? 'page' : undefined} onClick={() => navigate('connections')}><Icon name="globe" />连接与凭据</button><button className={`sandbox-nav ${page === 'api-resources' ? 'active' : ''}`} aria-current={page === 'api-resources' ? 'page' : undefined} onClick={() => navigate('api-resources')}><Icon name="globe" />API 资源</button><button className={`sandbox-nav ${page === 'skills' ? 'active' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}><Icon name="folder" />Skill 管理</button><button className={`sandbox-nav ${page === 'files' ? 'active' : ''}`} aria-current={page === 'files' ? 'page' : undefined} onClick={() => navigate('files')}><Icon name="code" />Agent 管理</button><button className={`sandbox-nav ${page === 'favorites' ? 'active' : ''}`} aria-current={page === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="bookmark" />收藏文件</button><button className={`sandbox-nav ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => navigate('memory')}><Icon name="chat" />记忆</button><button className={`sandbox-nav ${page === 'knowledge' ? 'active' : ''}`} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => navigate('knowledge')}><Icon name="folder" />知识库</button><button className={`sandbox-nav ${page === 'reports' ? 'active' : ''}`} aria-current={page === 'reports' ? 'page' : undefined} onClick={() => { navigate('reports'); setSidebar(false); }}><Icon name="chat" />工作报告</button></>}
+      {!systemManagement ? <><button className="new-session" disabled={busy || projectDeleting || wslExecutionUnavailable} onClick={() => project ? selectSession(null) : navigate('projects')}><Icon name="plus" />新建会话<span>↗</span></button><div className="sidebar-label">当前项目</div><ProjectPicker projects={projects} selected={selectedProject} onSelect={openProject} /><button className={`sandbox-nav ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} onClick={() => navigate('projects')}><Icon name="folder" />项目管理</button><div className="conversation-tabs" role="tablist" aria-label="对话范围"><button role="tab" aria-selected={conversationScope === 'recent'} className={conversationScope === 'recent' ? 'selected' : ''} onClick={() => setConversationScope('recent')}>最近对话</button><button role="tab" aria-selected={conversationScope === 'project'} className={conversationScope === 'project' ? 'selected' : ''} onClick={() => setConversationScope('project')}>项目会话</button></div><ConversationList items={conversationScope === 'recent' ? recentSessions : activeSessions} archivedItems={conversationScope === 'project' ? archivedSessions : undefined} selected={selected} liveSession={liveListSession} projectName={conversationScope === 'recent' ? projectName : undefined} emptyMessage={conversationScope === 'recent' ? '还没有最近对话。' : project ? '此项目还没有会话。' : '请先选择项目。'} busy={busy || projectDeleting} menuOpen={sessionMenuOpen} onMenuOpen={setSessionMenuOpen} onSelect={selectSession} onArchive={id => void archiveSessionById(id)} /></> : <><div className="sidebar-label">系统管理</div><button className={`sandbox-nav ${page === 'sandboxes' ? 'active' : ''}`} aria-current={page === 'sandboxes' ? 'page' : undefined} onClick={() => navigate('sandboxes')}><Icon name="panel" />沙箱管理</button><button className={`sandbox-nav ${page === 'images' ? 'active' : ''}`} aria-current={page === 'images' ? 'page' : undefined} onClick={() => navigate('images')}><Icon name="branch" />镜像管理</button><button className={`sandbox-nav ${page === 'harness' ? 'active' : ''}`} aria-current={page === 'harness' ? 'page' : undefined} onClick={() => navigate('harness')}><Icon name="code" />Harness 管理</button><button className={`sandbox-nav ${page === 'connections' ? 'active' : ''}`} aria-current={page === 'connections' ? 'page' : undefined} onClick={() => navigate('connections')}><Icon name="globe" />连接与凭据</button><button className={`sandbox-nav ${page === 'api-resources' ? 'active' : ''}`} aria-current={page === 'api-resources' ? 'page' : undefined} onClick={() => navigate('api-resources')}><Icon name="globe" />API 资源</button><button className={`sandbox-nav ${page === 'skills' ? 'active' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}><Icon name="folder" />Skill 管理</button><button className={`sandbox-nav ${page === 'files' ? 'active' : ''}`} aria-current={page === 'files' ? 'page' : undefined} onClick={() => navigate('files')}><Icon name="code" />Agent 管理</button><button className={`sandbox-nav ${page === 'favorites' ? 'active' : ''}`} aria-current={page === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="bookmark" />收藏文件</button><button className={`sandbox-nav ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => navigate('memory')}><Icon name="chat" />记忆</button><button className={`sandbox-nav ${page === 'knowledge' ? 'active' : ''}`} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => navigate('knowledge')}><Icon name="folder" />知识库</button><button className={`sandbox-nav ${page === 'reports' ? 'active' : ''}`} aria-current={page === 'reports' ? 'page' : undefined} onClick={() => { navigate('reports'); setSidebar(false); }}><Icon name="chat" />工作报告</button></>}
       <div className="sidebar-footer"><button type="button" onClick={() => {
         const unsaved = filesDirty.current || knowledgeDirty.current || connectionsDraft.current.dirty || attachments.length > 0;
         if (unsaved && !window.confirm('有未保存的修改或已添加的图片，刷新可能丢失这些内容。确定刷新页面？')) return;
@@ -775,7 +784,7 @@ export default function App() {
           history={subagentHistory} ready={!sandboxNotReady}
           projectId={session.settings.executionMode === 'sandbox' ? session.projectId : undefined}
           workingDirectory={session.settings.workingDirectory} onOpenFile={openConversationFile} />}
-        {defectProjectId && <button type="button" className="icon-button mobile-only" aria-label={defectReference ? '返回缺陷列表' : '缺陷列表'} onClick={() => openDefects(defectProjectId)}><Icon name="form" /></button>}{project?.executionMode === 'sandbox' && <button className='icon-button project-status-shortcut' aria-label='项目进展' title='打开 PROJECT_STATUS.md' disabled={projectDeleting} onClick={() => setOpenFile({ projectId: project.id, workingDirectory: project.workingDirectory, path: `${project.workingDirectory.replace(/\/+$/, '')}/PROJECT_STATUS.md` })}><Icon name='folder' size={16} /><span>项目进展</span></button>}<button className={`icon-button mobile-only ${conversationDetailsOpen ? 'pressed' : ''}`} aria-label='对话详情' aria-expanded={conversationDetailsOpen} aria-controls='conversation-details' onClick={() => setConversationDetailsOpen(!conversationDetailsOpen)}><Icon name='panel' /></button>{agentKind !== 'claude-code' && <button className={'icon-button ' + (showBilling ? 'pressed' : '')} aria-label='费用估算' aria-expanded={showBilling} disabled={!session} onClick={() => setShowBilling(!showBilling)}><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6'/></svg></button>}<div className='notif-bell-wrapper'><button className='icon-button notif-bell' aria-label='消息通知' onClick={() => { setNotifOpen(!notifOpen); if (notifDot && notifications.length > 0) { localStorage.setItem('codex-last-notif', notifications[0].id); setNotifDot(false); } }}>{notifDot && <span className='notif-dot' />}<svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/></svg></button>{notifOpen && <><button className='session-menu-backdrop' onClick={() => setNotifOpen(false)} /><div className='notif-dropdown'><div className='notif-dropdown-header'>消息通知</div><div className='notif-dropdown-body'>{notifications.length === 0 ? <p className='notif-empty'>暂无消息</p> : notifications.slice(0, 20).map(n => <button key={n.id} className='notif-item' onClick={() => { setNotifOpen(false); selectSession(n.sessionId); }}><span className={'notif-type-badge ' + ('turn')}>{n.type === 'turn_completed' ? '完成' : n.type === 'turn_failed' ? '失败' : '停止'}</span><span className='notif-title'>{n.title}</span><span className='notif-body'>{n.body}</span></button>)}</div></div></>}</div></div></header>
+        {project?.hostExecution === 'connector' && <button type="button" className="secondary-button" disabled={projectReadOnly || modelConfigPending || !codexAvailable && !claudeAvailable} onClick={() => setNativeImportOpen(true)}>导入对话</button>}{defectProjectId && <button type="button" className="icon-button mobile-only" aria-label={defectReference ? '返回缺陷列表' : '缺陷列表'} onClick={() => openDefects(defectProjectId)}><Icon name="form" /></button>}{project?.executionMode === 'sandbox' && <button className='icon-button project-status-shortcut' aria-label='项目进展' title='打开 PROJECT_STATUS.md' disabled={projectDeleting} onClick={() => setOpenFile({ projectId: project.id, workingDirectory: project.workingDirectory, path: `${project.workingDirectory.replace(/\/+$/, '')}/PROJECT_STATUS.md` })}><Icon name='folder' size={16} /><span>项目进展</span></button>}<button className={`icon-button mobile-only ${conversationDetailsOpen ? 'pressed' : ''}`} aria-label='对话详情' aria-expanded={conversationDetailsOpen} aria-controls='conversation-details' onClick={() => setConversationDetailsOpen(!conversationDetailsOpen)}><Icon name='panel' /></button>{agentKind !== 'claude-code' && <button className={'icon-button ' + (showBilling ? 'pressed' : '')} aria-label='费用估算' aria-expanded={showBilling} disabled={!session} onClick={() => setShowBilling(!showBilling)}><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6'/></svg></button>}<div className='notif-bell-wrapper'><button className='icon-button notif-bell' aria-label='消息通知' onClick={() => { setNotifOpen(!notifOpen); if (notifDot && notifications.length > 0) { localStorage.setItem('codex-last-notif', notifications[0].id); setNotifDot(false); } }}>{notifDot && <span className='notif-dot' />}<svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/></svg></button>{notifOpen && <><button className='session-menu-backdrop' onClick={() => setNotifOpen(false)} /><div className='notif-dropdown'><div className='notif-dropdown-header'>消息通知</div><div className='notif-dropdown-body'>{notifications.length === 0 ? <p className='notif-empty'>暂无消息</p> : notifications.slice(0, 20).map(n => <button key={n.id} className='notif-item' onClick={() => { setNotifOpen(false); selectSession(n.sessionId); }}><span className={'notif-type-badge ' + ('turn')}>{n.type === 'turn_completed' ? '完成' : n.type === 'turn_failed' ? '失败' : '停止'}</span><span className='notif-title'>{n.title}</span><span className='notif-body'>{n.body}</span></button>)}</div></div></>}</div></div></header>
       {error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon-button" onClick={() => setError('')} aria-label="关闭错误"><Icon name="close" size={15} /></button></div>}
       {session?.historyError && <div className="error-banner" role="status">{session.historyError}</div>}
       {subagentHistory.error && !sandboxNotReady && <div className="error-banner" role="status">子代理对话暂时无法加载，正在自动重试。</div>}
@@ -786,6 +795,7 @@ export default function App() {
       </div>
       {projectDeleting && <div className="session-archive-notice" role="status">项目正在删除，当前项目已锁定为只读。</div>}
       {archivedSession && <div className="session-archive-notice" role="status">此会话已归档。如需继续工作，请先取消归档。</div>}
+      {project?.hostExecution === 'connector' && project.hostRuntime?.status !== 'online' && <div className="project-run-note" role="status">Connector {project.hostRuntime?.status === 'revoked' ? '已撤销' : '离线'}，原生历史与执行暂不可用。</div>}
       {localReadOnly && <div className="project-run-note" role="status">本机会话仅供查看历史。请在 Sandbox 项目中创建会话继续工作。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
       {needsProject && <div className="project-run-note">先创建或选择项目，再开始新的会话。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
       <div className="content-layout">{session && showBilling && <button className="billing-backdrop mobile-only" aria-label="关闭费用估算" onClick={() => setShowBilling(false)} />}{session && showBilling && <BillingRail sessionId={session.id} turns={conversationTurns} selectedBlockId={billingSelection?.blockId} onSelectBlock={(blockId, turnId, itemIds) => { const targetId = blockId.endsWith(':input') ? itemIds?.at(-1) : itemIds?.[0]; setBillingSelection({ blockId, turnId, itemIds: targetId ? [targetId] : [] }); followOutput.current = false; document.getElementById(`turn-${turnId}-item-${targetId}`)?.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); }} />}<section className="conversation">
@@ -808,6 +818,7 @@ export default function App() {
     </main>}
     {archiveDetail && <ArchiveViewer archiveKey={archiveDetail.key} versionId={archiveDetail.versionId} archiveMeta={archiveDetail.meta} onClose={() => setArchiveDetail(null)} />}
     {openFile && <WorkspaceFileView file={openFile} onOpenFile={setOpenFile} onClose={() => setOpenFile(null)} />}
+    {nativeImportOpen && project?.hostExecution === 'connector' && <NativeConversationImport key={project.id} project={project} engines={[...(codexAvailable ? ['codex' as const] : []), ...(claudeAvailable ? ['claude-code' as const] : [])]} onClose={() => setNativeImportOpen(false)} onImported={async (imported, complete) => { await refreshWorkspace(); if (complete && activeProjectId.current === project.id) { navigate('chat', { projectId: project.id, sessionId: imported[0].id }); setSession(imported[0]); setNativeImportOpen(false); } }} />}
     {settingsOpen && settings && !projectDeleting && <SettingsModal agentKind={agentKind} project={project} readOnly={projectDeleting} settings={settings} session={session} config={config} onClose={() => setSettingsOpen(false)} onSave={saveSettings} onDelete={deleteSession} />}
   </div>;
 }

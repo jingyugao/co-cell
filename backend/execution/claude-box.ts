@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
 import type { Session, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
@@ -6,6 +7,17 @@ import { HttpError, redactCredentials } from '../../util/errors.js';
 export const CLAUDE_HOST_PORT = 4501;
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
 interface Snapshot { threadId: string | null; turns: Turn[] }
+export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
+
+export function claudeModelRequest(selected: ModelSelection) {
+  const env = { ANTHROPIC_BASE_URL: anthropicBaseUrl(selected.endpoint), ANTHROPIC_MODEL: selected.model,
+    ...(selected.claudeModelAliases?.haiku ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: selected.claudeModelAliases.haiku } : {}),
+    ...(selected.claudeModelAliases?.sonnet ? { ANTHROPIC_DEFAULT_SONNET_MODEL: selected.claudeModelAliases.sonnet } : {}),
+    ...(selected.claudeModelAliases?.opus ? { ANTHROPIC_DEFAULT_OPUS_MODEL: selected.claudeModelAliases.opus } : {}),
+    ...(selected.apiKey && selected.authMode !== 'bearer' ? { ANTHROPIC_API_KEY: selected.apiKey }
+      : { ANTHROPIC_AUTH_TOKEN: selected.apiKey || anonymousClaudeToken }) };
+  return { model: selected.model, env };
+}
 
 export class ClaudeBoxClient {
   constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>) {}
@@ -59,28 +71,25 @@ export class ClaudeBoxClient {
   }
 
   private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile',
-    selected: ModelSelection, input: Record<string, unknown>) {
+    selected: ModelSelection | undefined, input: Record<string, unknown>) {
     const effort = session.settings.claudeEffort;
     if (effort && effort !== 'default' && (await this.health(box)).supportsEffort !== true)
       throw new HttpError(409, '当前 Sandbox 镜像不支持设置 Claude 推理强度，请选择默认或升级镜像');
-    const env = { ANTHROPIC_BASE_URL: anthropicBaseUrl(selected.endpoint), ANTHROPIC_MODEL: selected.model,
-      ...(selected.claudeModelAliases?.haiku ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: selected.claudeModelAliases.haiku } : {}),
-      ...(selected.claudeModelAliases?.sonnet ? { ANTHROPIC_DEFAULT_SONNET_MODEL: selected.claudeModelAliases.sonnet } : {}),
-      ...(selected.claudeModelAliases?.opus ? { ANTHROPIC_DEFAULT_OPUS_MODEL: selected.claudeModelAliases.opus } : {}),
-      ...(selected.apiKey && selected.authMode !== 'bearer' ? { ANTHROPIC_API_KEY: selected.apiKey }
-        : { ANTHROPIC_AUTH_TOKEN: selected.apiKey || anonymousClaudeToken }) };
+    if (!selected) return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, {
+      method: 'POST', body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort }),
+    });
+    const options = selected.installedAgent ? { installedAgent: true } : claudeModelRequest(selected);
     return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, { method: 'POST',
-      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort,
-        ...(selected.installedAgent ? { installedAgent: true } : { model: selected.model, env }) }) }, selected.apiKey);
+      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort, ...options }) }, selected.apiKey);
   }
 
-  async submit(box: string, session: Session, selected: ModelSelection, id: string, prompt: string, images: string[]) {
+  async submit(box: string, session: Session, selected: ModelSelection | undefined, id: string, prompt: string, images: string[]) {
     const result = await (await this.sendModelRequest(box, session, 'turns', selected, { id, prompt, images })).json();
     if (!result.turnId || typeof result.turnId !== 'string') throw new HttpError(502, 'Claude 输入接收状态未知，请刷新会话');
     return result.turnId as string;
   }
 
-  async answer(box: string, session: Session, selected: ModelSelection, turnId: string, requestId: string, answers: string[]) {
+  async answer(box: string, session: Session, selected: ModelSelection | undefined, turnId: string, requestId: string, answers: string[]) {
     await (await this.sendModelRequest(box, session, 'answers', selected, { ownerTurnId: turnId, requestId, answers })).arrayBuffer();
   }
 

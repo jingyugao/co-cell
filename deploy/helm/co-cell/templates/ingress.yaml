@@ -30,6 +30,13 @@ spec:
     - host: {{ $host | quote }}
       http:
         paths:
+          - path: /api/connector/v1/connect
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "co-cell.hostGatewayName" . }}
+                port:
+                  name: http
           - path: /
             pathType: Prefix
             backend:

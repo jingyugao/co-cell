@@ -6,6 +6,7 @@ import { setCookie } from 'hono/cookie';
 import { parseServiceHost } from '../projects/service-host.js';
 import { MemoryPreviewGrantStore, type PreviewGrantStore } from './preview-grants.js';
 import { isPublicPwaAsset } from '../../util/pwa-assets.js';
+import { connectorV1 } from '../../protocol/runtime-connector.js';
 
 const COOKIE = 'cocell_operator';
 export const PREVIEW_COOKIE = '__Host-cocell_preview';
@@ -16,6 +17,7 @@ const MAX_LOGIN_BYTES = 4096;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export interface OperatorAccessOptions {
+  hostConnectorEnabled?: boolean;
   token: string;
   publicUrl: string;
   previewSubdomains?: boolean;
@@ -221,6 +223,8 @@ export function installOperatorAccess(app: Hono, options: OperatorAccessOptions)
       if (headers.get('authorization') === `Bearer ${options.token}`) headers.delete('authorization');
       return options.serviceProxy(target.projectId, target.port, path + new URL(c.req.url).search, new Request(c.req.raw, { headers }));
     }
+    // These two exact public-host routes authenticate their own pairing code or Runtime bearer.
+    if (options.hostConnectorEnabled && c.req.method === 'POST' && (path === connectorV1.register || path === connectorV1.workspaces)) return next();
     if (isPublicPwaAsset(path, c.req.method)) return next();
     if (path === '/auth/login' && ['GET', 'POST'].includes(c.req.method)) {
       return next();

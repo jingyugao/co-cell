@@ -1,0 +1,37 @@
+.native-import-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.native-import-list li {
+  border: 1px solid var(--border, #ddd);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.native-import-list li label {
+  align-items: flex-start;
+  display: flex;
+  gap: 10px;
+}
+
+.native-import-list li label input {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.native-import-list li label span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.native-import-list li [role='alert'] {
+  color: #b42318;
+  display: block;
+  margin-top: 6px;
+}

@@ -7,8 +7,10 @@ import type { SessionManager } from '../sessions/manager.js';
 import { workspaceFileResponse } from '../workspaces/http-files.js';
 import { applicationCookies, applicationSetCookie, previewLocation } from './preview-policy.js';
 import { serviceHost } from './service-host.js';
-import { PROJECT_OPERATION_WAIT_MS, type HarnessUpgradeRequest } from '../../protocol/types.js';
+import { PROJECT_OPERATION_WAIT_MS, type HarnessUpgradeRequest, type ProjectSummary } from '../../protocol/types.js';
 import { resumeStream } from './resume-stream.js';
+import type { HostRuntimeStore } from '../host-runtimes/store.js';
+import { cellboxProjectRegistration } from '../../protocol/runtime-connector.js';
 
 type ProjectRoutesManager = Pick<SessionManager, 'listProjects' | 'listProjectsWithArchives' | 'getProject' | 'readProject' | 'enterProject' | 'createProject' | 'updateProject' | 'deleteProject' | 'preview' | 'projectService' | 'projectFileResponse' | 'createProjectSandbox' | 'restoreProjectSandbox' | 'rebuildProjectSandbox' | 'resumeProjectSandbox' | 'ensureProjectAwake' | 'releaseProjectSandbox' | 'checkpointProjectSandbox' | 'archiveProjectNow' | 'backupProjectNow' | 'refreshProjectSandboxRuntime'>;
 
@@ -38,15 +40,8 @@ export async function proxyProjectService(manager: Pick<SessionManager, 'project
 }
 
 export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
-  previewHosts?: { publicUrl: string; token: string }, images?: ImageCatalog, agents?: AgentProfiles) {
-  app.post('/api/projects/:id/archive', async c => {
-    const body = await c.req.text();
-    let parsed: unknown;
-    try { parsed = body ? JSON.parse(body) : {}; }
-    catch { throw new HttpError(400, '请求 JSON 无效'); }
-    const input = z.object({ useExistingBackup: z.boolean().optional() }).strict().parse(parsed);
-    return projectOperationResponse(c, await manager.archiveProjectNow(c.req.param('id'), input));
-  });
+  previewHosts?: { publicUrl: string; token: string }, images?: ImageCatalog, agents?: AgentProfiles,
+  _agentRuntime?: unknown, hostRuntimes?: Pick<HostRuntimeStore, 'list'>) {
   app.post('/api/projects/:id/backup', async c => projectOperationResponse(c, await manager.backupProjectNow(c.req.param('id'))));
   app.post('/api/projects/:id/sandbox/rebuild', async c => {
     const body = await c.req.text();
@@ -119,11 +114,24 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
 
   const agentProfileId = z.string().max(64).refine(async id => { if (!agents) return id === 'default'; await agents.get(id); return true; },'Agent 不存在').optional();
   const projectSchema = z.object({ agentProfileId, name: z.string().trim().min(1).max(100), requirementUrl: z.string().trim().max(4096).url().refine(value => /^https?:\/\//i.test(value), '仅支持 HTTP 或 HTTPS 链接').nullable().optional() }).strict();
+  const withHostStatus = async (projects: ProjectSummary[]) => {
+    if (!hostRuntimes) return projects;
+    const ids = [...new Set(projects.flatMap(p => p.runtimeId ? [p.runtimeId] : []))];
+    if (!ids.length) return projects;
+    const runtimes = new Map((await hostRuntimes.list(ids)).map(r => [r.id, r]));
+    return projects.map(p => {
+      const runtime = p.runtimeId && runtimes.get(p.runtimeId);
+      if (!runtime) return p;
+      return { ...p, hostRuntime: runtime, ...(p.workspaceId && runtime.engines?.length ? { hostExecution: 'connector' as const } : {}) };
+    });
+  };
   app.get('/api/projects', async c => {
     c.header('Cache-Control', 'no-store');
-    return c.json(await manager.listProjectsWithArchives());
+    const projects = await withHostStatus(await manager.listProjectsWithArchives());
+    return c.json(projects);
   });
-  const createSchema = projectSchema.extend({ imageId: z.string().min(1).max(4096).optional(), imageVersionId: z.string().min(1).max(200).optional(), name: z.string().trim().max(100).optional(), type: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional() })
+  const createSchema = projectSchema.extend({ ...cellboxProjectRegistration.shape,
+    imageId: z.string().min(1).max(4096).optional(), imageVersionId: z.string().min(1).max(200).optional(), name: z.string().trim().max(100).optional(), type: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional() })
     .refine(input => Boolean(input.name || input.requirementUrl), '请输入项目名称或绑定飞书需求')
     .refine(input => Boolean(input.imageId) === Boolean(input.imageVersionId), '镜像和版本必须一起选择');
   app.post('/api/projects', async c => {
@@ -141,8 +149,14 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
       waitMs: z.coerce.number().int().min(0).max(PROJECT_OPERATION_WAIT_MS).optional(),
     }).refine(input => input.waitForOperation !== undefined || input.waitMs === undefined, '等待操作时须提供 operation ID')
       .parse({ waitForOperation: c.req.query('waitForOperation'), waitMs: c.req.query('waitMs') });
-    return c.json(await manager.readProject(c.req.param('id'), options, c.req.raw.signal));
+    const project = await manager.readProject(c.req.param('id'), options, c.req.raw.signal);
+    if (project.workspaceId) return c.json((await withHostStatus([project]))[0]);
+    return c.json(project);
   });
-  app.patch('/api/projects/:id', async c => c.json(await manager.updateProject(c.req.param('id'), await projectSchema.partial().extend({ status: z.enum(['active', 'completed', 'archived']).optional() }).parseAsync(await c.req.json()))));
+  app.patch('/api/projects/:id', async c => {
+    const input = await projectSchema.partial().extend({ status: z.enum(['active', 'completed', 'archived']).optional() }).parseAsync(await c.req.json());
+    const project = await manager.updateProject(c.req.param('id'), input);
+    return c.json((await withHostStatus([project]))[0]);
+  });
   app.delete('/api/projects/:id', async c => { await manager.deleteProject(c.req.param('id')); return c.json({ ok: true }); });
 }

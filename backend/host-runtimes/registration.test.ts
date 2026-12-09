@@ -1,0 +1,591 @@
+import assert from 'node:assert/strict';
+import { spawn, execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { getRequestListener } from '@hono/node-server';
+import type { Pool } from 'mysql2/promise';
+import WebSocket from 'ws';
+import { connectorV1 as v1, type HostRuntimeSummary, type WorkspaceRegistration } from '../../protocol/runtime-connector.js';
+import type { AppConfig } from '../../protocol/types.js';
+import { createApp } from '../app.js';
+import { PROJECT_COLUMNS, SESSION_COLUMNS } from '../infra/storage/relational-records.js';
+import { MySqlWebStateStore } from '../infra/storage/web-state.js';
+import { SessionManager } from '../sessions/manager.js';
+import { HostGateway } from './gateway.js';
+import { createGatewayPeer, gatewayApp } from './gateway-peer.js';
+import { RegisteredHostExecution } from './execution.js';
+import { HostRuntimeStore } from './store.js';
+import { ModelService } from '../models/service.js';
+import type { StoredModelCatalog } from '../models/repository.js';
+import { SecretCrypto } from '../secrets/crypto.js';
+
+// Run the repository's actual DML on a private database. SQLite serializes these
+// transactions in place of InnoDB row locks. No operator database is contacted.
+function database() {
+  const db = new DatabaseSync(':memory:');
+  const columns = PROJECT_COLUMNS.split(',').map(column => column.trim());
+  db.exec('CREATE TABLE projects (' + columns.map(c => c + (c === 'id' ? ' TEXT PRIMARY KEY' : c === 'workspace_id' ? ' TEXT UNIQUE' : '')).join(',') + ')');
+  const sessionColumns = SESSION_COLUMNS.split(',').map(column => column.trim());
+  db.exec('CREATE TABLE sessions (' + sessionColumns.map(column => column + (column === 'id' ? ' TEXT PRIMARY KEY' : '')).join(',') + ')');
+  db.exec(`CREATE TABLE session_turns (id,session_id,target_turn_id,type,input_text,images_json,native_turn_id,codex_accepted,turn_status,
+    input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,reasoning_output_tokens,sdk_input_tokens,
+    sdk_cached_input_tokens,sdk_cache_write_input_tokens,sdk_output_tokens,sdk_reasoning_output_tokens,started_at,completed_at,error)`);
+  // The normal Project DELETE checks for optional tables and detaches dependent rows.
+  db.function('DATABASE', () => 'main');
+  db.exec(`ATTACH DATABASE ':memory:' AS information_schema;
+    CREATE TABLE information_schema.TABLES (TABLE_SCHEMA TEXT, TABLE_NAME TEXT);
+    CREATE TABLE project_defect_repairs (project_id TEXT);`);
+  function query(sql: string, args: SQLInputValue[] = []) {
+    const local = sql.replace(/ FOR UPDATE\b/g, '').replace(/ ENGINE=InnoDB[^;]*$/i, '')
+      .replace(/ ON DUPLICATE KEY UPDATE (.+)$/, (_, updates: string) =>
+        ' ON CONFLICT(id) DO UPDATE SET ' + updates.replace(/VALUES\((\w+)\)/g, 'excluded.$1'));
+    const statement = db.prepare(local);
+    try {
+      if (local.trimStart().startsWith('SELECT')) return [statement.all(...args), []];
+      return [{ affectedRows: Number(statement.run(...args).changes) }, []];
+    } catch (error) {
+      if ((error as Error).message.startsWith('UNIQUE constraint failed:')) Object.assign(error as Error, { code: 'ER_DUP_ENTRY' });
+      throw error;
+    }
+  }
+  let tail = Promise.resolve();
+  async function getConnection() {
+    const previous = tail;
+    let release!: () => void;
+    tail = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    return { release, query, beginTransaction: async () => db.exec('BEGIN'), commit: async () => db.exec('COMMIT'), rollback: async () => db.exec('ROLLBACK') };
+  }
+  const pool = { getConnection, async query(sql: string, args?: SQLInputValue[]) {
+    const connection = await getConnection();
+    try { return query(sql, args); } finally { connection.release(); }
+  } } as unknown as Pool;
+  const state = Object.assign(Object.create(MySqlWebStateStore.prototype) as MySqlWebStateStore, { pool });
+  return { db, pool, state };
+}
+
+const operator = 'test-operator-'.repeat(4);
+async function fixture(models?: ModelService) {
+  const { db, pool, state } = database();
+  let now = Date.now();
+  const store = new HostRuntimeStore(pool, () => now);
+  await store.init();
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-connector-'));
+  const defaults: AppConfig['defaults'] = { model: 'test', executionMode: 'local', workingDirectory: directory, modelReasoningEffort: 'medium',
+    sandboxMode: 'workspace-write', webSearchMode: 'disabled', networkAccessEnabled: false };
+  // No runtime adapters or engines are installed. Project reads use the normal relational store.
+  const manager = new SessionManager(directory, defaults, state);
+  if (models) manager.setModelService(models);
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  let gateway = new HostGateway(store, url);
+  const gateways = [gateway];
+  function listener() {
+    manager.setRegisteredHostExecution(new RegisteredHostExecution(gateway));
+    const access = { publicUrl: url, token: operator, projects: () => [], hostGateway: gateway };
+    return getRequestListener(createApp(manager, { defaults } as AppConfig, [], {} as never, undefined, undefined, access,
+      undefined, undefined, models).fetch);
+  }
+  let serve = listener();
+  server.on('request', (req, res) => serve(req, res));
+  server.on('upgrade', (req, socket, head) => { void gateway.upgrade(req, socket, head); });
+  function request(path: string, method = 'GET', token?: string, body?: unknown) {
+    return fetch(url + path, { method, headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  }
+  async function code() {
+    const res = await request(v1.pairingCodes, 'POST', operator);
+    assert.equal(res.status, 201);
+    return (await res.json()).code as string;
+  }
+  const pair = (code: string) => request(v1.register, 'POST', undefined, { code, name: 'development host' });
+  const workspace = (token: string, path: string) => request(v1.workspaces, 'POST', token, { path });
+  function socket(token: string, protocol: string = v1.subprotocol) {
+    return new WebSocket(url.replace('http:', 'ws:') + v1.connect, protocol, { headers: { authorization: 'Bearer ' + token } });
+  }
+  return { directory, db, store, url, request, code, pair, workspace, socket, get gateway() { return gateway; }, advance(ms: number) { now += ms; },
+    async restartGateway(keepPrevious = false) {
+      if (!keepPrevious) await gateway.close();
+      gateway = new HostGateway(new HostRuntimeStore(pool, () => now), url);
+      gateways.push(gateway);
+      serve = listener();
+    },
+    async close() {
+      await Promise.all(gateways.map(g => g.close()));
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      db.close();
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+test('Gateway addresses an authorized Workspace and fences in-flight operations on reconnect and revoke', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  assert.equal(typeof f.gateway.dispatch, 'function');
+  const one = await (await f.pair(await f.code())).json();
+  const two = await (await f.pair(await f.code())).json();
+  const workspace = await (await f.workspace(one.credential, '/repo/one')).json();
+  const other = await (await f.workspace(two.credential, '/repo/two')).json();
+  const location = (token: string) => new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
+    { headers: { authorization: 'Bearer ' + token, 'x-cocell-connector-execution': '1' } });
+  const ws = location(one.credential);
+  const first = JSON.parse((await once(ws, 'message'))[0].toString());
+  const announce = (socket: WebSocket, generation: number, grant: WorkspaceRegistration) => {
+    socket.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['codex', 'claude-code'],
+      workspace: { workspaceId: grant.workspaceId, projectId: grant.projectId, path: grant.path } }));
+    return once(socket, 'message');
+  };
+  await announce(ws, first.generation, workspace);
+  await assert.rejects(f.gateway.dispatch(other.projectId, { action: 'discover', agentKind: 'codex' }), { code: 'RUNTIME_OFFLINE' });
+
+  const nextFrame = once(ws, 'message');
+  const requested = f.gateway.dispatch(workspace.projectId, { action: 'discover', agentKind: 'codex' });
+  const [raw] = await nextFrame;
+  const frame = JSON.parse(raw.toString());
+  assert.equal(frame.workspace.projectId, workspace.projectId);
+  assert.equal(frame.workspace.path, '/repo/one');
+  assert.equal(frame.generation, first.generation);
+  ws.send(JSON.stringify({ type: 'executionResult', generation: first.generation, id: frame.id, ok: true, result: { conversations: [] } }));
+  assert.deepEqual(await requested, { conversations: [] });
+
+  const mutationFrame = once(ws, 'message');
+  const mutation = f.gateway.dispatch(workspace.projectId, { action: 'submit', agentKind: 'codex',
+    sessionId: '77c913e5-df9d-4872-99e7-1d122e44e04b', requestId: 'e1e0c25b-f391-4e2b-81fa-047540ac8a23', prompt: 'test' });
+  const unknown = assert.rejects(mutation, { code: 'RESULT_UNKNOWN' });
+  await mutationFrame;
+  const replacement = location(one.credential);
+  const second = JSON.parse((await once(replacement, 'message'))[0].toString());
+  assert.ok(second.generation > first.generation);
+  await announce(replacement, second.generation, workspace);
+  await unknown;
+  await f.gateway.revoke(one.runtimeId);
+  await assert.rejects(f.gateway.dispatch(workspace.projectId, { action: 'discover', agentKind: 'codex' }), { code: 'UNAUTHORIZED' });
+});
+
+test('confirmed batch direct import binds both engines, deduplicates requests and rejects rebinding', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { credential } = await (await f.pair(await f.code())).json();
+  const workspace = await (await f.workspace(credential, '/repo/one')).json();
+  const ws = new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
+    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1' } });
+  const { generation } = JSON.parse((await once(ws, 'message'))[0].toString());
+  ws.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['codex', 'claude-code'],
+    workspace: { workspaceId: workspace.workspaceId, projectId: workspace.projectId, path: workspace.path } }));
+  await once(ws, 'message');
+  const nativeId = '11c913e5-df9d-4872-99e7-1d122e44e04b';
+  const other = '22c913e5-df9d-4872-99e7-1d122e44e04b';
+  const active = '33c913e5-df9d-4872-99e7-1d122e44e04b';
+  const turnId = '66c913e5-df9d-4872-99e7-1d122e44e04b';
+  const actions: string[] = [];
+  ws.on('message', raw => {
+    const frame = JSON.parse(raw.toString());
+    const operation = frame.operation;
+    actions.push(operation.action);
+    const envelope = { type: 'executionResult', generation, id: frame.id };
+    const result = operation.action === 'discover' ? { conversations: [{ nativeId, title: 'Existing', updatedAt: '2026-12-09' }] }
+      : operation.action === 'import' ? { nativeId: operation.sourceNativeId, title: 'Existing' }
+      : operation.action === 'submit' ? { nativeId, turnId }
+      : { nativeId: operation.agentKind === 'claude-code' ? other : nativeId, turns: [], nextCursor: null, status: 'notLoaded' };
+    ws.send(JSON.stringify(operation.sourceNativeId === active
+      ? { ...envelope, ok: false, status: 409, code: 'SESSION_ACTIVE', message: '原生会话运行中' }
+      : { ...envelope, ok: true, result }));
+  });
+  const path = `/api/projects/${workspace.projectId}/native-conversations`;
+  const page = await f.request(path + '?agentKind=codex', 'GET', operator);
+  assert.equal(page.status, 200);
+  assert.deepEqual((await page.json()).conversations.map((value: { nativeId: string }) => value.nativeId), [nativeId]);
+  const body = { agentKind: 'codex', sourceNativeId: nativeId, requestId: '11c0c25b-f391-4e2b-81fa-047540ac8a23' };
+  const claude = { agentKind: 'claude-code', sourceNativeId: other, requestId: '22c0c25b-f391-4e2b-81fa-047540ac8a23' };
+  const submit = (conversations: object[], confirmed = true, token = operator) => f.request(path + '/batch', 'POST', token, { conversations, confirmed });
+  assert.equal((await submit([body], false)).status, 400);
+  assert.equal((await submit([body], true, credential)).status, 401);
+  const first = await submit([body, claude]);
+  assert.equal(first.status, 201);
+  const { results } = await first.json();
+  assert.deepEqual(results.map((item: { session: { threadId: string } }) => item.session.threadId), [nativeId, other]);
+  const same = await submit([body, claude]);
+  assert.equal(same.status, 201);
+  assert.deepEqual((await same.json()).results.map((item: { session: { id: string } }) => item.session.id), results.map((item: { session: { id: string } }) => item.session.id));
+  assert.deepEqual(actions, ['discover', 'import', 'import']);
+  const conflicts = await submit([
+    { ...body, sourceNativeId: other },
+    { ...body, requestId: '44c0c25b-f391-4e2b-81fa-047540ac8a23' },
+    { ...body, sourceNativeId: active, requestId: '33c0c25b-f391-4e2b-81fa-047540ac8a23' },
+  ]);
+  assert.deepEqual((await conflicts.json()).results.map((item: { code: string }) => item.code), ['REQUEST_CONFLICT', 'BINDING_CONFLICT', 'SESSION_ACTIVE']);
+  assert.deepEqual(f.db.prepare('SELECT native_id,import_mode FROM host_conversation_bindings ORDER BY native_id').all().map(row => ({ ...row })),
+    [nativeId, other].map(native_id => ({ native_id, import_mode: 'direct' })));
+
+  const executed = await f.request(`/api/sessions/${results[0].session.id}/turns`, 'POST', operator, {
+    prompt: 'text only', clientRequestId: '55c0c25b-f391-4e2b-81fa-047540ac8a23',
+  });
+  assert.equal(executed.status, 202);
+  assert.equal((await executed.json()).turnId, turnId);
+  assert.equal((await f.request(`/api/sessions/${results[0].session.id}/stop`, 'POST', operator)).status, 200);
+  assert.deepEqual(actions.slice(-2), ['submit', 'stop']);
+
+  const newSession = { projectId: workspace.projectId, agentKind: 'codex', clientRequestId: '66c0c25b-f391-4e2b-81fa-047540ac8a23' };
+  const created = await f.request('/api/sessions', 'POST', operator, newSession);
+  assert.equal(created.status, 201);
+  const stored = await created.json();
+  assert.equal(stored.settings.workingDirectory, '/repo/one');
+  assert.equal((await (await f.request('/api/sessions', 'POST', operator, newSession)).json()).id, stored.id);
+});
+
+test('the internal Gateway requires its scoped token before routing', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const app = gatewayApp(f.gateway, operator);
+  assert.equal((await app.request('/internal/host-gateway/execute', { method: 'POST', headers: { authorization: 'Bearer ' + operator } })).status, 401);
+  const server = createServer(getRequestListener(app.fetch));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const peer = createGatewayPeer('http://127.0.0.1:' + (server.address() as AddressInfo).port, operator);
+  await assert.rejects(peer.dispatch('11c913e5-df9d-4872-99e7-1d122e44e04b', { action: 'discover', agentKind: 'codex' }), { code: 'WORKSPACE_DENIED' });
+});
+
+test('typed Connector registration exposes a read-only WSL project and keeps Cellbox under operator control', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const code = await f.code();
+  assert.equal((await f.request(v1.register, 'POST', undefined, { code, name: 'host', runtimeType: 'cellbox' })).status, 400);
+  const paired = await f.request(v1.register, 'POST', undefined, { code, name: 'host', runtimeType: 'wsl' });
+  assert.equal(paired.status, 201);
+  const { credential } = await paired.json();
+  assert.equal((await f.request(v1.workspaces, 'POST', credential, { path: '/work', runtimeType: 'cellbox' })).status, 400);
+  const registered = await f.request(v1.workspaces, 'POST', credential, { path: '/work', runtimeType: 'wsl' });
+  assert.equal(registered.status, 200);
+  const grant = await registered.json();
+  assert.equal(grant.runtimeType, 'wsl');
+  const legacyGrant = await (await f.workspace(credential, '/work')).json();
+  assert.equal(legacyGrant.projectId, grant.projectId);
+  assert.equal(Object.hasOwn(legacyGrant, 'runtimeType'), false);
+
+  const projectPath = '/api/projects/' + grant.projectId;
+  assert.equal((await f.request(projectPath, 'GET', credential)).status, 401);
+  for (const [path, method] of [[projectPath, 'GET'], [projectPath + '/open', 'POST']]) {
+    const res = await f.request(path, method, operator);
+    assert.equal(res.status, 200);
+    const project = await res.json();
+    assert.equal(project.runtimeType, 'wsl');
+    assert.equal(project.type, 1);
+    assert.equal(project.hostExecution, 'unavailable');
+    assert.equal(project.hostRuntime.status, 'offline');
+  }
+  for (const operation of ['sandbox/checkpoint', 'sandbox/release', 'sandbox/resume', 'sandbox/create', 'sandbox/restore', 'sandbox/rebuild', 'sandbox/refresh-runtime', 'backup']) {
+    assert.equal((await f.request(`${projectPath}/${operation}`, 'POST', operator)).status, 400, operation);
+  }
+  assert.equal((await f.request(projectPath + '/sandbox/ensure-awake', 'POST', operator)).status, 409);
+  const config = await (await f.request('/api/config?projectId=' + grant.projectId, 'GET', operator)).json();
+  assert.deepEqual(config.capabilities, { codex: false, claudeCode: false, nativeWebSocket: false, sandboxPreviews: false });
+  const updated = await (await f.request(projectPath, 'PATCH', operator, { name: 'WSL project' })).json();
+  assert.equal(updated.runtimeType, 'wsl');
+  assert.equal(updated.hostRuntime.status, 'offline');
+  assert.equal((await f.request('/api/sessions', 'POST', operator, { projectId: grant.projectId })).status, 403);
+  assert.equal((await f.request('/api/projects', 'POST', credential, { name: 'Box', runtimeType: 'cellbox' })).status, 401);
+  assert.equal((await f.request(projectPath, 'PATCH', operator, { runtimeType: 'cellbox' })).status, 400);
+});
+
+test('one-use pairing, exact Runtime workspace grants, generation fencing and revocation', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  assert.equal((await f.request(v1.pairingCodes, 'POST')).status, 401);
+  assert.equal((await f.pair('invalid')).status, 401);
+  const expired = await f.code();
+  f.advance(10 * 60_000);
+  assert.equal((await f.pair(expired)).status, 401);
+  const code = await f.code();
+  assert.equal(f.db.prepare('SELECT code_hash FROM host_pairing_codes').all().some(row => row.code_hash === code), false);
+  const attempts = await Promise.all([f.pair(code), f.pair(code)]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [201, 401]);
+  const { credential, runtimeId } = await attempts.find(r => r.ok)!.json();
+  assert.notEqual(f.db.prepare('SELECT credential_hash FROM host_runtimes').get()?.credential_hash, credential);
+  assert.equal((await f.request(v1.workspaces, 'POST', credential, { path: '/work', projectId: runtimeId })).status, 400);
+  assert.equal((await f.request(v1.register, 'POST', undefined, { code, name: 'host', kind: 'sandbox' })).status, 400);
+  assert.equal((await f.request(v1.pairingCodes, 'POST', credential)).status, 401);
+  assert.equal((await f.workspace(operator, '/work')).status, 401);
+  assert.equal((await f.workspace(credential, '/work/../etc')).status, 400);
+  const registrations = await Promise.all([f.workspace(credential, '/work'), f.workspace(credential, '/work')]);
+  const [grant, same] = await Promise.all(registrations.map(r => r.json()));
+  assert.equal(grant.runtimeId, runtimeId);
+  assert.deepEqual(grant, same);
+  const other = await (await f.pair(await f.code())).json();
+  const otherGrant = await (await f.workspace(other.credential, '/work')).json();
+  assert.notEqual(otherGrant.workspaceId, grant.workspaceId);
+  const projects = await (await f.request('/api/projects', 'GET', operator)).json();
+  assert.equal(projects.length, 2);
+  assert.equal(projects.find((p: { id: string }) => p.id === grant.projectId).workspaceId, grant.workspaceId);
+  assert.equal((await f.request('/api/sessions', 'POST', operator, { projectId: grant.projectId })).status, 403);
+  assert.equal((await f.request('/api/projects/' + grant.projectId + '/files?path=/elsewhere', 'GET', operator)).status, 403);
+  const incompatible = f.socket(credential, 'cocell.connector.v2');
+  incompatible.on('error', () => {});
+  const [, rejection] = await once(incompatible, 'unexpected-response');
+  assert.equal(rejection.statusCode, 426);
+  rejection.resume(); incompatible.terminate();
+
+  const ws = f.socket(credential);
+  const connected = JSON.parse(String((await once(ws, 'message'))[0]));
+  assert.equal(connected.runtimeId, runtimeId);
+  assert.equal(connected.generation, 1);
+  const heartbeat = (ws: WebSocket, generation: number, workspace: unknown) => ws.send(JSON.stringify({ type: 'heartbeat', generation, workspace }));
+  heartbeat(ws, 1, { workspaceId: grant.workspaceId, path: '/work' });
+  assert.equal(JSON.parse(String((await once(ws, 'message'))[0])).type, 'heartbeatAck');
+  assert.equal((await f.request('/api/projects/' + grant.projectId, 'DELETE', operator)).status, 200);
+  const replacement = await (await f.workspace(credential, '/work')).json();
+  assert.equal(replacement.workspaceId, grant.workspaceId);
+  assert.notEqual(replacement.projectId, grant.projectId);
+  heartbeat(ws, 1, { workspaceId: grant.workspaceId, projectId: grant.projectId, path: '/work' });
+  assert.deepEqual(JSON.parse(String((await once(ws, 'message'))[0])), { type: 'heartbeatAck', generation: 1,
+    rejectedWorkspace: { code: 'WORKSPACE_UNREGISTERED', workspaceId: grant.workspaceId, projectId: grant.projectId } });
+  heartbeat(ws, 1, { workspaceId: replacement.workspaceId, projectId: replacement.projectId, path: '/work' });
+  assert.deepEqual(JSON.parse(String((await once(ws, 'message'))[0])), { type: 'heartbeatAck', generation: 1 });
+  const superseded = once(ws, 'close');
+  const second = f.socket(credential);
+  const next = JSON.parse(String((await once(second, 'message'))[0]));
+  assert.equal(next.generation, 2);
+  assert.equal((await superseded)[0], 4009);
+  heartbeat(second, 1, { workspaceId: grant.workspaceId, path: '/work' });
+  assert.equal((await once(second, 'close'))[0], 4009);
+  for (const forbidden of [{ workspaceId: grant.workspaceId, path: '/elsewhere' }, { workspaceId: otherGrant.workspaceId, path: '/work' }]) {
+    const probe = f.socket(credential);
+    const hello = JSON.parse(String((await once(probe, 'message'))[0]));
+    heartbeat(probe, hello.generation, forbidden);
+    assert.equal((await once(probe, 'close'))[0], 4003);
+  }
+  const live = f.socket(credential);
+  await once(live, 'message');
+  const closed = once(live, 'close');
+  assert.equal((await f.request('/api/runtimes/' + runtimeId + '/credential', 'DELETE', operator)).status, 204);
+  assert.equal((await closed)[0], 4001);
+  assert.equal((await f.workspace(credential, '/later')).status, 401);
+  const denied = f.socket(credential);
+  denied.on('error', () => {});
+  const [, unauthorized] = await once(denied, 'unexpected-response');
+  assert.equal(unauthorized.statusCode, 401);
+  unauthorized.resume(); denied.terminate();
+  const list = await (await f.request('/api/runtimes', 'GET', operator)).text();
+  assert.equal(list.includes(credential), false);
+  assert.equal(JSON.parse(list).find((r: HostRuntimeSummary) => r.id === runtimeId).status, 'revoked');
+  assert.equal((await f.workspace(other.credential, '/still-active')).ok, true);
+});
+
+test('another gateway fences old heartbeats and disconnects; an expired heartbeat requires a fresh generation', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { runtimeId, credential } = await (await f.pair(await f.code())).json();
+  const status = async () => (await (await f.request('/api/runtimes', 'GET', operator)).json())[0];
+  const first = f.socket(credential);
+  await once(first, 'message');
+  await f.restartGateway(true);
+  const next = f.socket(credential);
+  const { generation } = JSON.parse(String((await once(next, 'message'))[0]));
+  assert.equal(generation, 2);
+  first.send(JSON.stringify({ type: 'heartbeat', generation: 1 }));
+  assert.equal((await once(first, 'close'))[0], 4009);
+  next.send(JSON.stringify({ type: 'heartbeat', generation }));
+  await once(next, 'message');
+  assert.equal((await status()).status, 'online');
+  f.advance(v1.timeoutMs + 1);
+  assert.equal((await status()).status, 'offline');
+  next.send(JSON.stringify({ type: 'heartbeat', generation }));
+  const expiry = await Promise.race([once(next, 'close').then(([code]) => code), once(next, 'message').then(() => 'accepted')]);
+  assert.equal(expiry, 4008);
+  const live = f.socket(credential);
+  const afterTimeout = JSON.parse(String((await once(live, 'message'))[0]));
+  assert.equal(afterTimeout.generation, 3);
+  await f.restartGateway(true);
+  assert.equal((await f.request('/api/runtimes/' + runtimeId + '/credential', 'DELETE', operator)).status, 204);
+  live.send(JSON.stringify({ type: 'heartbeat', generation: 3 }));
+  assert.equal((await once(live, 'close'))[0], 4001);
+});
+
+test('real CLI registers a symlink once, stays paired across gateway restart, and exits on revocation', { timeout: 25_000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const cli = 'scripts/cocell.ts', home = join(f.directory, 'config'), path = join(f.directory, 'src');
+  await mkdir(path);
+  await symlink(path, join(f.directory, 'alias'));
+  await writeFile(join(f.directory, 'file'), '');
+  const env = { ...process.env, COCELL_CONNECTOR_HOME: home, COCELL_SERVER_URL: f.url, COCELL_PAIRING_CODE: await f.code() };
+  const run = (...args: string[]) => promisify(execFile)(process.execPath, [cli, ...args], { env, timeout: 6000 });
+  await assert.rejects(run('register', join(f.directory, 'file')));
+  const [alias, canonical] = await Promise.all([join(f.directory, 'alias'), path].map(dir => run('register', dir, '--name', 'Example')));
+  const first = JSON.parse(alias.stdout);
+  assert.deepEqual(JSON.parse(canonical.stdout), first);
+  assert.equal(first.path, path);
+  env.COCELL_PAIRING_CODE = '';
+  assert.deepEqual(JSON.parse((await run('register', path)).stdout), first);
+  assert.equal((await stat(join(home, 'identity.json'))).mode & 0o777, 0o600);
+  const credential = JSON.parse(await readFile(join(home, 'identity.json'), 'utf8')).credential;
+  await assert.rejects(run('register', path, '--server', 'http://127.0.0.1:1'), /另一个 CoCell 服务/);
+  assert.equal((await run('register', f.directory)).stdout.includes(credential), false);
+  const child = spawn(process.execPath, [cli, 'up'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exit = once(child, 'exit');
+  t.after(() => { child.kill(); });
+  let output = '';
+  child.stdout.on('data', data => { output += data; });
+  child.stderr.on('data', data => { output += data; });
+  for (const generation of [1, 2]) {
+    await t.waitFor(() => assert.ok(output.includes('generation=' + generation), 'CLI announced the expected generation'), { timeout: 8000 });
+    const runtimes = await (await f.request('/api/runtimes', 'GET', operator)).json() as HostRuntimeSummary[];
+    assert.equal(runtimes.length, 1);
+    assert.equal(runtimes[0].id, first.runtimeId);
+    assert.equal(runtimes[0].generation, generation);
+    assert.equal(runtimes[0].status, 'online');
+    if (generation === 1) {
+      const seen = runtimes[0].lastSeenAt;
+      f.advance(1000);
+      await t.waitFor(async () => {
+        const [runtime] = await (await f.request('/api/runtimes', 'GET', operator)).json();
+        assert.equal(runtime.generation, 1);
+        assert.notEqual(runtime.lastSeenAt, seen);
+      }, { timeout: v1.heartbeatMs + 3000, interval: 150 });
+      await f.restartGateway();
+    }
+  }
+  const list = await (await f.request('/api/projects', 'GET', operator)).json();
+  assert.equal(list.length, 2);
+  assert.equal(list.find((p: { id: string }) => p.id === first.projectId).hostRuntime.status, 'online');
+  await f.request('/api/runtimes/' + first.runtimeId + '/credential', 'DELETE', operator);
+  assert.equal((await exit)[0], 1);
+  assert.equal(output.includes(credential), false);
+  assert.equal((await stat(path)).isDirectory(), true);
+});
+
+async function hostCli(f: Awaited<ReturnType<typeof fixture>>) {
+  const home = join(f.directory, 'config'), receipts = join(home, 'workspaces');
+  const env = { ...process.env, COCELL_CONNECTOR_HOME: home, COCELL_SERVER_URL: f.url, COCELL_PAIRING_CODE: await f.code() };
+  const register = async (path: string): Promise<WorkspaceRegistration> =>
+    JSON.parse((await promisify(execFile)(process.execPath, ['scripts/cocell.ts', 'register', path], { env, timeout: 6000 })).stdout);
+  const up = () => spawn(process.execPath, ['scripts/cocell.ts', 'up'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return { receipts, register, up };
+}
+
+test('real CLI keeps its Runtime online after Host Project deletion', { concurrency: true }, async t => {
+  await Promise.all([2, 1].map(count => t.test(count === 2 ? 'another Workspace stays online' : 'empty inventory keeps heartbeating and discovers a new registration',
+    { timeout: 75_000 }, async t => {
+      const f = await fixture();
+      const { receipts, register, up } = await hostCli(f);
+      const grants: WorkspaceRegistration[] = [];
+      t.after(() => f.close());
+      for (let i = 0; i < count; i++) {
+        const path = join(f.directory, 'workspace-' + i);
+        await mkdir(path);
+        await writeFile(join(path, 'marker'), 'Host file');
+        grants.push(await register(path));
+      }
+      if (count === 1) {
+        // Load a receipt left on disk by the original v1 CLI.
+        const [file] = await readdir(receipts);
+        const { workspaceId, path } = grants[0];
+        await writeFile(join(receipts, workspaceId), JSON.stringify({ workspaceId, path }), { mode: 0o600 });
+        if (file !== workspaceId) await rm(join(receipts, file));
+      }
+      const heartbeats = t.mock.method(f.store, 'heartbeat');
+      const claims = () => heartbeats.mock.calls.map(call => call.arguments[2]?.workspaceId ?? null);
+      const child = up();
+      const exited = once(child, 'exit');
+      t.after(async () => { child.kill(); await exited; });
+      let output = '';
+      child.stdout.on('data', data => { output += data; });
+      child.stderr.on('data', data => { output += data; });
+      const whileOnline = async (check: () => void | Promise<void>, timeout: number) => {
+        await t.waitFor(async () => { if (child.exitCode === null && !child.signalCode) await check(); }, { timeout, interval: 75 });
+        assert.equal(child.exitCode, null, 'up exited: ' + output);
+        assert.equal(child.signalCode, null);
+      };
+      await whileOnline(() => assert.match(output, /generation=1\b/), 5000);
+      const kept = count === 2 ? grants.find(g => g.workspaceId === claims()[0]) : undefined;
+      if (count === 2) assert.ok(kept, 'the second registered Workspace exists');
+      const dropped = grants.find(g => g !== kept)!;
+      const runtimeStatus = async () => (await (await f.request('/api/runtimes', 'GET', operator)).json() as HostRuntimeSummary[])[0];
+      const lastSeen = (await runtimeStatus()).lastSeenAt!;
+      const deleted = await f.request('/api/projects/' + dropped.projectId, 'DELETE', operator);
+      assert.equal(deleted.status, 200, await deleted.text());
+      f.advance(1000);
+      const afterDelete = claims().length;
+      await whileOnline(async () => {
+        const files = await readdir(receipts);
+        const ids = await Promise.all(files.map(async file => JSON.parse(await readFile(join(receipts, file), 'utf8')).workspaceId));
+        assert.deepEqual(ids, kept ? [kept.workspaceId] : []);
+      }, 3 * v1.heartbeatMs + 2000);
+      const rejected = claims().indexOf(dropped.workspaceId, afterDelete);
+      assert.ok(rejected >= afterDelete, 'up advertised the deleted workspace and received its rejection');
+      const afterNack = (await runtimeStatus()).lastSeenAt!;
+      assert.ok(afterNack > lastSeen, 'rejecting the deleted binding renewed the Runtime heartbeat');
+      f.advance(1000);
+      if (kept) {
+        await whileOnline(() => assert.ok(claims().slice(rejected + 1).includes(kept.workspaceId), 'the other Workspace kept heartbeating'), 3 * v1.heartbeatMs);
+      } else {
+        await whileOnline(() => assert.ok(claims().length >= rejected + 3, 'the empty Runtime sent two subsequent heartbeats'), 3 * v1.heartbeatMs);
+        assert.ok(claims().slice(rejected + 1).every(scope => scope === null), 'an empty inventory sent only unscoped heartbeats');
+      }
+      assert.equal(claims().slice(rejected + 1).includes(dropped.workspaceId), false);
+      assert.equal(await readFile(join(dropped.path, 'marker'), 'utf8'), 'Host file');
+      const projects = await (await f.request('/api/projects', 'GET', operator)).json();
+      assert.deepEqual(projects.map((p: { id: string }) => p.id), kept ? [kept.projectId] : []);
+      if (kept) assert.equal(projects[0].hostRuntime.status, 'online');
+      else {
+        const beforeRegister = claims().length;
+        const replacement = await register(dropped.path);
+        assert.notEqual(replacement.projectId, dropped.projectId);
+        await whileOnline(() => assert.ok(claims().slice(beforeRegister).includes(replacement.workspaceId), 'up discovered the new registration'), 2 * v1.heartbeatMs);
+      }
+      const runtime = await runtimeStatus();
+      assert.ok(runtime.lastSeenAt! > afterNack, 'later heartbeats renewed the same connection');
+      assert.deepEqual([runtime.id, runtime.status, runtime.generation], [dropped.runtimeId, 'online', 1]);
+    })));
+});
+
+test('a delayed workspace rejection preserves a concurrent registration of the same path', { timeout: 12_000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { receipts, register, up } = await hostCli(f);
+  const path = join(f.directory, 'src');
+  await mkdir(path);
+  const old = await register(path);
+  assert.equal((await f.request('/api/projects/' + old.projectId, 'DELETE', operator)).status, 200);
+  let nackReady = false, sendNack!: () => void;
+  const holdNack = new Promise<void>(resolve => { sendNack = resolve; });
+  const heartbeat = f.store.heartbeat.bind(f.store);
+  t.mock.method(f.store, 'heartbeat', async (...args: Parameters<typeof heartbeat>) => {
+    const rejected = await heartbeat(...args);
+    if (rejected) {
+      assert.equal(args[2]?.projectId, old.projectId, 'the CLI included the Project ID negotiated during upgrade');
+      nackReady = true;
+      await holdNack;
+    }
+    return rejected;
+  });
+  const child = up();
+  const exited = once(child, 'exit');
+  t.after(async () => { sendNack(); child.kill(); await exited; });
+  try {
+    await t.waitFor(() => assert.ok(nackReady, 'the Gateway produced a rejection for the old binding'), { timeout: 5000 });
+    const fresh = await register(path);
+    assert.equal(fresh.workspaceId, old.workspaceId);
+    assert.notEqual(fresh.projectId, old.projectId);
+    sendNack();
+    await t.waitFor(async () => {
+      const files = await readdir(receipts);
+      const contents = await Promise.all(files.map(async file => JSON.parse(await readFile(join(receipts, file), 'utf8'))));
+      assert.deepEqual(contents, [{ workspaceId: fresh.workspaceId, projectId: fresh.projectId, path }]);
+    }, { timeout: 5000 });
+    assert.equal(child.exitCode, null);
+    const [runtime] = await (await f.request('/api/runtimes', 'GET', operator)).json();
+    assert.deepEqual([runtime.status, runtime.generation], ['online', 1]);
+  } finally { sendNack(); }
+});

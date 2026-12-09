@@ -383,6 +383,52 @@ test('WSL Claude catches up when HTTP history arrives after an empty SSE snapsho
   await expect(page.getByText('新首页')).toBeVisible();
 });
 
+test('WSL Claude keeps an empty new binding when initial HTTP history returns from the old thread', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
+  ui.projects.set(project.id, project);
+  const initial = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
+    settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'terminal', owner: 'idle' },
+    turns: [], historyNextCursor: null };
+  const rebound = { ...initial, threadId: '00000000-0000-4000-8000-000000000002' };
+  ui.sessions.set(initial.id, initial);
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  await page.addInitScript(session => {
+    window.EventSource = class {
+      constructor() {
+        window.emitTestSession = message => this.onmessage?.({ data: JSON.stringify(message) });
+        queueMicrotask(() => window.emitTestSession({ type: 'snapshot', session }));
+      }
+      close() {}
+    };
+  }, initial);
+  let markStarted, releaseHistory;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const blocked = new Promise(resolve => { releaseHistory = resolve; });
+  await page.route('**/api/sessions/old-session', async route => {
+    markStarted();
+    await blocked;
+    return route.fulfill({ json: { ...initial, turns: [{ id: 'old-turn', prompt: '旧线程的历史消息', images: [], items: [],
+      status: 'completed', startedAt: '2026-01-01T00:00:00Z' }], historyNextCursor: 'before:old-turn' } });
+  });
+
+  await page.goto('/sessions/old-session');
+  await started;
+  await expect(page.getByText(`claude --resume ${initial.threadId}`, { exact: true })).toBeVisible();
+  const loading = page.getByText('正在加载历史消息…', { exact: true });
+  await expect(loading).toBeVisible();
+  await page.evaluate(session => window.emitTestSession({ type: 'state', session }), rebound);
+  const newThread = page.getByText(`claude --resume ${rebound.threadId}`, { exact: true });
+  await expect(newThread).toBeVisible();
+  releaseHistory();
+  await expect(loading).toHaveCount(0);
+  await expect(page.getByText('旧线程的历史消息', { exact: true })).toHaveCount(0);
+  await expect(newThread).toBeVisible();
+  await expect(button(page, '加载更早消息')).toHaveCount(0);
+});
+
 test('WSL Claude keeps a failed SSE gap reachable while an older request finishes', async ({ page, ui }) => {
   const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
     runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,

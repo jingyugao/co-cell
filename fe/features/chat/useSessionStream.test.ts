@@ -35,6 +35,80 @@ test('manual older request cannot advance past a newer unresolved gap', async ()
   coordinator.close();
 });
 
+const pendingQuestion = { id: 'question', questions: [{ title: 'Continue?' }], createdAt: now,
+  blocking: true, status: 'pending' as const };
+
+for (const status of ['completed', 'failed', 'cancelled'] as const) {
+  test(`a manual page finishing after SSE catch-up preserves the ${status} native turn`, async () => {
+    const older = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+    const catchUp = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+    const running = { ...turn('web-turn', now), nativeTurnId: 'native-turn', status: 'running' as const,
+      userInputRequests: [pendingQuestion] };
+    const finished: Turn = { ...running, id: 'native-turn', nativeTurnId: undefined, status,
+      items: turn('final-answer', now).items,
+      userInputRequests: status === 'completed' ? [{ ...pendingQuestion, status: 'answered', answer: 'yes' }] : [] };
+    let current: Session = { ...base, turns: [running], historyNextCursor: 'before:web-turn' };
+    const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, cursor => {
+      if (cursor === 'before:web-turn') return older.promise;
+      assert.equal(cursor, 'before:latest');
+      return catchUp.promise;
+    }, () => {}, 0);
+    coordinator.accept(current);
+    const manual = coordinator.loadOlder();
+    coordinator.accept({ ...base, turns: [turn('latest', '2026-09-25T00:00:00.000Z')], historyNextCursor: 'before:latest' });
+    catchUp.resolve({ turns: [finished], nextCursor: 'before:native-turn' });
+    await tick();
+    assert.equal(current.turns.find(value => value.id === finished.id)?.status, status);
+
+    older.resolve({ turns: [turn('older', '2026-09-23T00:00:00.000Z'), running], nextCursor: null });
+    assert.equal(await manual, true);
+    const resolved = current.turns.find(value => (value.nativeTurnId ?? value.id) === finished.id);
+    assert.equal(resolved?.status, status);
+    assert.deepEqual(resolved.items, finished.items);
+    assert.deepEqual(resolved.userInputRequests, finished.userInputRequests);
+    assert.deepEqual(current.turns.map(value => value.id), ['older', 'native-turn', 'latest']);
+    assert.equal(current.historyNextCursor, null);
+    coordinator.close();
+  });
+}
+
+test('a late manual page does not reopen an answered question on a still-running turn', async () => {
+  const older = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+  const running = { ...turn('running', now), status: 'running' as const, userInputRequests: [pendingQuestion] };
+  const answered = { ...running, userInputRequests: [{ ...pendingQuestion, status: 'answered' as const, answer: 'yes' }] };
+  let current: Session = { ...base, turns: [running], historyNextCursor: 'before:running' };
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, () => older.promise, () => {}, 0);
+  coordinator.accept(current);
+  const manual = coordinator.loadOlder();
+  coordinator.accept({ ...current, turns: [answered] });
+  await tick();
+  assert.deepEqual(current.turns[0].userInputRequests, answered.userInputRequests);
+
+  older.resolve({ turns: [running], nextCursor: null });
+  assert.equal(await manual, true);
+  assert.deepEqual(current.turns[0].userInputRequests, answered.userInputRequests);
+  coordinator.close();
+});
+
+test('a manual page can finish a running turn while preserving newer answers', async () => {
+  const older = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+  const running = { ...turn('running', now), status: 'running' as const, userInputRequests: [pendingQuestion] };
+  const answered = { ...running, userInputRequests: [{ ...pendingQuestion, status: 'answered' as const, answer: 'yes' }] };
+  let current: Session = { ...base, turns: [running], historyNextCursor: 'before:running' };
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, () => older.promise, () => {}, 0);
+  coordinator.accept(current);
+  const manual = coordinator.loadOlder();
+  coordinator.accept({ ...current, turns: [answered] });
+  await tick();
+
+  older.resolve({ turns: [{ ...running, status: 'completed', userInputRequests: [pendingQuestion,
+    { ...pendingQuestion, id: 'obsolete' }] }], nextCursor: null });
+  assert.equal(await manual, true);
+  assert.equal(current.turns[0].status, 'completed');
+  assert.deepEqual(current.turns[0].userInputRequests, answered.userInputRequests);
+  coordinator.close();
+});
+
 test('new snapshots abort obsolete slow catch-up and immediately publish latest control state', async () => {
   let current = { ...base, turns: [turn('1', now)], historyNextCursor: 'before:1' } as Session;
   const calls: { cursor: string; signal: AbortSignal; page: ReturnType<typeof deferred<{ turns: Turn[]; nextCursor: string | null }>> }[] = [];
@@ -101,6 +175,25 @@ test('rebinding aborts old manual and automatic pages and advances the new histo
   await tick();
   assert.equal(current.historyNextCursor, null);
   assert.ok(!current.turns.some(value => value.id === 'old'));
+  coordinator.close();
+});
+
+test('an initial read cannot publish across two binding changes back to the same thread', async () => {
+  let current: Session = base;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; },
+    async () => assert.fail('unexpected older page'), () => {}, 0);
+  coordinator.accept(base);
+  const oldResponse = deferred<Session>();
+  const oldRead = oldResponse.promise.then(coordinator.beginInitialRead());
+  coordinator.accept({ ...base, threadId: 'other-thread' });
+  coordinator.accept({ ...base, title: 'rebound' });
+  oldResponse.resolve({ ...base, turns: [turn('old', now)] });
+  await oldRead;
+  assert.equal(current.title, 'rebound');
+  assert.equal(current.turns.length, 0);
+
+  coordinator.beginInitialRead()({ ...current, turns: [turn('current', now)] });
+  assert.deepEqual(current.turns.map(value => value.id), ['current']);
   coordinator.close();
 });
 

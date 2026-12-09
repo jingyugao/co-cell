@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Session, Turn } from '../../../protocol/types.js';
+import type { Session, SessionTurnPage, Turn } from '../../../protocol/types.js';
 import { HostHistoryCoordinator, mergeSession, reconcileHostHistory } from './useSessionStream.js';
 import { applySdkEvent } from '../../../util/session-events.js';
 
@@ -37,6 +37,74 @@ test('manual older request cannot advance past a newer unresolved gap', async ()
 
 const pendingQuestion = { id: 'question', questions: [{ title: 'Continue?' }], createdAt: now,
   blocking: true, status: 'pending' as const };
+
+for (const firstResponse of ['manual', 'automatic'] as const) {
+  test(`overlapping Claude pages keep the fuller turn when the ${firstResponse} page publishes first`, async t => {
+    const automatic = deferred<SessionTurnPage>();
+    const manual = deferred<SessionTurnPage>();
+    const nativeId = '00000000-0000-4000-8000-000000000001';
+    const answer = { id: '00000000-0000-4000-8000-000000000002-0', type: 'agent_message' as const, text: 'Opening.' };
+    const tool = { id: 'toolu_command', type: 'command_execution' as const, command: 'pwd',
+      status: 'in_progress' as const, aggregated_output: '' };
+    const oldTurn = { ...turn(nativeId, now), items: [answer, tool], userInputRequests: [pendingQuestion] };
+    const answered = [{ ...pendingQuestion, status: 'answered' as const, answer: 'yes' }];
+    const shown = { ...oldTurn, completedAt: now, userInputRequests: answered };
+    const fuller: Turn = { ...oldTurn, items: [
+      { ...answer, text: 'Opening. Workspace is ready.' },
+      { ...tool, status: 'completed', aggregated_output: '/workspace' },
+    ] };
+    const older = turn('older', '2026-09-23T00:00:00.000Z');
+    const oldest = turn('oldest', '2026-09-22T00:00:00.000Z');
+    const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+    const nextCursor = `before:${nativeId}`;
+    const requests: string[] = [];
+    const errors: unknown[] = [];
+    let current: Session = { ...local, turns: [shown], historyNextCursor: nextCursor };
+    const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, cursor => {
+      requests.push(cursor);
+      if (requests.length === 1) return automatic.promise;
+      if (requests.length === 2) return manual.promise;
+      return Promise.resolve({ turns: [oldest, older], nextCursor: null });
+    }, error => errors.push(error), 0);
+    t.after(() => coordinator.close());
+    coordinator.accept(current);
+    coordinator.accept({ ...local, turns: [turn('latest', '2026-09-25T00:00:00.000Z')], historyNextCursor: 'before:latest' });
+    assert.deepEqual(requests, ['before:latest']);
+    const manualRead = coordinator.loadOlder();
+    assert.deepEqual(requests, ['before:latest', 'before:latest']);
+
+    const publishAutomatic = async () => {
+      automatic.resolve({ turns: [older, oldTurn], nextCursor: 'before:older' });
+      await tick();
+      assert.ok(current.turns.some(value => value.id === older.id));
+    };
+    const publishManual = async () => {
+      manual.resolve({ turns: [fuller], nextCursor });
+      assert.equal(await manualRead, true);
+      assert.deepEqual(current.turns.find(value => value.id === nativeId)?.items, fuller.items);
+      assert.equal(current.historyNextCursor, nextCursor);
+    };
+    if (firstResponse === 'manual') {
+      await publishManual();
+      await publishAutomatic();
+    } else {
+      await publishAutomatic();
+      await publishManual();
+    }
+
+    const result = current.turns.find(value => value.id === nativeId);
+    assert.deepEqual(result?.items, fuller.items);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.completedAt, now);
+    assert.deepEqual(result.userInputRequests, answered);
+    assert.equal(current.historyNextCursor, nextCursor);
+    assert.equal(await coordinator.loadOlder(), true);
+    assert.deepEqual(requests, ['before:latest', 'before:latest', nextCursor]);
+    assert.deepEqual(current.turns.map(value => value.id), [oldest.id, older.id, nativeId, 'latest']);
+    assert.equal(current.historyNextCursor, null);
+    assert.deepEqual(errors, []);
+  });
+}
 
 for (const status of ['completed', 'failed', 'cancelled'] as const) {
   test(`a manual page finishing after SSE catch-up preserves the ${status} native turn`, async () => {

@@ -119,7 +119,7 @@ function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
   return index === current.items.length ? items : current.items;
 }
 
-function reconcileManualTurn(turn: Turn, current: Turn | undefined, claude: boolean): Turn {
+function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boolean): Turn {
   if (!current) return turn;
   if (isTerminal(current.status)) {
     // Keep the terminal state and its questions while filling in proven content.
@@ -138,6 +138,21 @@ function reconcileManualTurn(turn: Turn, current: Turn | undefined, claude: bool
   }
   return { ...turn, id: current.id, nativeTurnId: current.nativeTurnId ?? turn.nativeTurnId,
     userInputRequests: requests.size ? [...requests.values()] : undefined };
+}
+
+function reconcileHistoryPageTurns(current: Session, turns: Turn[]): Turn[] {
+  const turnIndexes = new Map<string, number>();
+  current.turns.forEach((turn, index) => {
+    if (!turnIndexes.has(turn.id)) turnIndexes.set(turn.id, index);
+    if (turn.nativeTurnId && !turnIndexes.has(turn.nativeTurnId)) turnIndexes.set(turn.nativeTurnId, index);
+  });
+  const claude = current.agentKind === 'claude-code';
+  return turns.map(turn => {
+    const idMatch = turnIndexes.get(turn.id);
+    const nativeMatch = turn.nativeTurnId ? turnIndexes.get(turn.nativeTurnId) : undefined;
+    const index = Math.min(idMatch ?? current.turns.length, nativeMatch ?? current.turns.length);
+    return reconcileHistoryTurn(turn, current.turns[index], claude);
+  });
 }
 
 export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>): Promise<Session> {
@@ -167,7 +182,10 @@ export async function reconcileHostHistory(current: Session, incoming: Session, 
     cursor = page.nextCursor;
   }
   let result = current;
-  for (const page of pages.reverse()) result = mergeSession(result, { ...incoming, turns: page.turns }, true);
+  for (const page of pages.reverse()) {
+    const turns = incoming.agentKind === 'claude-code' ? reconcileHistoryPageTurns(result, page.turns) : page.turns;
+    result = mergeSession(result, { ...incoming, turns }, true);
+  }
   return mergeSession(result, incoming, true);
 }
 
@@ -235,9 +253,13 @@ export class HostHistoryCoordinator {
         if (this.closed || controller.signal.aborted || revision !== this.revision) return;
         this.active = null;
         const newest = this.latest ?? incoming;
-        this.anchor = mergeSession(next, newest, true);
+        const caughtUp = mergeSession(next, newest, true);
+        this.anchor = caughtUp;
         const latest = this.get();
-        const combined = mergeSession(mergeSession(latest, next, true), newest, true);
+        // Manual pagination may have filled in a turn since catch-up started.
+        const combined = latest?.agentKind === 'claude-code'
+          ? mergeSession(latest, { ...caughtUp, turns: reconcileHistoryPageTurns(latest, caughtUp.turns) }, true)
+          : mergeSession(mergeSession(latest, next, true), newest, true);
         this.publish({ ...combined, historyNextCursor: latest?.historyNextCursor === incoming.historyNextCursor
           ? next.historyNextCursor : latest?.historyNextCursor });
       } catch (error) {
@@ -262,8 +284,7 @@ export class HostHistoryCoordinator {
       const current = this.get();
       if (!current || current.id !== initial?.id || current.threadId !== initial.threadId) return false;
       beforeMerge?.();
-      const turns = page.turns.map(turn => reconcileManualTurn(turn, current.turns.find(previous => sameTurn(previous, turn)),
-        current.agentKind === 'claude-code'));
+      const turns = reconcileHistoryPageTurns(current, page.turns);
       const merged = mergeSession(current, { ...current, turns }, true);
       this.publish({ ...merged, historyNextCursor: current.historyNextCursor === cursor ? page.nextCursor : current.historyNextCursor });
       // When no catch-up is in flight, manual pagination also advances the

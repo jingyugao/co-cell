@@ -65,6 +65,28 @@ export async function readClaudeNativeHistory(configDirectory, cwd, sessionId) {
   return value;
 }
 
+/** Inspect the latest conversational record and its ancestry for a writer handoff. */
+export async function readClaudeConversationHead(configDirectory, cwd, sessionId, ancestor) {
+  const { value } = await readTranscript(transcriptPath(configDirectory, cwd, sessionId), bytes => {
+    const parents = new Map();
+    let headUuid;
+    for (const record of transcriptRecords(bytes, cwd, sessionId)) {
+      if (record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
+      parents.set(record.uuid, record.parentUuid ?? record.logicalParentUuid);
+      if (record.type === 'user' || record.type === 'assistant') headUuid = record.uuid;
+    }
+    if (!headUuid) throw new Error('无法确认 Claude 会话父链');
+    if (!ancestor) return { headUuid, follows: true };
+    const seen = new Set();
+    for (let node = headUuid; node && !seen.has(node); node = parents.get(node)) {
+      if (node === ancestor) return { headUuid, follows: true };
+      seen.add(node);
+    }
+    return { headUuid, follows: false };
+  });
+  return value;
+}
+
 function importHistory(records, modifiedAt) {
   const turns = [];
   const tools = new Map();
@@ -72,6 +94,11 @@ function importHistory(records, modifiedAt) {
   for (const record of records) {
     if (record.isSidechain || record.type === 'attachment' || (record.type === 'system' && record.subtype === 'compact_boundary')) incomplete = true;
     if (record.isSidechain || !['user', 'assistant'].includes(record.type)) continue;
+    if (record.type === 'user' && record.turnOrigin === 'task_notification') {
+      // Project completed notification branches separately using the Box reader.
+      current = undefined;
+      continue;
+    }
     const content = contentParts(record);
     if (!content) continue;
     const stamp = validTimestamp(record.timestamp) ? record.timestamp : new Date(0).toISOString();
@@ -198,10 +225,15 @@ export function unmappedClaudeNotifications(turns, notifications) {
   const turnIds = new Set(turns.map(turn => turn.id));
   const messageIds = new Set(turns.flatMap(turn => turn.items.filter(item => item.type === 'agent_message')
     .map(item => item.id.replace(/^agent_message_chunk:/, ''))));
-  return notifications.filter(turn => {
-    const ids = turn.items.map(item => item.id.replace(/^agent_message_chunk:/, ''));
-    if (turnIds.has(turn.id) || ids.some(id => messageIds.has(id))) return false;
-    for (const id of ids) messageIds.add(id);
-    return true;
+  return notifications.flatMap(turn => {
+    if (turnIds.has(turn.id)) return [];
+    turnIds.add(turn.id);
+    const items = turn.items.filter(item => {
+      const id = item.id.replace(/^agent_message_chunk:/, '');
+      if (messageIds.has(id)) return false;
+      messageIds.add(id);
+      return true;
+    });
+    return items.length ? [{ ...turn, items }] : [];
   });
 }

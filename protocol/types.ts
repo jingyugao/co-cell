@@ -294,6 +294,8 @@ export interface Session {
   nativeHistoryPath?: string;
   /** Transient Codex history failure; never replaced with a MySQL transcript. */
   historyError?: string;
+  /** Current writer of a WSL Claude conversation, observed by the Host Connector. */
+  claudeWriter?: import('./runtime-connector.js').ClaudeWriterState;
   title: string;
   settings: Settings;
   status: SessionStatus;

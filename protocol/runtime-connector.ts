@@ -81,6 +81,13 @@ export type NativeConversationImportResult = {
   error?: string;
   code?: string;
 };
+export const claudeWriterMode = z.enum(['cocell', 'terminal']);
+export const claudeWriterState = z.object({
+  mode: claudeWriterMode,
+  owner: z.enum(['idle', 'cocell', 'terminal', 'conflict', 'unknown']),
+  headUuid: z.uuid().optional(),
+});
+export type ClaudeWriterState = z.infer<typeof claudeWriterState>;
 export const nativeConversationDiscovery = operation.extend({ cursor });
 export interface NativeConversationCandidate { nativeId: string; title: string; updatedAt: string }
 export interface NativeConversationPage { conversations: NativeConversationCandidate[]; nextCursor?: string | null }
@@ -90,6 +97,7 @@ export const executionOperation = z.discriminatedUnion('action', [
   nativeConversationDiscovery.extend({ action: z.literal('discover') }),
   nativeConversationImport.extend({ action: z.literal('import'), sessionId: z.uuid() }),
   conversation.extend({ action: z.literal('history'), cursor, limit: z.number().int().min(1).max(20).optional() }),
+  conversation.extend({ action: z.literal('claude-writer'), agentKind: z.literal('claude-code'), mode: claudeWriterMode }),
   mutation.extend({ action: z.literal('submit'), prompt: z.string().min(1).max(200_000), claudeConfig: claudeConfig.optional(),
     codexModel: z.string().min(1).max(200).optional() }),
   mutation.extend({ action: z.literal('stop') }),

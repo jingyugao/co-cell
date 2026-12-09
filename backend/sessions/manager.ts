@@ -1298,7 +1298,7 @@ export class SessionManager {
       const page = await this.requireRegisteredHost().history(session, undefined, limit, signal);
       const metadata = { ...session, threadId: page.nativeId };
       const view = session.agentKind === 'claude-code'
-        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length,
+        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeWriter: page.claudeWriter,
           status: sessionStatusFromTurns(page.turns), historyNextCursor: null }
         : this.nativeSessionView(metadata, page);
       if (page.status === 'active') view.status = 'running';
@@ -1312,6 +1312,13 @@ export class SessionManager {
 
   async discoverRegisteredConversations(projectId: string, agentKind: AgentKind, cursor?: string, signal?: AbortSignal) {
     return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
+  }
+
+  async changeClaudeWriter(id: string, mode: NonNullable<Session['claudeWriter']>['mode']) {
+    const session = await this.readMetadata(id);
+    if (session.agentKind !== 'claude-code' || !this.registeredHostSession(session))
+      throw new HttpError(404, '此会话不支持 Claude WSL 写入交接');
+    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, mode));
   }
 
   async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
@@ -2444,7 +2451,7 @@ export class SessionManager {
     if (registered || stored.agentKind === 'claude-code') {
       const view = registered ? await this.readRegisteredHostSession(stored, watch)
         : await this.readClaudeSession(stored, watch);
-      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt,
+      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter,
         !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
       if (this.subscriptionPolls.get(id) === watch && watch.last !== key) {
         watch.last = key;

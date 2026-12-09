@@ -152,14 +152,17 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   await once(ws, 'message');
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
+  let writer = { mode: 'cocell', owner: 'idle' };
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
     const nativeId = ids[operation.agentKind as keyof typeof ids];
     if (operation.action === 'submit') submitted.push(operation);
+    if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
       : operation.action === 'import' ? { nativeId } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
-      : { nativeId, turns: [], status: 'notLoaded' };
+      : operation.action === 'claude-writer' ? { claudeWriter: writer }
+      : { nativeId, turns: [], status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined };
     ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
   });
   const response = await f.request('/api/config?projectId=' + workspace.projectId, 'GET', operator);
@@ -176,6 +179,13 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     const claude = session.agentKind === 'claude-code';
     const option = claude ? config.claudeModelOptions[1] : config.modelOptions[2];
     const path = '/api/sessions/' + session.id;
+    const handoff = await f.request(path + '/claude-writer', 'POST', operator, { mode: 'terminal' });
+    assert.equal(handoff.status, claude ? 200 : 404);
+    if (claude) {
+      assert.deepEqual((await handoff.json()).claudeWriter, { mode: 'terminal', owner: 'idle' });
+      assert.deepEqual((await (await f.request(path, 'GET', operator)).json()).claudeWriter, writer);
+      assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
+    }
     assert.equal(session.settings.modelEntryId, 'host-connector');
     const rejected = await f.request(path, 'PATCH', operator, { settings: { model: 'hidden', modelEntryId: 'hidden' } });
     assert.equal(rejected.status, 400);

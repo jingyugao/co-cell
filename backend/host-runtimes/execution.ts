@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { AgentKind, Session, Settings, Turn } from '../../protocol/types.js';
 import type { UserInputRequest } from '../../protocol/user-input-types.js';
-import type { HostExecutionOperation, NativeConversationPage } from '../../protocol/runtime-connector.js';
+import { claudeWriterState, type ClaudeWriterState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import { mapAppServerTurn } from '../execution/container-runtime.js';
 import { claudeModelDefaults, claudeModelRequest } from '../execution/claude-box.js';
@@ -26,7 +26,7 @@ export function stableHostId(...parts: string[]) {
 }
 
 const history = z.object({ nativeId: z.uuid().nullable(), turns: z.array(z.unknown()), nextCursor: z.string().nullish(), status: z.string().optional(),
-  questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional() });
+  questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional(), claudeWriter: claudeWriterState.optional() });
 const candidatePage = z.object({ conversations: z.array(z.object({ nativeId: z.uuid(), title: z.string(), updatedAt: z.string() })), nextCursor: z.string().nullish() });
 const binding = z.object({ nativeId: z.uuid(), title: z.string().optional() });
 const acceptedTurn = z.object({ nativeId: z.uuid().optional(), turnId: z.string().min(1) });
@@ -90,6 +90,11 @@ export class RegisteredHostExecution {
 
   async stop(session: Session, requestId: string) {
     await this.request(session, { action: 'stop', sessionId: session.id, agentKind: session.agentKind ?? 'codex', requestId });
+  }
+
+  async changeClaudeWriter(session: Session, mode: ClaudeWriterState['mode']) {
+    return verify(z.object({ claudeWriter: claudeWriterState }),
+      await this.request(session, { action: 'claude-writer', sessionId: session.id, agentKind: 'claude-code', mode }));
   }
 
   private request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {

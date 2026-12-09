@@ -842,7 +842,7 @@ export default function App() {
     finally { setBusy(false); }
   }
   const contextUsage = session?.contextUsage;
-  const baseSuggestions = sandbox ? [ { icon: 'code' as const, title: '创建一个示例项目', text: '在当前 Sandbox 工作目录创建一个简单的 TypeScript 示例项目，并运行验证。' }, { icon: 'terminal' as const, title: '检查运行环境', text: '检查当前 Sandbox 环境的工作目录、已安装工具和运行时版本。' }, { icon: 'folder' as const, title: '查看工作区', text: '查看当前 Sandbox 工作目录的文件，并介绍已有项目；如果目录为空，告诉我。' } ] : [ { icon: 'code' as const, title: '了解这个项目', text: '阅读当前项目，介绍目录结构、技术栈和核心流程。' }, { icon: 'terminal' as const, title: '检查代码质量', text: '检查当前项目的代码，找出潜在 bug，说明原因并提出修复建议。' }, { icon: 'branch' as const, title: '梳理当前改动', text: '查看当前 Git 改动，总结修改内容，并检查是否有遗漏。' } ];
+  const baseSuggestions = sandbox ? [ { icon: 'code' as const, title: '任务协调者', text: '你是任务协调者，只负责拆解和分派任务、跟踪进度，并向我汇报结果和阻塞。把具体执行和验证交给 Codex。收到我的任务后再开始安排。' }, { icon: 'terminal' as const, title: '检查运行环境', text: '检查当前 Sandbox 环境的工作目录、已安装工具和运行时版本。' }, { icon: 'folder' as const, title: '查看工作区', text: '查看当前 Sandbox 工作目录的文件，并介绍已有项目；如果目录为空，告诉我。' } ] : [ { icon: 'code' as const, title: '了解这个项目', text: '阅读当前项目，介绍目录结构、技术栈和核心流程。' }, { icon: 'terminal' as const, title: '检查代码质量', text: '检查当前项目的代码，找出潜在 bug，说明原因并提出修复建议。' }, { icon: 'branch' as const, title: '梳理当前改动', text: '查看当前 Git 改动，总结修改内容，并检查是否有遗漏。' } ];
 
   const suggestions = project?.requirementUrl ? [
     { icon: 'code' as const, title: '阅读需求并产出技术方案', description: '阅读飞书需求，结合业务模块和实际代码整理技术方案。', text: requirementPrompt(project) },

@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 
 const schema = z.object({ sharedDirectory: z.object({
-  enabled: z.boolean(), hostPath: z.string(), nodeName: z.string(),
+  enabled: z.boolean(), hostPath: z.string(), nodeName: z.string(), publisherHostPath: z.string().optional(),
 }).strict() }).strict();
 
 export async function loadSharedMountConfig(path = process.env.COCELL_MOUNTS_CONFIG) {

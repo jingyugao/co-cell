@@ -16,6 +16,9 @@ const updated = 'Agent 已更新；项目重建 Sandbox 后生效';
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const region = (page, name) => page.getByRole('region', { name, exact: true });
 const mutations = calls => calls.filter(call => call.method !== 'GET');
+// The app refreshes the project index even while the Agent editor is open.
+const projectRuntimeCalls = calls => calls.filter(({ method, path }) =>
+  /^\/api\/(?:projects|sandboxes)(?:\/|$)/.test(path) && (method !== 'GET' || path !== '/api/projects'));
 
 async function mockAgents(page, ui) {
   const review = {
@@ -235,7 +238,7 @@ test('Agent overview binds latest, reads the pinned revision, updates and remove
     { method: 'PUT', path: `${bindingsPath}/${encodeURIComponent(reviewId)}`, body: { expectedRevision: '1'.padStart(64, '0') }, query: {} },
     { method: 'DELETE', path: `${bindingsPath}/search`, body: { expectedRevision: '2'.padStart(64, '0') }, query: {} },
   ]);
-  expect(ui.calls.slice(runtimeCalls).filter(call => /^\/api\/(?:projects|sandboxes)(?:\/|$)/.test(call.path))).toEqual([]);
+  expect(projectRuntimeCalls(ui.calls.slice(runtimeCalls))).toEqual([]);
 });
 
 test('Agent overview requires an explicit refresh after a stale binding change', async ({ page, ui }) => {
@@ -293,6 +296,7 @@ test('Agent overview toggles CoCell independently and copies the old pinned Skil
 
 test('Agent overview opens AGENTS and docs editing explicitly and retains conflicts and unsaved drafts', async ({ page, ui }, testInfo) => {
   const control = await mockAgents(page, ui);
+  await page.clock.install();
   await open(page);
   const runtimeCalls = ui.calls.length;
   await button(region(page, 'AGENTS.md'), '编辑 AGENTS.md').click();
@@ -302,6 +306,10 @@ test('Agent overview opens AGENTS and docs editing explicitly and retains confli
   await expect(button(page, '新建 skill')).toHaveCount(0);
   await expect(button(page, '导入 GitHub skill')).toHaveCount(0);
   await content.fill('# 未保存草稿');
+  const projectReads = ui.count('GET', '/api/projects');
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => ui.count('GET', '/api/projects')).toBeGreaterThan(projectReads);
+  await expect(content).toHaveValue('# 未保存草稿');
   page.once('dialog', dialog => dialog.dismiss());
   await button(region(page, 'Agent 列表'), '运维 Agent').click();
   await expect(content).toHaveValue('# 未保存草稿');
@@ -345,7 +353,7 @@ test('Agent overview opens AGENTS and docs editing explicitly and retains confli
     { method: 'PUT', path: filesPath, query: {}, body: { path: 'AGENTS.md', content: '# 已更新团队规则', version: latestRevision } },
     { method: 'POST', path: filesPath, query: {}, body: { path: 'docs/new.md', content: '# 新参考文档' } },
   ]);
-  expect(ui.calls.slice(runtimeCalls).filter(call => /^\/api\/(?:projects|sandboxes)(?:\/|$)/.test(call.path))).toEqual([]);
+  expect(projectRuntimeCalls(ui.calls.slice(runtimeCalls))).toEqual([]);
 });
 
 test('Agent overview and secondary editors stay usable at 320px', async ({ page, ui }) => {
@@ -389,5 +397,5 @@ test('Agent overview sends Skill editing to the latest library version without c
   await page.goBack();
   await expect(region(page, 'Skills').getByText('aaaaaaaa', { exact: true })).toBeVisible();
   expect(mutations(control.calls)).toEqual([]);
-  expect(ui.calls.slice(runtimeCalls).filter(call => /^\/api\/(?:projects|sandboxes)(?:\/|$)/.test(call.path))).toEqual([]);
+  expect(projectRuntimeCalls(ui.calls.slice(runtimeCalls))).toEqual([]);
 });

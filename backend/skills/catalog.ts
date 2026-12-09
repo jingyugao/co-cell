@@ -241,6 +241,12 @@ export class SkillCatalog {
     return { name, description, source, files };
   }
 
+  async snapshotForBuild(id: string, revision: string): Promise<{ name: string; description: string; source: SkillSource; files: AssetFile[] }> {
+    if (!builtinId(id)) return this.snapshot(id, revision);
+    const { summary, files } = await this.loadBuiltin(id, revision);
+    return { name: summary.name, description: summary.description, source: summary.source, files };
+  }
+
   private async publishVersion(revision: string, manifest: string, files: AssetFile[]) {
     const destination = join(this.versions, revision);
     const existing = () => readFile(join(destination, 'manifest.json'), 'utf8').catch(error => {

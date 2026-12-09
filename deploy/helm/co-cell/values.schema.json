@@ -323,6 +323,10 @@
           "type": "string",
           "pattern": "^$|^/[^\\s]+$"
         },
+        "publisherHostPath": {
+          "type": "string",
+          "pattern": "^$|^/[^\\s]+$"
+        },
         "nodeName": {
           "type": "string"
         }

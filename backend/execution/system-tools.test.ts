@@ -8,7 +8,8 @@ import { SystemTools } from './system-tools.js';
 test('system tools use the active project without acquiring a remote usage lease', async () => {
   const events: string[] = [];
   const tools = new SystemTools({
-    projects: async () => [{ id: 'old', name: 'system', status: 'archived' }, { id: 'current', name: 'system', status: 'active' }] as Project[],
+    projects: async () => [{ id: 'old', name: 'system', status: 'archived' }, { id: 'current', name: 'system', status: 'active' },
+      { id: 'host', workspaceId: 'registered-workspace', name: 'system', status: 'active' }] as Project[],
     enter: async id => { assert.equal(id, 'current'); events.push('enter'); return { sandbox: { id: 'box-current', status: 'ready' } } as ProjectSummary; },
     acquireUsage: async () => { events.push('acquire'); throw new Error('remote lease must not be acquired'); },
     execute: async (boxId, tool, args) => {

@@ -89,6 +89,8 @@ sharedDirectory:
   enabled: false
   # Pre-created node directory owned by the web uid (1000), separate from data.
   hostPath: ""
+  # Optional root-owned Agent Publisher directory containing harness/, records/ and the API queue spool/.
+  publisherHostPath: ""
   # Must match the Cellbox profile's nodeName.
   nodeName: ""
 tolerations: []

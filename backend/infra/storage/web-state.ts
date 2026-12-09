@@ -1,4 +1,5 @@
 import { DefectStore } from '../../projects/defect-store.js';
+import { HostRuntimeStore } from '../../host-runtimes/store.js';
 import { MySqlPreviewGrantStore } from '../../access/preview-grants.js';
 import { ApiResourceStore } from '../../resource-proxy/store.js';
 import type { SecretCrypto } from '../../secrets/crypto.js';
@@ -58,6 +59,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
   private pool: Pool;
   readonly defectRepairs: DefectStore;
   readonly previewGrants: MySqlPreviewGrantStore;
+  readonly hostRuntimes: HostRuntimeStore;
   readonly modelRepository: MySqlModelRepository;
   readonly memoryRepository: MySqlMemoryRepository;
   readonly materialsRepository: MySqlMaterialsRepository;
@@ -71,6 +73,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     this.pool = createPool({ uri: requireMySqlUrl(url), connectionLimit: 10, charset: 'utf8mb4', timezone: 'Z' });
     this.defectRepairs = new DefectStore(this.pool);
     this.previewGrants = new MySqlPreviewGrantStore(this.pool);
+    this.hostRuntimes = new HostRuntimeStore(this.pool);
     this.modelRepository = new MySqlModelRepository(this.pool);
     this.memoryRepository = new MySqlMemoryRepository(this.pool);
     this.materialsRepository = new MySqlMaterialsRepository(this.pool);
@@ -122,6 +125,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       remote_archives_json JSON NULL,pending_sandbox_cleanup_json JSON NULL,pending_volume_cleanup_json JSON NULL,
       archive_cleanup_source_id VARCHAR(200) NULL,lifecycle_history_json JSON NULL,removed_at DATETIME(3) NULL,completed_at DATETIME(3) NULL,
       archived_at DATETIME(3) NULL,created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,agent_profile_id CHAR(36) NULL,
+      workspace_id CHAR(64) NULL UNIQUE,runtime_id CHAR(36) NULL,
       UNIQUE KEY projects_current_box (current_box_id),INDEX projects_status_updated(status,updated_at),INDEX projects_type_week(type,week_of)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
     await this.pool.query(`CREATE TABLE IF NOT EXISTS app_server_events (
@@ -136,8 +140,9 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     if (projectStatus.length && !projectStatus[0].COLUMN_TYPE.includes("'deleting'"))
       await this.pool.query("ALTER TABLE projects MODIFY COLUMN status ENUM('active','completed','archived','deleting') NOT NULL DEFAULT 'active'");
     const [projectColumns] = await this.pool.query<Array<RowDataPacket & { COLUMN_NAME: string }>>(
-      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='projects' AND COLUMN_NAME IN ('sandbox_create_json','agent_profile_id')");
-    for (const [name, definition] of [['sandbox_create_json', 'JSON NULL'], ['agent_profile_id', 'CHAR(36) NULL']]) {
+      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='projects' AND COLUMN_NAME IN ('sandbox_create_json','agent_profile_id','workspace_id','runtime_id')");
+    for (const [name, definition] of [['sandbox_create_json', 'JSON NULL'], ['agent_profile_id', 'CHAR(36) NULL'],
+      ['workspace_id', 'CHAR(64) NULL UNIQUE'], ['runtime_id', 'CHAR(36) NULL']]) {
       if (projectColumns.some(column => column.COLUMN_NAME === name)) continue;
       try { await this.pool.query(`ALTER TABLE projects ADD COLUMN ${name} ${definition}`); }
       catch (error) {
@@ -211,6 +216,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='session_turns' AND INDEX_NAME='session_turns_question_request' LIMIT 1`);
     if (!questionIndex.length) throw new Error('CoCell session_turns question request index is missing; automatic schema migration is disabled.');
     await this.defectRepairs.init();
+    await this.hostRuntimes.init();
     await this.notificationRepository.init();
   }
   async sessionIdForThread(projectId: string, threadId: string) {

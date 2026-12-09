@@ -2,6 +2,7 @@ import { ProjectDefects } from './projects/defects.js';
 import { readMeegleDefects } from './projects/meegle-defects.js';
 import { HttpError } from '../util/errors.js';
 import { AgentProfiles } from './shared-files/agent-profiles.js';
+import { AgentBuilder } from './agent-builder/service.js';
 import { AgentRuntime } from './shared-files/agent-runtime.js';
 import { agentOssPublisher } from './shared-files/agent-oss.js';
 import { ClaudeBoxClient } from './execution/claude-box.js';
@@ -30,7 +31,7 @@ import { isMountedImageRevision } from './images/build-command.js';
 import { createServer } from 'node:http';
 import { loadEnvFile } from 'node:process';
 import { resolve } from 'node:path';
-import { Codex, appServerArgs } from '../packages/agentcore/src/index.mjs';
+import { appServerArgs } from '../packages/agentcore/src/index.mjs';
 import { getRequestListener } from '@hono/node-server';
 import { CellboxError, CellboxSandboxProvider } from '../packages/sandbox/src/providers/cellbox/index.js';
 import { CellboxRuntimeIntegration, CELLBOX_PRODUCT_PATHS } from './sandboxes/cellbox-runtime.js';
@@ -42,6 +43,10 @@ import { createApp } from './app.js';
 import { SessionManager } from './sessions/manager.js';
 import { ContainerCodexRuntime } from './execution/container-runtime.js';
 import { AppServerReader } from './execution/app-server-reader.js';
+import { HostGateway } from './host-runtimes/gateway.js';
+import { createGatewayPeer } from './host-runtimes/gateway-peer.js';
+import { RegisteredHostExecution } from './host-runtimes/execution.js';
+import { connectorV1 } from '../protocol/runtime-connector.js';
 import { createNativeRelay } from './execution/native-relay.js';
 import { ProjectSandboxes } from './sandboxes/project-sandboxes.js';
 import { RuntimeLog } from './infra/diagnostics/runtime-log.js';
@@ -83,9 +88,6 @@ const proxyConfig = process.env.OPENAI_BASE_URL ? { model_provider: 'codex_web_p
 } } } : {};
 const modelConfig = { ...proxyConfig, ...sdkConfig, model_providers: { ...proxyConfig.model_providers, ...sdkConfig.model_providers } };
 const configOverrides = process.env.CODEX_CONFIG_OVERRIDES_JSON ? JSON.parse(process.env.CODEX_CONFIG_OVERRIDES_JSON) : undefined;
-const codex = new Codex({ ...(apiKey ? { apiKey } : {}), ...(process.env.CODEX_PATH ? { codexPathOverride: process.env.CODEX_PATH } : {}),
-  config: modelConfig, ...(configOverrides ? { configOverrides } : {}) });
-
 const runtimeLog = new RuntimeLog({ ...(process.env.RUNTIME_LOG_DIRECTORY ? { directory: resolve(process.env.RUNTIME_LOG_DIRECTORY) } : {}),
   secrets: [apiKey,process.env.COCELL_ACCESS_TOKEN,process.env.HINDSIGHT_API_KEY].filter((value): value is string => Boolean(value)) });
 const secretCrypto = new SecretCrypto(process.env.COCELL_SECRET_MASTER_KEY ?? '');
@@ -129,8 +131,16 @@ const publish = () => publishSharedDirectory(sharedDataRoot, resolve('data'),
 if (coordinator) await coordinator.run('cocell-shared-startup-config', publish);
 else await publish();
 const agentCredentials = new AgentHarnessCredentials(secretCrypto);
-const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills);
+if (process.env.COCELL_AGENT_BUILD_SPOOL && !process.env.COCELL_AGENT_RELEASE_RECORDS)
+  throw new Error('Agent Builder requires the read-only Publisher records mount');
+const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills, process.env.COCELL_AGENT_RELEASE_RECORDS);
 await agents.init();
+const agentOss = skillImportOssConfig();
+const agentBuilder = new AgentBuilder(agents, {
+  catalog: skills, oss: agentOss && { ...agentOss, prefix: process.env.COCELL_AGENT_BUILD_OSS_PREFIX },
+  gitlabOrigin: process.env.COCELL_AGENT_BUILD_GITLAB_ORIGIN,
+}, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator);
+await agentBuilder.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);
   if (!project || project.removedAt) throw new HttpError(404,'项目不存在');
@@ -223,7 +233,7 @@ const webImagesDirectory = resolve(process.env.CODEX_WEB_IMAGES_DIR || 'data/ima
 const archivedReclaimAfterMs = Number(process.env.SANDBOX_ARCHIVED_RECLAIM_AFTER_MS ?? 24 * 60 * 60 * 1000);
 const lifecycleScanIntervalMs = process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS === undefined ? undefined : Number(process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS);
 if (!Number.isFinite(archivedReclaimAfterMs) || archivedReclaimAfterMs < 0) throw new Error('SANDBOX_ARCHIVED_RECLAIM_AFTER_MS must be non-negative');
-manager = new SessionManager(codex, webDataDirectory, defaults, webState, runtime, sandboxWorkingDirectory, runtimeLog,
+manager = new SessionManager(webDataDirectory, defaults, webState, runtime, sandboxWorkingDirectory, runtimeLog,
   webImagesDirectory, {
     onProjectCreate: projectId => secrets.repository.roles.assignDefault(projectId),
     requirementInfo: url => readSystemRequirementInfo(url, systemTools),
@@ -231,7 +241,8 @@ manager = new SessionManager(codex, webDataDirectory, defaults, webState, runtim
     autoCheckpointAfterMs,
     ...(lifecycleScanIntervalMs === undefined ? {} : { scanIntervalMs: lifecycleScanIntervalMs }),
   }, notifications, coordinator);
-const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session));
+const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session),
+  (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal));
 manager.setClaudeRuntime(claude);
 manager.setModelService(models);
 manager.setAgentModels(agentModels);
@@ -292,11 +303,15 @@ const config: AppConfig = { models: availableModels, sandbox: { provider:'cellbo
 const publicUrl=cocellPublicUrl;
 const previewSubdomains=process.env.COCELL_PREVIEW_SUBDOMAINS==='1';
 const publicHost=new URL(publicUrl).host;
+const hostGateway = new HostGateway(webState.hostRuntimes, publicUrl, (event, metadata) => { void runtimeLog.write({ event, ...metadata }); },
+  process.env.COCELL_HOST_GATEWAY_URL ? createGatewayPeer(process.env.COCELL_HOST_GATEWAY_URL, process.env.COCELL_ACCESS_TOKEN!) : undefined);
+manager.setRegisteredHostExecution(new RegisteredHostExecution(hostGateway));
 const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean);
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
   inventory, new SharedFiles(sharedDataRoot, true, coordinator), notifications,
-  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, apiResources, agents, projectDefects, agentModels,
-  skills, skillImports);
+  { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,hostGateway,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, apiResources, agents, projectDefects, agentModels,
+  skills, skillImports, agentRuntime, agentBuilder);
+agentBuilder.start(error => { void runtimeLog.write({ event: 'agent.build_worker_error', error }); });
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);
 else { const { createServer: createViteServer } = await import('vite'); vite = await createViteServer({ server: { middlewareMode: true, ws:false, hmr:false }, appType: 'spa' }); }
@@ -338,6 +353,10 @@ const server = createServer((request, response) => {
   })().catch(error => { void runtimeLog.write({ event: 'preview.request_failed', error }); response.destroy(); });
 });
 server.on('upgrade', (request, socket, head) => {
+  if (request.url === connectorV1.connect && request.headers.host?.toLowerCase() === publicHost) {
+    void hostGateway.upgrade(request, socket, head);
+    return;
+  }
   if (nativeRelay.matches(request)) {
     void nativeRelay.upgrade(request, socket as import('node:net').Socket, head).catch(() => socket.destroy());
     return;
@@ -353,8 +372,9 @@ let shuttingDown = false;
 // Periodic sandbox archive for active projects — every 30 minutes
 const archiveInterval = setInterval(() => { void manager.scheduledArchive().catch(() => {}); }, 60 * 1000);
 archiveInterval.unref();
-async function shutdown() { if (shuttingDown) return; shuttingDown = true; server.close(); await nativeRelay.close(); await previewProxy?.close(); await reports.close(); await knowledge.close(); await memory.close(); await manager.close(); await cellboxRuntime.close();
+async function shutdown() { if (shuttingDown) return; shuttingDown = true; server.close(); await hostGateway.close(); await nativeRelay.close(); await previewProxy?.close(); await reports.close(); await knowledge.close(); await memory.close(); await manager.close(); await cellboxRuntime.close();
   clearInterval(archiveInterval);
+  await agentBuilder.close();
   if (taskCoordinator !== coordinator) await taskCoordinator.close();
   await coordinator?.close();
   await runtimeLog.write({ event: 'service.stopped' }); await runtimeLog.flush(); await vite?.close(); server.closeAllConnections(); await shutdownTracing?.(); }

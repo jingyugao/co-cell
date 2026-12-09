@@ -3,10 +3,14 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { readClaudeModelSettings } from './model-settings.mjs';
+import { createClaudeNotificationReader, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { observeClaudeWriters } from './native-writer.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15,11 +19,18 @@ const envNames = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPI
 const effortLevels = new Set(['default', 'low', 'medium', 'high', 'xhigh', 'max']);
 const timestamp = () => new Date().toISOString();
 const inputText = value => [{ type: 'text', text: value }];
-const failure = (status, message) => Object.assign(new Error(message), { status });
+const failure = (status, message, code) => Object.assign(new Error(message), { status, code });
 
 /** The process lives in the Box and owns the adapter independently of HTTP clients. */
-export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel, host = '127.0.0.1', port = 4501 } = {}) {
+export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel,
+  host = '127.0.0.1', port = 4501, localToken } = {}) {
   if (!directory || !isAbsolute(directory)) throw new Error('An absolute ACP state directory is required');
+  const local = localToken !== undefined;
+  const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
+  const readNotifications = createClaudeNotificationReader(configDirectory);
+  const authorization = local ? Buffer.from('Bearer ' + localToken) : undefined;
+  if (local && (!/^[!-~]{32,}$/.test(localToken) || !workspace || await realpath(workspace) !== workspace))
+    throw new Error('A capability token and canonical local workspace are required');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const sessions = new Map();
   const versions = new Map();
@@ -79,6 +90,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (!name.endsWith('.json') || !sessionIdPattern.test(name.slice(0, -5))) continue;
     const state = JSON.parse(await readFile(join(directory, name), 'utf8'));
     if (state.id !== name.slice(0, -5) || !Array.isArray(state.turns)) throw new Error(`Invalid ACP state ${name}`);
+    if (local && state.cwd !== null && state.cwd !== workspace) throw new Error('Invalid local ACP working directory');
     let changed = false;
     for (const turn of state.turns) {
       if (turn.status === 'running') {
@@ -99,8 +111,65 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     sessions.set(state.id, state);
     if (!versions.has(state.id)) versions.set(state.id, '"' + epoch + '-' + ++revision + '"');
   }
-  function publicState(state) {
-    return structuredClone({ threadId: state.threadId ?? null, turns: state.turns });
+  function publicState(state, notifications = [], base = state.turns, claudeWriter) {
+    let turns = base;
+    if (notifications.length) {
+      let next = 0;
+      turns = [];
+      for (const turn of base) {
+        while (next < notifications.length && Date.parse(notifications[next].startedAt) < Date.parse(turn.startedAt))
+          turns.push(notifications[next++]);
+        turns.push(turn);
+      }
+      while (next < notifications.length) turns.push(notifications[next++]);
+    }
+    return structuredClone({ threadId: state.threadId ?? null, turns, claudeWriter });
+  }
+  async function writerState(state) {
+    const worker = workers.get(state.id);
+    const own = worker && !worker.exited;
+    let owner;
+    try {
+      const external = state.threadId && await observeClaudeWriters(configDirectory, state.threadId, own ? worker.child.pid : undefined);
+      owner = external ? (own ? 'conflict' : 'terminal') : (own ? 'cocell' : 'idle');
+    } catch { owner = 'unknown'; }
+    return { mode: state.writer?.mode ?? 'cocell', owner, headUuid: state.writer?.headUuid };
+  }
+  function checkWriter(writer) {
+    if (writer.owner === 'unknown') throw failure(409, '无法确认 Claude 当前写入方，请稍后重试', 'ACTIVITY_UNKNOWN');
+    if (writer.owner === 'terminal' || writer.owner === 'conflict')
+      throw failure(409, '此 Claude 会话正在被本机进程占用。请先退出对应的 Claude 终端。', 'SESSION_ACTIVE');
+  }
+  async function requireWebWriter(state) {
+    if (!local || !state.threadId) return;
+    const writer = await writerState(state);
+    checkWriter(writer);
+    if (writer.mode === 'terminal')
+      throw failure(409, '此会话已交给终端。请先退出终端，再在网页接回写入权。', 'SESSION_ACTIVE');
+  }
+  async function changeWriter(state, mode) {
+    if (!state?.threadId) throw failure(404, '原生会话不存在');
+    const writer = await writerState(state);
+    if (writer.mode === mode) return { claudeWriter: writer };
+    checkWriter(writer);
+    if (workers.get(state.id)?.active || state.turns.some(turn => turn.status === 'running' ||
+      turn.userInputRequests?.some(request => ['queued', 'sending'].includes(request.deliveryStatus))) ||
+      state.steers?.some(steer => steer.status === 'sending'))
+      throw failure(409, '请等待 CoCell 回合及待发送输入处理完毕，再切换 Claude 写入方。', 'SESSION_ACTIVE');
+    const worker = workers.get(state.id);
+    if (worker) await retireWorker(state, worker);
+    checkWriter(await writerState(state));
+    let head;
+    try {
+      head = await readClaudeConversationHead(configDirectory, state.cwd, state.threadId,
+        mode === 'cocell' ? writer.headUuid : undefined);
+    } catch { throw failure(409, '无法确认 Claude 原生会话父链，写入方保持不变。', 'ACTIVITY_UNKNOWN'); }
+    if (!head.follows)
+      throw failure(409, '终端历史已切换到另一条父链。请在终端恢复交接时的分支，再接回网页。', 'BRANCH_DIVERGED');
+    const previous = state.writer;
+    state.writer = { mode, headUuid: head.headUuid };
+    try { await save(state); } catch (error) { state.writer = previous; throw error; }
+    return { claudeWriter: { ...state.writer, owner: 'idle' } };
   }
   function validateQuestions(value) {
     if (!Array.isArray(value) || !value.length || value.length > 3) throw failure(400, '问题数量无效');
@@ -118,31 +187,42 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     }
     throw failure(404, '问题不存在');
   }
-  function workerEnv(extra) {
+  function workerEnv(extra, managed = false) {
     if (extra !== undefined && (!extra || typeof extra !== 'object' || Array.isArray(extra))) throw failure(400, '模型配置无效');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('CODEX_') && !key.startsWith('CELLBOX_') && !key.startsWith('COCELL_') && !key.startsWith('OPENAI_') && !key.startsWith('ANTHROPIC_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' && key !== 'NODE_OPTIONS' && key !== 'NODE_PATH' && key !== 'LD_PRELOAD' && key !== 'LD_LIBRARY_PATH'));
     if (agentHome) env.HOME = agentHome;
     if (claude) env.CLAUDE_CODE_EXECUTABLE = claude;
     if (process.env.COCELL_HARNESS_BIN) env.COCELL_HARNESS_BIN = process.env.COCELL_HARNESS_BIN;
     if (sharedDirectory) env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
-    env.CLAUDE_CONFIG_DIR = join(dirname(directory), 'claude');
+    env.CLAUDE_CONFIG_DIR = configDirectory;
+    if (local && !managed) for (const key of [...envNames, 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODEL_OPTION', 'CLAUDE_CODE_OAUTH_TOKEN']) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+    if (managed) {
+      for (const key of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']) delete env[key];
+      env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1';
+    }
     env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
     for (const [key, value] of Object.entries(extra ?? {})) {
       if (!envNames.has(key) || typeof value !== 'string' || value.length > 8192 || value.includes('\0')) throw failure(400, '模型配置无效');
       env[key] = value;
     }
+    // Register the channel's chosen ID before ACP invokes the Agent SDK model switch.
+    // This lets Claude recognize model IDs from compatible gateways locally.
+    if (managed && env.ANTHROPIC_MODEL) env.ANTHROPIC_CUSTOM_MODEL_OPTION = env.ANTHROPIC_MODEL;
     return env;
   }
   function redactWorkerError(error, env) {
-    const secrets = [env?.ANTHROPIC_API_KEY, env?.ANTHROPIC_AUTH_TOKEN].filter(secret => typeof secret === 'string' && secret.trim());
+    const secrets = [env?.ANTHROPIC_API_KEY, env?.ANTHROPIC_AUTH_TOKEN, env?.CLAUDE_CODE_OAUTH_TOKEN].filter(secret => typeof secret === 'string' && secret.trim());
     return secrets.reduce((message, secret) => message.replaceAll(secret, '[redacted]'), String(error.message || error)).slice(0, 1024);
   }
   function createWorker(state, env) {
-    const child = spawn(command, [], { cwd: state.cwd, env: workerEnv(env), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const childEnv = workerEnv(env, Boolean(env?.ANTHROPIC_BASE_URL));
+    const child = spawn(command, [], { cwd: state.cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
     const worker = { child, signature, id: 0, pending: new Map(), questions: new Map(), token: randomUUID(), sessionId: null, active: false, exited: false };
     worker.done = new Promise(resolve => { worker.resolveExit = resolve; });
-    worker.onError = error => redactWorkerError(error, env);
+    worker.onError = error => redactWorkerError(error, childEnv);
     worker.send = message => {
       if (worker.exited || !child.stdin.writable) throw new Error('Claude ACP 连接已关闭');
       child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -310,10 +390,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   }
   async function ensureWorker(state, env, model, effort) {
     if (shuttingDown) throw new Error('Claude 运行时正在关闭');
+    if (local && await realpath(workspace) !== workspace) throw new Error('Claude 工作目录已变化');
     let worker = workers.get(state.id);
     if (worker) clearTimeout(worker.idleTimer);
-    const signature = env === undefined ? undefined : createHash('sha256').update(JSON.stringify(env)).digest('hex');
-    if (worker && !worker.exited && signature && worker.signature !== signature) {
+    const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
+    if (worker && !worker.exited && worker.signature !== signature) {
       // Drain the previous adapter before loading the same transcript with new credentials.
       await retireWorker(state, worker);
       worker = undefined;
@@ -337,6 +418,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         { name: 'COCELL_QUESTION_TOKEN', value: worker.token },
       ] }];
       if (state.threadId) {
+        await requireWebWriter(state);
         await worker.rpc('session/load', { sessionId: state.threadId, cwd: state.cwd, mcpServers });
         worker.sessionId = state.threadId;
       } else {
@@ -348,7 +430,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           try { await save(state); } catch (error) { state.threadId = null; throw error; }
         });
       }
-      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: 'bypassPermissions' });
+      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: local ? 'default' : 'bypassPermissions' });
       await configureWorker(worker, model, effort);
       worker.initialized = true;
       return worker;
@@ -384,6 +466,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         await locked(state.id, async () => { turn.status = 'cancelled'; turn.completedAt = timestamp(); await save(state); });
         return;
       }
+      await requireWebWriter(state);
       promptDispatched = true;
       const result = await worker.rpc('session/prompt', { sessionId: worker.sessionId, prompt }, 24 * 60 * 60 * 1000);
       await locked(state.id, async () => {
@@ -438,6 +521,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       const worker = workers.get(state.id);
       const config = source && answerConfigs.get(source);
       if (!source || (!config && (!worker || worker.exited || !worker.sessionId || !worker.initialized))) return;
+      await requireWebWriter(state);
       source.deliveryStatus = 'sending';
       const prompt = 'The user answered earlier question ' + source.id + '.\n' + source.questions.map((question, index) => `${question.title}\nAnswer: ${source.answers[index]}`).join('\n\n');
       const turn = { id: source.answerTurnId, prompt, images: [], status: 'running', items: [], startedAt: timestamp(), answerRequestId: source.id };
@@ -448,10 +532,51 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     });
   }
   function ensureId(value) { if (!sessionIdPattern.test(value ?? '')) throw failure(400, '会话 ID 无效'); }
+  async function requestBody(req, allowEmpty = false) {
+    let size = 0; const chunks = [];
+    for await (const chunk of req) { size += chunk.length; if (size > 1024 * 1024) throw failure(413, '请求过大'); chunks.push(chunk); }
+    if (!size && allowEmpty) return {};
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    catch { throw failure(400, '请求格式无效'); }
+  }
+  async function nativeConversations(cursor) {
+    if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 4096)) throw failure(400, '分页参数无效');
+    if (await realpath(workspace) !== workspace) throw failure(409, '工作目录已变化');
+    const worker = createWorker({ id: randomUUID(), cwd: workspace, turns: [] });
+    try {
+      await worker.rpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'cocell', version: '1' } }, 10000);
+      const page = await worker.rpc('session/list', { cwd: workspace, ...(cursor ? { cursor } : {}) }, 10000);
+      if (!Array.isArray(page?.sessions) || page.sessions.length > 1000) throw new Error('Claude 会话列表无效');
+      const candidates = page.sessions.filter(item => item.cwd === workspace && sessionIdPattern.test(item.sessionId ?? ''));
+      const conversations = [];
+      for (const item of candidates) {
+        try {
+          const history = await readClaudeNativeHistory(configDirectory, workspace, item.sessionId);
+          conversations.push({ nativeId: item.sessionId, title: String(item.title || history.title).slice(0, 100),
+            updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : history.updatedAt });
+        } catch { /* Exclude unreadable and unverified native sessions. */ }
+      }
+      return { conversations, nextCursor: page.nextCursor ?? null };
+    } catch { throw failure(503, '无法读取 Claude 原生会话列表'); }
+    finally { await retireWorker({ id: '' }, worker); }
+  }
   async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
+    if (authorization && !url.pathname.startsWith('/internal/questions/')) {
+      const supplied = Buffer.from(req.headers.authorization ?? '');
+      if (supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) throw failure(403, '无权限');
+    }
     if (req.method === 'GET' && url.pathname === '/health') return { protocol: 'cocell-claude-acp-v1', supportsEffort: true, active: [...sessions.values()].some(state => state.steers?.some(item => item.status === 'sending') || state.turns.some(turn => turn.status === 'running' || turn.userInputRequests?.some(request => request.status === 'queued' && ['queued', 'sending'].includes(request.deliveryStatus)))) };
-    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile))?$/.exec(url.pathname);
+    if (req.method === 'GET' && url.pathname === '/model-defaults') {
+      const { model } = await readClaudeModelSettings(configDirectory);
+      return { model };
+    }
+    if (local && req.method === 'POST' && url.pathname === '/conversations/list') {
+      const body = await requestBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'cursor')) throw failure(400, '请求格式无效');
+      return nativeConversations(body.cursor);
+    }
+    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|binding|import|writer))?$/.exec(url.pathname);
     if (!match) throw failure(404, '未找到');
     const [, group, id, action] = match;
     ensureId(id);
@@ -465,7 +590,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (state.threadId) {
         if (!sessionIdPattern.test(state.threadId) || !isAbsolute(state.cwd ?? '')) throw failure(409, '原生会话标识无效');
         const project = state.cwd.replace(/[^a-zA-Z0-9]/g, '-');
-        const transcript = join(dirname(directory), 'claude', 'projects', project, state.threadId + '.jsonl');
+        const transcript = join(configDirectory, 'projects', project, state.threadId + '.jsonl');
         let file;
         try {
           file = await open(transcript, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -488,13 +613,28 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       }
       return { verified: true };
     }
-    if (req.method === 'GET' && group === 'sessions' && !action) {
+    if (req.method === 'GET' && group === 'sessions' && (!action || action === 'binding')) {
       const state = sessions.get(id);
       if (!state) throw failure(404, '会话不存在');
-      const etag = versions.get(id);
+      if (action === 'binding') {
+        const threadId = state.threadId ?? null;
+        if (threadId !== null && (typeof threadId !== 'string' || !sessionIdPattern.test(threadId))) throw failure(409, '原生会话标识无效');
+        return { threadId };
+      }
+      const native = state.threadId && typeof state.cwd === 'string' && isAbsolute(state.cwd)
+        ? await readNotifications(state.cwd, state.threadId).catch(() => []) : [];
+      // A direct import from an older Host saved these inputs as ordinary turns.
+      const notificationIds = local ? new Set(native.map(turn => turn.id)) : undefined;
+      const base = notificationIds?.size ? state.turns.filter(turn => !notificationIds.has(turn.id)) : state.turns;
+      const notifications = unmappedClaudeNotifications(base, native);
+      const writer = local && state.threadId ? await writerState(state) : undefined;
+      const version = versions.get(id);
+      const etag = native.length || writer
+        ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify([native, writer])).digest('hex') + '"'
+        : version;
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
-      return publicState(state);
+      return publicState(state, notifications, base, writer);
     }
     if (req.method === 'PUT' && group === 'sessions' && !action) {
       return locked(id, async () => {
@@ -503,12 +643,35 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         return publicState(state);
       });
     }
-    if (req.method !== 'POST') throw failure(404, '未找到');
-    let size = 0; const chunks = [];
-    for await (const chunk of req) { size += chunk.length; if (size > 1024 * 1024) throw failure(413, '请求过大'); chunks.push(chunk); }
-    let body;
-    try { body = size === 0 && group === 'sessions' && action === 'stop' ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { throw failure(400, '请求格式无效'); }
+    if (req.method !== 'POST' || action === 'binding') throw failure(404, '未找到');
+    const body = await requestBody(req, group === 'sessions' && action === 'stop');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure(400, '请求格式无效');
+    if (group === 'sessions' && action === 'writer') {
+      if (!local) throw failure(404, '未找到');
+      if (!['terminal', 'cocell'].includes(body.mode) || Object.keys(body).length !== 1) throw failure(400, '写入方无效');
+      return locked(id, () => changeWriter(sessions.get(id), body.mode));
+    }
+    if (local && group === 'sessions' && action === 'import') {
+      if (Object.keys(body).some(key => key !== 'sourceNativeId')) throw failure(400, '请求格式无效');
+      const nativeId = body.sourceNativeId;
+      ensureId(nativeId);
+      return locked('native-imports', async () => {
+        const existing = sessions.get(id);
+        if (existing?.threadId === nativeId && existing.importSource === nativeId)
+          return { nativeId, title: existing.importTitle };
+        if (existing && (existing.threadId || existing.turns.length)) throw failure(409, '会话已有对话');
+        if ([...sessions.values()].some(state => state.id !== id && state.threadId === nativeId)) throw failure(409, '原生会话已绑定');
+        if (await realpath(workspace) !== workspace) throw failure(409, '工作目录已变化');
+        let history;
+        try { history = await readClaudeNativeHistory(configDirectory, workspace, nativeId); }
+        catch { throw failure(404, '无法读取此工作目录的原生对话'); }
+        const state = { id, cwd: workspace, threadId: nativeId, turns: history.turns, importSource: nativeId, importTitle: history.title };
+        await save(state);
+        sessions.set(id, state);
+        return { nativeId, title: history.title };
+      });
+    }
+    if (action === 'import') throw failure(404, '未找到');
     if (group === 'sessions' && body.effort !== undefined && !effortLevels.has(body.effort)) throw failure(400, '推理强度无效');
     if (group === 'internal/questions') {
       const worker = workers.get(id);
@@ -525,10 +688,21 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         return { id: request.id };
       });
     }
-    if (body.installedAgent === true && ['turns', 'answers', 'reconcile'].includes(action)) {
-      if (!agentModel) throw failure(409, 'Sandbox 未安装 Claude Code 运行配置');
-      body.env = claudeEnvironment(agentModel);
-      body.model = agentModel.model;
+    if (['turns', 'answers', 'reconcile'].includes(action)) {
+      if (local && (body.cwd !== workspace || body.installedAgent !== undefined || body.images?.length
+        || (body.env !== undefined && (!body.env?.ANTHROPIC_BASE_URL || body.env.ANTHROPIC_MODEL !== body.model))))
+        throw failure(400, 'WSL 会话工作目录或模型配置无效');
+      const useRuntimeDefault = body.useRuntimeDefault === true || local && body.model === undefined && body.env === undefined;
+      if (body.installedAgent === true) {
+        if (!agentModel) throw failure(409, 'Sandbox 未安装 Claude Code 运行配置');
+        body.env = claudeEnvironment(agentModel);
+        body.model = agentModel.model;
+      }
+      if (useRuntimeDefault) {
+        const { model, env } = await readClaudeModelSettings(configDirectory);
+        body.model = model ?? body.model;
+        body.env = { ...body.env, ...env, ...(body.model ? { ANTHROPIC_MODEL: body.model } : {}) };
+      }
     }
     const operation = await locked(id, async () => {
       let state = sessions.get(id);
@@ -561,6 +735,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           if (prior.status !== 'accepted') throw failure(409, '追加消息的结果未知，请查看会话历史');
           return { turnId: prior.turnId };
         }
+        await requireWebWriter(state);
         const running = state.turns.find(turn => turn.status === 'running');
         if (running) {
           if (body.images?.length) throw failure(409, '任务执行中只能追加文字消息');
@@ -623,6 +798,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           }
           throw failure(409, '问题已经回答或结果未知');
         }
+        await requireWebWriter(state);
         const pending = workers.get(id)?.questions.get(request.id);
         if (request.blocking) {
           if (!pending) throw failure(409, '问题连接已结束');
@@ -686,7 +862,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value));
     }).catch(error => {
       res.writeHead(error.status ?? 500, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ error: error.status ? error.message : 'Claude 运行时请求失败' }));
+      res.end(JSON.stringify({ error: error.status ? error.message : 'Claude 运行时请求失败', code: error.code }));
     });
   });
   await new Promise((resolvePromise, reject) => { server.once('error', reject); server.listen(port, host, resolvePromise); });

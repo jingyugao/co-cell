@@ -12,7 +12,7 @@ import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { installProjectsRoutes } from '../projects/routes.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { traceHttpRequest } from '../infra/diagnostics/tracing.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 
 test('read-only project entry does not resume; explicit resume trace spans cover one submission', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'cocell-resume-trace-'));
@@ -43,7 +43,7 @@ test('read-only project entry does not resume; explicit resume trace spans cover
       providerStatus = 'ready';
     },
   } satisfies Partial<SandboxRuntime>;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
   const app = new Hono();
   app.use('*', traceHttpRequest);
   installProjectsRoutes(app, manager);

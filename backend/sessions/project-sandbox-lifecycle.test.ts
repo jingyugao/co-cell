@@ -12,7 +12,7 @@ import { ClaudeBoxClient } from '../execution/claude-box.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { installProjectsRoutes } from '../projects/routes.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 import { canEnterProject, isProjectSandboxReady } from '../../util/project-sandbox.js';
 import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/client.js';
 
@@ -54,7 +54,7 @@ test('release keeps project mounts and conversation thread for a new Box on the 
     },
     async verifySandbox() {},
   } satisfies Partial<SandboxRuntime> & { release(target: import('../sandboxes/types.js').WorkspaceTarget): Promise<SandboxState> };
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
   const app = new Hono(); installProjectsRoutes(app, manager);
   try {
     await manager.init();
@@ -102,7 +102,7 @@ test('release BUSY and UNKNOWN outcomes submit once and retain Box, volume, and 
         throw new CellboxError(code, `Cellbox release ${code}`, code === 'BUSY' ? 409 : 502);
       },
     } satisfies Partial<SandboxRuntime> & { release(target: import('../sandboxes/types.js').WorkspaceTarget): Promise<SandboxState> };
-    const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+    const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
     const app = new Hono(); installProjectsRoutes(app, manager);
     try {
       await manager.init();
@@ -136,7 +136,7 @@ test('archiving deletes current and legacy attachment caches and blocks new uplo
     remoteArchives: { async capture() { return reference; }, async inspect() { return reference; },
       async restore() { throw new Error('unused'); }, async activate() {} },
   } satisfies Partial<SandboxRuntime>;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime,
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime,
     defaults.workingDirectory, undefined, join(directory, 'custom-images'));
   try {
     await manager.init();
@@ -187,7 +187,7 @@ test('project entry stays read-only; explicit lifecycle actions are observed fro
     remoteArchives: { async capture() { archiveCalls++; return archive; }, async inspect(ref) { return ref; },
       async restore() { throw new Error('unused'); }, async activate() {} },
   } satisfies Partial<SandboxRuntime>;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
   const app = new Hono(); installProjectsRoutes(app, manager);
   const operations = () => (manager as unknown as { sandboxOperations: { close(): Promise<void> } }).sandboxOperations;
   try {
@@ -265,7 +265,7 @@ test('unsupported persistent rebuild is reported without touching the sandbox or
     remoteArchives: { async capture() { archiveCalls++; assert.fail('must not archive'); }, async inspect() { archiveCalls++; assert.fail('must not inspect archive'); },
       async restore() { assert.fail('must not roll back archive'); }, async activate() {} },
   } satisfies Partial<SandboxRuntime>;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
   try {
     await manager.init();
     await assert.rejects(manager.rebuildProjectSandbox('mounted-project'), /不支持同 ID 重建/);
@@ -301,7 +301,7 @@ test('single-API idle checkpoint skips system, only pauses, and never captures d
   await state.saveProject({ id: 'system-project', name: 'system', status: 'active', executionMode: 'sandbox', requirementUrl: null,
     workingDirectory: defaults.workingDirectory, createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
     sandbox: { id: 'system-box', status: 'ready', template: 'default', workingDirectory: defaults.workingDirectory } });
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
   try {
     await manager.init();
     await manager.scheduledArchive();
@@ -361,7 +361,7 @@ test('deleting a completed project releases, backs up, removes its volume, and k
       async restore(_target, ref) { calls.push('restore'); restoredThreadIds = ref.threadIds; return candidate; },
   },
   } satisfies Partial<SandboxRuntime>;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
   const app = new Hono();
   app.onError((error, c) => c.json({ error: error.message }, ((error as { status?: number }).status ?? 500) as ContentfulStatusCode));
   installProjectsRoutes(app, manager);
@@ -417,7 +417,7 @@ test('BUSY and UNKNOWN backup outcomes keep the removed project recoverable and 
         async removeVolume() { volumeDeletes++; },
       },
     } satisfies Partial<SandboxRuntime>;
-    const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime as unknown as SandboxRuntime);
+    const manager = new SessionManager(directory, defaults, state, runtime as unknown as SandboxRuntime);
     const app = new Hono(); installProjectsRoutes(app, manager);
     try {
       await manager.init();
@@ -464,7 +464,7 @@ test('archive directory uses the local index and keyed version refresh queries o
       },
     },
   } as unknown as SandboxRuntime;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  const manager = new SessionManager(directory, defaults, state, runtime);
   try {
     await manager.init();
     const indexed = await manager.listArchiveProjects();
@@ -496,7 +496,7 @@ test('a disconnected Claude task prevents checkpoint and deletion before the pro
     title: 'Running in Box', settings, status: 'idle', archivedAt: null, startedAt: at, createdAt: at, updatedAt: at, turns: [] });
   let checkpoints = 0, busy = true;
   const runtime = { async close() {}, async querySandbox() { return box; }, async checkpoint() { checkpoints++; } };
-  const manager = new SessionManager({} as CodexClient, directory, settings, store, runtime as unknown as SandboxRuntime);
+  const manager = new SessionManager(directory, settings, store, runtime as unknown as SandboxRuntime);
   class Host extends ClaudeBoxClient {
     override async health(id: string) { assert.equal(id, box.id); return { active: busy }; }
   }

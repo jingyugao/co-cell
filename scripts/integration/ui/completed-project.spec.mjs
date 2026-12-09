@@ -1,4 +1,4 @@
-import { test, expect } from './fixture.mjs';
+import { test, expect, openProjectDetails } from './fixture.mjs';
 
 async function openCompletedProject(page, ui) {
   ui.addCompletedProject();
@@ -6,22 +6,27 @@ async function openCompletedProject(page, ui) {
   await page.getByRole('button', { name: /^已完成 \d+$/ }).click();
   const card = page.getByRole('article', { name: '已完成项目', exact: true });
   await expect(card).toBeVisible();
+  await card.getByRole('button', { name: '更多', exact: true }).click();
   return card;
 }
 
-test('completed project card shows only restore and delete as actions', async ({ page, ui }) => {
-  const card = await openCompletedProject(page, ui);
-  const buttons = card.locator('.project-card-actions button');
-  await expect(buttons).toHaveCount(2);
-  await expect(buttons.nth(0)).toHaveText('恢复');
-  await expect(buttons.nth(1)).toHaveText('删除');
-  await expect(card.getByRole('button', { name: /工具权限|进入项目|恢复运行|Checkpoint|磁盘备份|归档/ })).toHaveCount(0);
-  await expect(card.locator('.archive-badge')).toHaveCount(0);
+test('completed project row offers restore and delete without active lifecycle actions', async ({ page, ui }) => {
+  const row = await openCompletedProject(page, ui);
+  await expect(row.getByRole('button', { name: '恢复使用中', exact: true })).toBeEnabled();
+  const disclosure = row.getByRole('group', { name: '更多项目操作' });
+  await expect(disclosure.getByRole('button')).toHaveText(['刷新状态', '删除']);
+  await expect(disclosure.getByRole('link', { name: '项目详情', exact: true })).toHaveAttribute('href', '/projects/completed/manage');
+  await expect(row.getByRole('button', { name: /工具权限|进入项目|恢复运行|Checkpoint|磁盘备份|归档/ })).toHaveCount(0);
+  await disclosure.getByRole('link', { name: '项目详情', exact: true }).click();
+  await page.getByRole('tab', { name: '备份与记录', exact: true }).click();
+  const backup = page.getByRole('region', { name: '备份', exact: true });
+  await expect(backup.getByRole('button', { name: '磁盘备份', exact: true })).toBeEnabled();
+  await expect(backup.getByRole('button', { name: /归档/ })).toHaveCount(0);
 });
 
 test('restore only moves a completed project to active with PATCH', async ({ page, ui }) => {
   const card = await openCompletedProject(page, ui);
-  await card.getByRole('button', { name: '恢复', exact: true }).click();
+  await card.getByRole('button', { name: '恢复使用中', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '已恢复为使用中' })).toBeVisible();
   const patch = ui.calls.filter(call => call.method === 'PATCH' && call.path === '/api/projects/completed');
   expect(patch).toHaveLength(1);
@@ -46,7 +51,7 @@ test('failed S3 backup keeps the card and sends a single delete request', async 
   ui.failDelete('completed', 'S3 备份失败：对象存储不可用');
   page.once('dialog', dialog => dialog.accept());
   await card.getByRole('button', { name: '删除', exact: true }).click();
-  await expect(card.locator('.project-operation.failed[role="alert"]').filter({ hasText: 'S3 备份失败：对象存储不可用' })).toBeVisible();
+  await expect(card.getByRole('alert').filter({ hasText: 'S3 备份失败：对象存储不可用' })).toBeVisible();
   expect(ui.count('DELETE', '/api/projects/completed')).toBe(1);
   await expect(card).toBeVisible();
   expect(ui.projects.has('completed')).toBe(true);
@@ -68,24 +73,41 @@ test('volume snapshots show metadata without opening legacy archive browsing end
     { id: 'volume-snapshot-1', version: 1, createdAt: '2025-12-31T00:00:00Z', sizeBytes: 0, bytesAdded: 0, label: '版本 1', browsable: false, storageType: 'cellbox-volume' },
   ];
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  const badge = card.locator('.archive-badge');
-  await expect(badge).toContainText('磁盘备份');
-  await expect(badge).toContainText('暂不支持文件浏览');
-  await badge.hover();
-  await expect(badge.locator('.archive-badge-popover')).toContainText('0 B · +0 B');
-  await expect(badge.locator('button.archive-badge-entry')).toHaveCount(0);
-  await badge.click();
+  const detail = await openProjectDetails(page, '暂停项目', '备份与记录');
+  const versions = detail.getByRole('region', { name: '备份', exact: true }).getByRole('listitem');
+  await expect(versions).toHaveCount(2);
+  await expect(versions.first()).toContainText('版本 2');
+  await expect(versions.first()).toContainText('暂不支持文件浏览');
+  await expect(versions.last()).toContainText('版本 1');
+  await expect(versions.last().getByText('0 B', { exact: true })).toBeVisible();
+  await expect(versions.last().getByText('新增 0 B', { exact: true })).toBeVisible();
+  await expect(versions.getByRole('button')).toHaveCount(0);
+  await versions.first().getByText('版本 2', { exact: true }).click();
   expect(ui.calls.filter(call => call.path.startsWith('/api/archives/'))).toEqual([]);
-  await expect(page.getByRole('dialog', { name: /archive/i })).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: /archive|备份文件/i })).toHaveCount(0);
 });
 
-test('volume snapshot retention failure is shown on the project card', async ({ page, ui }) => {
+test('volume snapshot retention failure is shown in project backup records', async ({ page, ui }) => {
   ui.projects.get('paused').sandboxBackup = { id: 'volume-snapshot', volumeId: 'volume-1', status: 'succeeded',
     phase: '完成', retentionError: '保留策略清理失败', updatedAt: '2026-01-01T00:00:00Z' };
   ui.projects.get('paused').backupPolicy = { enabled: true, engine: 'restic', scope: 'volume', keepLast: 2 };
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await expect(card.getByRole('alert').filter({ hasText: '备份已完成，但旧快照清理失败' })).toContainText('保留策略清理失败');
-  await expect(card.getByText('每个磁盘保留最近 2 版', { exact: true })).toBeVisible();
+  const detail = await openProjectDetails(page, '暂停项目', '备份与记录');
+  await expect(detail.getByRole('alert').filter({ hasText: '备份已完成，但旧快照清理失败' })).toContainText('保留策略清理失败');
+  await expect(detail.getByText('每个磁盘保留最近 2 版', { exact: true })).toBeVisible();
+});
+
+test('deleting a project from its manage route shows a return-to-list state', async ({ page, ui }) => {
+  ui.addCompletedProject();
+  await page.goto('/projects/completed/manage');
+  await page.getByRole('tab', { name: '配置', exact: true }).click();
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: '删除项目', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText('项目不存在或已删除。');
+  await expect(page).toHaveURL(/\/projects\/completed\/manage$/);
+  expect(ui.count('DELETE', '/api/projects/completed')).toBe(1);
+  expect(ui.projects.has('completed')).toBe(false);
+  await page.getByRole('button', { name: '返回项目列表', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/#projects$/);
 });

@@ -204,7 +204,7 @@ test('ordinary Box creation starts the published Harness and retries retain the 
 
     const { CellboxRuntimeIntegration } = await import('./cellbox-runtime.js');
     const runtime = new CellboxRuntimeIntegration({ provider, profileId: 'test', sharedDataRoot: root,
-      agentRuntime: { hasInstalledRuntime: async () => true } as unknown as NonNullable<ConstructorParameters<typeof SandboxRuntimeConfig>[0]['agentRuntime']> });
+      agentRuntime: { upgradeSelection: async (_box: string, revision?: string) => ({ modelRuntime: true, revision }) } as unknown as NonNullable<ConstructorParameters<typeof SandboxRuntimeConfig>[0]['agentRuntime']> });
     const pin = join(root, 'harness', 'boxes', 'one');
     const { readFile } = await import('node:fs/promises');
     await assert.rejects(runtime.upgradeHarness('one', next), /无法读取 Sandbox 已安装的 Agent 运行配置/);

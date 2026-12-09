@@ -25,11 +25,13 @@ export function ConversationHistory({ session, billingSelection, projectReadOnly
   onOpenFile: (file: FileSelection) => void;
 }) {
   return <div className="turn-list">{session.turns.map(turn => <article key={turn.id} id={`turn-${turn.id}`} className="turn">
-    <div id={`turn-${turn.id}-item-user-input`} className={`user-message${billingSelection?.turnId === turn.id && billingSelection.itemIds?.includes('user-input') ? ' billing-item-selected' : ''}`}>
+    {turn.turnOrigin === 'task_notification' ? <div className="muted turn-note" role="note">
+      {turn.prompt} <time className="message-time" dateTime={turn.startedAt}>{dateTime(turn.startedAt)}</time>
+    </div> : <div id={`turn-${turn.id}-item-user-input`} className={`user-message${billingSelection?.turnId === turn.id && billingSelection.itemIds?.includes('user-input') ? ' billing-item-selected' : ''}`}>
       <p>{userInputReplyDisplayText(turn.prompt)}</p><TurnContextStatus turn={turn} agentKind={session.agentKind} />
       <time className="message-time user-time" dateTime={turn.startedAt}>{dateTime(turn.startedAt)}</time>
       {turn.images.length > 0 && <div className="sent-images">{turn.images.map((path, index) => <span key={index}><Icon name="attach" size={13} />{basename(path)}</span>)}</div>}
-    </div>
+    </div>}
     <div className="assistant-header"><Mark small /><strong>CoCell</strong><span>{turn.clientFailure ? '发送未确认' : turn.status === 'running' ? '正在处理你的任务' : statusLabels[turn.status]}</span>{turn.completedAt && <time className="message-time" dateTime={turn.completedAt}>{dateTime(turn.completedAt)}</time>}</div>
     <div className="turn-items">
       <TurnItems sessionId={session.id} readOnly={projectReadOnly} onUserInputAnswered={onUserInputAnswered} onNativeAnswer={onNativeAnswer}

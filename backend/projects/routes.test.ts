@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Hono } from 'hono';
+import { ZodError } from 'zod';
+import type { AppConfig, Project, ProjectSummary } from '../../protocol/types.js';
+import { HttpError } from '../../util/errors.js';
+import { createApp } from '../app.js';
 import { installProjectsRoutes } from './routes.js';
+import type { ProjectInput } from './service.js';
 
 function fixture(upstream: (request: Request) => Response, filePath = '/workspace/test.html') {
   let calls = 0;
@@ -155,16 +160,98 @@ test('project reads forward an exact bounded operation wait and reject unbounded
 });
 
 
+test('installed Agent metadata is available on project reads only', async t => {
+  const box = { id: 'box', status: 'paused', template: 'default', workingDirectory: '/workspace' } as const;
+  const project: ProjectSummary = {
+    id: 'installed', name: 'Project', requirementUrl: null, executionMode: 'sandbox',
+    workingDirectory: '/workspace', createdAt: '', updatedAt: '', sessionCount: 0, activeSessionId: null,
+    agentProfileId: 'selected-agent', sandbox: box,
+  };
+  const rebound = { ...project, id: 'rebound', sandbox: { ...box, id: 'rebound-box' } };
+  const uninstalled = { ...project, id: 'uninstalled', sandbox: { ...box, id: 'box-without-pin' } };
+  const projects = [rebound, project, uninstalled];
+  const installation = { agentId: 'installed-agent', revision: 'a'.repeat(64) };
+  const manager: Pick<Parameters<typeof createApp>[0], 'listProjectsWithArchives' | 'readProject' | 'updateProject'> = {
+    async listProjectsWithArchives() { return projects; },
+    async readProject(id) {
+      const match = projects.find(item => item.id === id);
+      assert.ok(match);
+      return match;
+    },
+    async updateProject() { return rebound; },
+  };
+  const app = createApp(manager as Parameters<typeof createApp>[0], {} as AppConfig, ['localhost'],
+    { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) },
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    { async installationFor(input: Pick<Project, 'id' | 'sandbox'>) {
+      if (input.sandbox?.id === rebound.sandbox.id) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
+      if (input.sandbox?.id !== box.id) return undefined;
+      assert.equal(input.id, project.id);
+      return installation;
+    } });
+  const request = (path: string, init?: RequestInit) => app.request(path, { ...init, headers: { host: 'localhost' } });
+  const installed = { ...project, agentInstallation: installation };
+
+  await t.test('list preserves every row and healthy installation when a pin conflicts', async () => {
+    const response = await request('/api/projects');
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), [rebound, installed, uninstalled]);
+  });
+  await t.test('detail includes the installed revision only when available', async () => {
+    for (const expected of [installed, uninstalled]) {
+      const response = await request(`/api/projects/${expected.id}`);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await response.json(), expected);
+    }
+  });
+  await t.test('a pin ownership mismatch returns 409 on project detail', async () => {
+    const response = await request(`/api/projects/${rebound.id}`);
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: 'Sandbox 的 Agent 安装记录与项目不匹配' });
+  });
+  await t.test('a project update skips the lookup and retains its response shape', async () => {
+    const response = await request(`/api/projects/${rebound.id}`, { method: 'PATCH', body: '{}' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), rebound);
+    assert.equal(Object.hasOwn(project, 'agentInstallation'), false);
+  });
+});
+
 test('explicit create and restore routes submit the chosen action once', async () => {
   const calls: unknown[] = [];
   const app = new Hono();
+  app.onError((error, c) => c.json({}, error instanceof ZodError ? 400 : 500));
   installProjectsRoutes(app, {
     async createProjectSandbox(id: string) { calls.push(['create', id]); return { id } as never; },
     async restoreProjectSandbox(id: string, versionId?: string) { calls.push(['restore', id, versionId]); return { id } as never; },
+    async restoreArchivedProject(id: string, versionId?: string) { calls.push(['restore-project', id, versionId]); return { id } as never; },
   } as unknown as Parameters<typeof installProjectsRoutes>[1]);
   assert.equal((await app.request('/api/projects/p/sandbox/create', { method: 'POST' })).status, 200);
   assert.equal((await app.request('/api/projects/p/sandbox/restore', { method: 'POST', body: JSON.stringify({ imageVersionId: 'v2' }) })).status, 200);
-  assert.deepEqual(calls, [['create', 'p'], ['restore', 'p', 'v2']]);
+  assert.equal((await app.request('/api/projects/p/restore', { method: 'POST', body: JSON.stringify({ imageVersionId: 'v3' }) })).status, 200);
+  assert.equal((await app.request('/api/projects/p/restore', { method: 'POST', body: JSON.stringify({ archiveId: 'outside-project' }) })).status, 400);
+  assert.equal((await app.request('/api/projects/p/archive', { method: 'POST', body: JSON.stringify({ sandboxId: 'outside-project' }) })).status, 400);
+  assert.deepEqual(calls, [['create', 'p'], ['restore', 'p', 'v2'], ['restore-project', 'p', 'v3']]);
+});
+
+test('Cellbox registration receives the runtime type while legacy clients can omit it', async () => {
+  const calls: unknown[] = [];
+  const app = new Hono();
+  app.onError((error, c) => c.json({}, error instanceof ZodError ? 400 : 500));
+  installProjectsRoutes(app, { async createProject(input: ProjectInput) {
+    calls.push(input);
+    return { id: 'project', runtimeType: input.runtimeType, type: input.type } as ProjectSummary;
+  } } as unknown as Parameters<typeof installProjectsRoutes>[1]);
+  for (const body of [{ name: 'Box', type: 3, runtimeType: 'cellbox' }, { name: 'Box', type: 3 }]) {
+    const response = await app.request('/api/projects', { method: 'POST', body: JSON.stringify(body) });
+    assert.equal(response.status, 201);
+    assert.deepEqual(await response.json(), { id: 'project', runtimeType: 'cellbox', type: 3 });
+  }
+  assert.equal((await app.request('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'Host', runtimeType: 'wsl' }) })).status, 400);
+  assert.deepEqual(calls, Array(2).fill({ name: 'Box', type: 3, runtimeType: 'cellbox' }));
 });
 
 test('refresh-runtime forwards the selected Harness release and supports the published default', async () => {

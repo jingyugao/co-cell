@@ -16,6 +16,8 @@ import tempfile
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
+from claude_plugins import open_directory, package_plugins, plugin_tree
+
 PRODUCT = Path(__file__).resolve().parents[2] / "box-wrap"
 MAX_SIZE = 2 * 1024**3
 HARNESS_ARTIFACTS = ("codexLinuxX64", "claudeAcp", "hindsightHooks")
@@ -83,7 +85,51 @@ def script(path, contents):
     path.chmod(0o755)
 
 
+def pack_tree(root, output):
+    """Create the same normalized archive used by the Harness packer."""
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as out:
+        staged = Path(out.name)
+    try:
+        with staged.open("wb") as stream, gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0, compresslevel=1) as gz, tarfile.open(fileobj=gz, mode="w|") as archive:
+            total = 0
+            entries = sorted(path for path in root.rglob("*") if path.is_file() or path.is_relative_to(root / "plugins"))
+            if len(entries) > 4096:
+                raise ValueError("Too many release archive entries")
+            for path in entries:
+                if path.is_symlink():
+                    raise ValueError("Release must not contain symbolic links")
+                entry = tarfile.TarInfo(path.relative_to(root).as_posix())
+                if path.is_dir():
+                    entry.type = tarfile.DIRTYPE
+                    entry.mode = 0o755
+                    archive.addfile(entry)
+                    continue
+                if not path.is_file() or path.stat().st_nlink != 1:
+                    raise ValueError("Release contains an unsafe file")
+                entry.size = path.stat().st_size
+                total += entry.size
+                if total > MAX_SIZE:
+                    raise ValueError("Release exceeds the unpacked size limit")
+                entry.mode = 0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644
+                with path.open("rb") as source:
+                    archive.addfile(entry, source)
+        os.replace(staged, output)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def product_assets(root, assets):
+    if assets is not None and (assets.is_symlink() or not assets.is_dir()):
+        raise ValueError("Expected a Profile assets directory containing agent.yaml")
+    manifest = (PRODUCT if assets is None else assets) / "agent.yaml"
+    with os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError(f"Expected a regular deployment manifest: {manifest}")
+        manifest_data = source.read(1024**2 + 1)
+        if len(manifest_data) > 1024**2:
+            raise ValueError("Deployment manifest exceeds size limit")
+        with (root / "agent.yaml").open("xb") as target:
+            target.write(manifest_data)
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
     for name in ("tool-client.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
         dest = root / "product/cocell" / name
@@ -104,8 +150,6 @@ def product_assets(root, assets):
     shutil.copytree(PRODUCT / "skills", root / "product/cocell/skills")
     if assets is None:
         return
-    if not assets.is_dir():
-        raise ValueError("Expected an assets directory with AGENTS.md, skills/, docs/ or cli/")
     for name in ("AGENTS.md", "docs", "skills", "cli"):
         src = assets / name
         if not src.exists() and not src.is_symlink():
@@ -156,35 +200,19 @@ def pack(artifacts, node, output, assets=None):
             with tarfile.open(source, "r|gz") as archive:
                 copy_members(archive, root / folder, prefix, only)
         product_assets(root, assets)
+        package_plugins(root, assets or PRODUCT, PRODUCT)
         for executable, kind in (("codex", "codex"), ("claude", "claude-code")):
             script(root / "agent-cli" / executable,
                    'root=${0%/*}/..\nexec "$root/bin/node" "$root/agent-cli.mjs" ' + kind + ' "$@"')
-        for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs", "acp/host.mjs", "acp/server.mjs", "acp/questions.mjs"):
+        for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs",
+                     "acp/host.mjs", "acp/server.mjs", "acp/native-history.mjs", "acp/model-settings.mjs",
+                     "acp/questions.mjs", "hooks/codex-exec-link.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)
         (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$PATH:$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')
         (root / "launch").chmod(0o755)
         # Stable content IDs also make publishing an unchanged release idempotent.
-        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as out:
-            staged = Path(out.name)
-        try:
-            with staged.open("wb") as stream, gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0, compresslevel=1) as gz, tarfile.open(fileobj=gz, mode="w|") as archive:
-                total = 0
-                files = sorted(path for path in root.rglob("*") if path.is_file())
-                if len(files) > 4096:
-                    raise ValueError("Too many release archive entries")
-                for path in files:
-                    entry = tarfile.TarInfo(path.relative_to(root).as_posix())
-                    entry.size = path.stat().st_size
-                    total += entry.size
-                    if total > MAX_SIZE:
-                        raise ValueError("Release exceeds the unpacked size limit")
-                    entry.mode = 0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644
-                    with path.open("rb") as f:
-                        archive.addfile(entry, f)
-            os.replace(staged, output)
-        finally:
-            staged.unlink(missing_ok=True)
+        pack_tree(root, output)
     print(file_hash(output).hexdigest())
 
 
@@ -210,8 +238,9 @@ def prepare_protected_release(shared, dest):
     for path in (root, root / "versions"):
         fd = os.open(path, flags)
         try:
-            os.fchown(fd, 0, 0)
-            os.fchmod(fd, 0o755)
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError(f"Untrusted Harness directory: {path}")
         finally:
             os.close(fd)
     # CoCell writes Box selections. The runtime directory is created by that same service.
@@ -232,15 +261,27 @@ def prepare_protected_release(shared, dest):
                 raise ValueError(f"Untrusted cached release entry: {path}")
 
 
-def publish(source, digest, shared):
+def publish(source, digest, shared, select_current=True, *, commit=None):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Expected a SHA-256 digest")
     root = shared / "harness"
     versions = root / "versions"
+    if os.geteuid() == 0 and any(line.split()[:2] == ["0", "0"] for line in Path("/proc/self/uid_map").read_text().splitlines()):
+        # The publisher must never bootstrap a trusted tree below a replaceable path.
+        for path in [*reversed(shared.absolute().parents), shared.absolute(), root, versions]:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if path in (root, versions):
+                    continue
+                raise
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError(f"Untrusted Harness publication path: {path}")
     versions.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root, prefix=".publish-") as temp:
         temp = Path(temp)
         dest = versions / digest
+        candidate = dest
         if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
             raise ValueError("Unexpected release version directory")
         if not dest.exists():
@@ -264,17 +305,29 @@ def publish(source, digest, shared):
                 raise ValueError("Release has no executable launch entry")
             if (stage / "protected").is_dir():
                 prepare_protected_release(shared, dest)
-            try:
-                stage.rename(dest)
-            except OSError as error:
-                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dest.is_dir():
-                    raise
+            candidate = stage
         elif (dest / "protected").is_dir():
             prepare_protected_release(shared, dest)
-        pointer = temp / "current"
-        pointer.write_text(digest + "\n")
-        pointer.chmod(0o644)
-        pointer.replace(root / "current")
+        def install():
+            if candidate != dest:
+                try:
+                    candidate.rename(dest)
+                except OSError as error:
+                    if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dest.is_dir():
+                        raise
+                    return False
+            return True
+        if commit is None:
+            install()
+        elif not commit(candidate, install):
+            # A concurrent publisher won the rename. Verify the actual immutable winner before acknowledging.
+            candidate = dest
+            commit(dest, install)
+        if select_current:
+            pointer = temp / "current"
+            pointer.write_text(digest + "\n")
+            pointer.chmod(0o644)
+            pointer.replace(root / "current")
     print(digest)
 
 
@@ -283,10 +336,12 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     fetch = commands.add_parser("prepare", help="Download and verify the pinned Harness inputs")
     fetch.add_argument("--artifacts", type=Path, default=PRODUCT / "artifacts")
+    plugin = commands.add_parser("plugin-digest", help="Print the SHA-256 pin for a local Claude plugin directory")
+    plugin.add_argument("directory", type=Path)
     build = commands.add_parser("pack")
     build.add_argument("--artifacts", type=Path, default=PRODUCT / "artifacts")
     build.add_argument("--node", type=Path, default=shutil.which("node"))
-    build.add_argument("--assets", type=Path, default=os.environ.get("COCELL_HARNESS_ASSETS"), help="Directory containing release AGENTS.md, docs/, skills/<name>/SKILL.md and cli/*.js or *.mjs")
+    build.add_argument("--assets", type=Path, default=os.environ.get("COCELL_HARNESS_ASSETS"), help="Profile revision with agent.yaml and optional AGENTS.md, docs/, skills/, cli/, plugins/")
     image = commands.add_parser("image", help="Build a standalone Harness image from a release archive")
     image.add_argument("bundle", type=Path)
     image.add_argument("--image", required=True, help="Docker image tag to build")
@@ -299,6 +354,9 @@ if __name__ == "__main__":
     os.umask(0o022)
     if args.command == "prepare":
         prepare(args.artifacts)
+    elif args.command == "plugin-digest":
+        with open_directory(args.directory) as directory:
+            print(plugin_tree(directory))
     elif args.command == "pack":
         pack(args.artifacts, args.node, args.output, args.assets)
     elif args.command == "image":

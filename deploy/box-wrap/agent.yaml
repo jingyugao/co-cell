@@ -1,0 +1,20 @@
+apiVersion: agents.cellbox.io/v1alpha1
+kind: AgentConfiguration
+metadata:
+  name: cocell-default
+spec:
+  agents:
+    codex:
+      hooks:
+        sessionStart:
+          - name: cocell-exec-link
+            handler: hooks/codex-exec-link.mjs
+            timeoutSeconds: 5
+        stop:
+          - name: cocell-exec-link
+            handler: hooks/codex-exec-link.mjs
+            timeoutSeconds: 5
+        sessionEnd:
+          - name: cocell-exec-link
+            handler: hooks/codex-exec-link.mjs
+            timeoutSeconds: 3

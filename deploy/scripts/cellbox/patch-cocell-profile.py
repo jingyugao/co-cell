@@ -35,8 +35,13 @@ if shared is not None:
         if shared["nodeName"] != profile["nodeName"]:
             raise SystemExit("Mount config nodeName must match the Cellbox profile nodeName")
         profile["sharedReadOnlyHostPath"] = shared["hostPath"]
+        if shared.get("publisherHostPath"):
+            profile["harnessHostPath"] = shared["publisherHostPath"] + "/harness"
+        else:
+            profile.pop("harnessHostPath", None)
     else:
         profile.pop("sharedReadOnlyHostPath", None)
+        profile.pop("harnessHostPath", None)
 if not profile.get("sharedReadOnlyHostPath"):
     raise SystemExit("CoCell requires a shared read-only release directory")
 profile["mountGuest"] = True

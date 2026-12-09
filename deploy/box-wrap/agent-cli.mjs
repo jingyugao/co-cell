@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readClaudeModelSettings } from './acp/model-settings.mjs';
 
 const release = dirname(fileURLToPath(import.meta.url));
 const workspace = '/home/agent/workspace';
@@ -68,9 +69,6 @@ export async function readAgentRuntime(agentHome = home, work = workspace) {
     if (runtime.revision !== revision) throw new Error('Invalid Agent runtime revision');
     return runtime;
   }
-  // Compatibility with Boxes provisioned by the previous installer.
-  const legacy = '/tmp/.cocell-agent-runtime.json';
-  if (await exists(join(product, 'agent-runtime-required')) || await exists(legacy)) return openRuntime(legacy);
 }
 
 function baseUrl(endpoint, suffix) {
@@ -127,7 +125,11 @@ async function run(kind, args) {
     if (entry) {
       for (const name of Object.keys(env))
         if (name.startsWith('ANTHROPIC_') || name === 'CLAUDE_CODE_OAUTH_TOKEN') delete env[name];
-      Object.assign(env, claudeEnvironment(entry), { CLAUDE_CONFIG_DIR: join(workspace, '.cocell/claude') });
+      const configDirectory = join(workspace, '.cocell/claude');
+      const model = await readClaudeModelSettings(configDirectory);
+      Object.assign(env, claudeEnvironment(entry), model.env, {
+        CLAUDE_CONFIG_DIR: configDirectory, ...(model.model && { ANTHROPIC_MODEL: model.model }),
+      });
     }
   } else throw new Error('Invalid Harness executable');
 

@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import type { Session, Settings, Turn } from '../../protocol/types.js';
+import { Hono } from 'hono';
+import { startClaudeAcpHost } from '../../deploy/box-wrap/acp/server.mjs';
+import type { AppConfig, Session, Settings, StreamMessage, Turn } from '../../protocol/types.js';
+import { ClaudeBoxClient } from '../execution/claude-box.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { MemoryCoordinator } from '../infra/storage/coordination.js';
+import { installSessionsRoutes } from './routes.js';
 
 const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'test',
   modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
@@ -45,7 +49,7 @@ async function fixture() {
   } as unknown as SandboxRuntime;
   const managers: SessionManager[] = [];
   const start = async () => {
-    const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+    const manager = new SessionManager(directory, defaults, state, runtime);
     managers.push(manager);
     await manager.init();
     return manager;
@@ -55,6 +59,158 @@ async function fixture() {
     await rm(directory, { recursive: true, force: true });
   } };
 }
+
+test('Claude GET and an open SSE stream recover completed notification turns from the Box snapshot', async () => {
+  const f = await fixture();
+  const stateDirectory = join(f.directory, 'claude-acp');
+  const projectDirectory = join(f.directory, 'claude', 'projects', '-home-agent-workspace');
+  const fixturePath = new URL('../../deploy/box-wrap/acp/fixtures/task-notifications.jsonl', import.meta.url);
+  const lines = (await readFile(fixturePath, 'utf8')).trimEnd().split('\n');
+  const rows = lines.map(line => JSON.parse(line));
+  const webId = randomUUID(), nativeId = rows[0].sessionId;
+  const transcript = join(projectDirectory, nativeId + '.jsonl');
+  const statePath = join(stateDirectory, webId + '.json');
+  const acpTurns: Turn[] = [[0, 1], [2, 4], [5, 6]].map(([input, reply]) => ({
+    id: randomUUID(), prompt: input === 5 ? 'Already mapped input' : rows[input].message.content,
+    status: 'completed', images: [], startedAt: rows[input].timestamp, completedAt: rows[reply].timestamp,
+    items: [{ id: 'agent_message_chunk:' + rows[reply].message.id, type: 'agent_message', text: rows[reply].message.content[0].text }],
+  }));
+  const state = JSON.stringify({ id: webId, cwd: defaults.workingDirectory, threadId: nativeId, turns: acpTurns });
+  const session: Session = { id: webId, threadId: webId, agentKind: 'claude-code', title: 'Fixture',
+    settings: defaults, status: 'completed', startedAt: acpTurns[0].startedAt, createdAt: acpTurns[0].startedAt,
+    updatedAt: acpTurns[0].startedAt, archivedAt: null, turns: [],
+    sandbox: { id: 'test-sandbox', template: 'test', status: 'ready', workingDirectory: defaults.workingDirectory } };
+  let host: Awaited<ReturnType<typeof startClaudeAcpHost>> | undefined;
+  try {
+    await mkdir(stateDirectory);
+    await mkdir(projectDirectory, { recursive: true });
+    await writeFile(statePath, state);
+    const first = lines.slice(0, 13).join('\n') + '\n';
+    await writeFile(transcript, first);
+    // An unusable adapter proves reads only need the persisted files.
+    host = await startClaudeAcpHost({ directory: stateDirectory, port: 0, command: join(f.directory, 'no-adapter') });
+    const boxUrl = `http://127.0.0.1:${host.port}`;
+    const client = new ClaudeBoxClient(async () => ({ url: boxUrl, headers: {} }));
+    f.runtime.querySandbox = async sandbox => ({ ...sandbox, status: 'ready' });
+    await f.state.saveSession(session);
+    const manager = await f.start();
+    manager.setClaudeRuntime(client);
+    const app = new Hono();
+    installSessionsRoutes(app, manager, {} as AppConfig);
+    const path = '/api/sessions/' + webId;
+    const initial = (await client.snapshot('test-sandbox', webId))!;
+    assert.ok(initial.etag);
+    assert.deepEqual(initial.snapshot.turns, acpTurns);
+    const eventResponse = await app.request(path + '/events');
+    assert.match(eventResponse.headers.get('content-type') ?? '', /^text\/event-stream/);
+    const reader = eventResponse.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    async function nextState(turnCount: number) {
+      for (;;) {
+        const frameEnd = buffer.indexOf('\n\n');
+        if (frameEnd < 0) {
+          const { done, value } = await reader.read();
+          assert.ok(!done, `SSE closed before a state with ${turnCount} turns`);
+          buffer += value;
+          continue;
+        }
+        const frame = buffer.slice(0, frameEnd);
+        buffer = buffer.slice(frameEnd + 2);
+        if (!frame.startsWith('data: ')) continue;
+        const message = JSON.parse(frame.slice(6)) as StreamMessage;
+        if (message.type === 'state' && message.session.turns.length === turnCount) return message.session;
+      }
+    }
+    const deadline = setTimeout(() => { void reader.cancel(); }, 5000);
+    try {
+      assert.deepEqual((await nextState(acpTurns.length)).turns, acpTurns);
+      const appended = lines.slice(13, 16).join('\n') + '\n';
+      const lastLine = lines[16] + '\n';
+      const split = Math.floor(lastLine.length / 2);
+      await appendFile(transcript, appended + lastLine.slice(0, split));
+      const partial = (await client.snapshot('test-sandbox', webId, initial.etag))!;
+      assert.ok(partial.etag && partial.etag !== initial.etag);
+      assert.equal(partial.snapshot.turns.filter(turn => turn.turnOrigin === 'task_notification').length, 1);
+      assert.equal(await client.snapshot('test-sandbox', webId, partial.etag), undefined);
+      await appendFile(transcript, lastLine.slice(split));
+      const complete = (await client.snapshot('test-sandbox', webId, partial.etag))!;
+      assert.ok(complete.etag && complete.etag !== partial.etag);
+      assert.equal(await client.snapshot('test-sandbox', webId, complete.etag), undefined);
+      const viaGet = await (await app.request(path)).json() as Session;
+      const viaSse = await nextState(5);
+      assert.deepEqual(viaGet.turns, complete.snapshot.turns);
+      assert.deepEqual(viaSse.turns, viaGet.turns);
+      const [ordinary, firstWake, secondWake, attached, mapped] = viaGet.turns;
+      assert.deepEqual([ordinary, attached, mapped], acpTurns);
+      assert.deepEqual([firstWake.id, secondWake.id], [rows[7].uuid, rows[14].uuid]);
+      assert.deepEqual([firstWake.prompt, secondWake.prompt], ['后台任务通知 · fixture-first · 已完成', '后台任务通知 · fixture-second · 已完成']);
+      assert.deepEqual([firstWake.items, secondWake.items].map(items =>
+        items.map(item => item.type === 'agent_message' ? [item.id, item.text] : item.type)), [
+        [['agent_message_chunk:msg_first', 'First wake reply'], ['agent_message_chunk:msg_first_final', 'First wake finished']],
+        [['agent_message_chunk:msg_second', 'Second wake reply'], ['agent_message_chunk:msg_second_final', 'Second wake finished']],
+      ]);
+      assert.equal(await readFile(statePath, 'utf8'), state);
+      assert.equal(await readFile(transcript, 'utf8'), first + appended + lastLine);
+    } finally { clearTimeout(deadline); await reader.cancel(); }
+  } finally {
+    await host?.close();
+    await f.close();
+  }
+});
+
+test('Sandbox subagent history dispatches by agent kind and the bound native thread', async () => {
+  const f = await fixture();
+  const now = new Date().toISOString();
+  const webId = randomUUID(), nativeId = randomUUID();
+  const claude: Session = { id: webId, agentKind: 'claude-code', threadId: webId, title: 'Claude',
+    settings: defaults, status: 'idle', startedAt: now, createdAt: now, updatedAt: now, archivedAt: null, turns: [],
+    sandbox: { id: 'test-sandbox', template: 'test', status: 'ready', workingDirectory: defaults.workingDirectory } };
+  const codex: Session = { ...claude, id: randomUUID(), threadId: randomUUID(), agentKind: 'codex' };
+  const child = { threadId: randomUUID(), parentThreadId: nativeId, path: 'codex', depth: 1, startedAt: now, turns: [] };
+  const calls: string[] = [];
+  try {
+    await f.state.saveSession(claude);
+    await f.state.saveSession(codex);
+    const manager = await f.start();
+    let binding: string | null = nativeId;
+    const client = new ClaudeBoxClient(async () => assert.fail('unexpected ACP connection'));
+    client.snapshot = async () => assert.fail('subagent lookup requested the full Claude snapshot');
+    client.binding = async (box, id, signal) => {
+      assert.equal(box, claude.sandbox!.id);
+      assert.equal(id, webId);
+      assert.ok(signal && !signal.aborted);
+      calls.push('binding');
+      return { threadId: binding };
+    };
+    manager.setClaudeRuntime(client);
+    f.runtime.subagents = async (session, signal) => {
+      assert.equal(session.threadId, codex.threadId);
+      assert.ok(signal && !signal.aborted);
+      calls.push('native');
+      return [];
+    };
+    assert.deepEqual(await manager.subagents(claude.id), []);
+    f.runtime.externalSubagents = async (session, signal) => {
+      assert.equal(session.id, webId);
+      assert.equal(session.threadId, nativeId);
+      assert.equal(session.settings.workingDirectory, defaults.workingDirectory);
+      assert.ok(signal && !signal.aborted);
+      calls.push('external');
+      return [child];
+    };
+    assert.deepEqual(await manager.subagents(claude.id), [child]);
+    assert.equal((await f.state.getSession(webId))?.threadId, webId);
+    assert.deepEqual(await manager.subagents(codex.id), []);
+    binding = null;
+    assert.deepEqual(await manager.subagents(claude.id), []);
+    const unavailable = new Error('ACP binding unavailable');
+    client.binding = async () => { calls.push('binding error'); throw unavailable; };
+    await assert.rejects(manager.subagents(claude.id), unavailable);
+    await f.state.saveSession({ ...claude, threadId: null });
+    assert.deepEqual(await manager.subagents(claude.id), []);
+    assert.deepEqual(calls, ['binding', 'external', 'native', 'binding', 'binding error']);
+  } finally { await f.close(); }
+});
 
 test('async answers recover from native history across reload and pagination without stored output', async () => {
   const f = await fixture();
@@ -434,7 +590,7 @@ for (const scenario of ['late-answer', 'unknown-outcome', 'unknown-unconfirmed',
       },
     } as unknown as SandboxRuntime;
     await state.saveSession(session);
-    const managers = [0, 1].map(() => new SessionManager({} as CodexClient, directory, defaults, state, runtime,
+    const managers = [0, 1].map(() => new SessionManager(directory, defaults, state, runtime,
       undefined, undefined, undefined, {}, undefined, coordinator));
     try {
       await Promise.all(managers.map(manager => manager.init()));

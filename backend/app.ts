@@ -1,5 +1,9 @@
 import { installProjectDefectRoutes, type ProjectDefects } from './projects/defects.js';
+import { sandboxClaudeDefault } from './execution/claude-box.js';
+import { registeredHostModel, registeredHostSettings } from './host-runtimes/execution.js';
+import { nativeCodexOptions } from './models/native-codex.js';
 import type { AgentProfiles } from './shared-files/agent-profiles.js';
+import type { AgentRuntime } from './shared-files/agent-runtime.js';
 import { installAgentRoutes, profileFiles } from './shared-files/agent-routes.js';
 import { installApiResourceRoutes } from './resource-proxy/routes.js';
 import type { ApiResourceStore } from './resource-proxy/store.js';
@@ -17,13 +21,22 @@ import type { ImageCatalog } from './images/service.js';
 import { traceHttpRequest } from './infra/diagnostics/tracing.js';
 import { pageLoadReportSchema, recordPageLoad, type PageLoadLogWriter } from './infra/diagnostics/page-load.js';
 import { Hono } from 'hono';
+import type { HostGateway } from './host-runtimes/gateway.js';
+import { installHostRuntimeRoutes } from './host-runtimes/routes.js';
+import { ConnectorError } from './host-runtimes/store.js';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { AppConfig } from '../protocol/types.js';
+import type { ModelOption } from '../protocol/model-types.js';
 import { SessionManager } from './sessions/manager.js';
 import { HttpError, providerError } from '../util/errors.js';
 import type { SandboxInventoryReader } from './sandboxes/inventory.js';
 import { SharedFiles } from './shared-files/service.js';
+
+function runtimeDefaultOption(defaults: { model: string; modelEntryId: string }, model = defaults.model): ModelOption {
+  return { id: defaults.modelEntryId, model, channelId: 'runtime-default', channelName: '',
+    label: model === defaults.model ? model : `${defaults.model}（${model}）` };
+}
 
 import { installProjectsRoutes } from './projects/routes.js';
 import { installSharedFilesRoutes } from './shared-files/routes.js';
@@ -43,9 +56,12 @@ import { MAX_TOOL_PACKAGE_BASE64 } from './tools/packages.js';
 import type { FileFavoriteRepository } from './file-favorites/repository.js';
 import type { SkillCatalog } from './skills/catalog.js';
 import type { SkillImports } from './skills/imports.js';
+import type { AgentBuilder } from './agent-builder/service.js';
+import { installAgentBuilderRoutes } from './agent-builder/routes.js';
 import { installSkillRoutes, skillZipUploadBodyLimit, skillZipUploadPath } from './skills/routes.js';
 
-export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports) {
+export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions & { hostGateway?: HostGateway }, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
+  agentRuntime?: Pick<AgentRuntime, 'installationFor'>, agentBuilder?: AgentBuilder) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
   app.all('/internal/hindsight/*', c => c.body(null, 403));
@@ -53,11 +69,13 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   app.use('/api/*', traceHttpRequest);
   if (operatorAccess) installOperatorAccess(app, {
     ...operatorAccess,
+    hostConnectorEnabled: Boolean(operatorAccess.hostGateway),
     serviceProxy: (projectId, port, path, request) =>
       proxyProjectService(manager, projectId, port, path, request, '', true),
   });
   if (manager.sharedStateEnabled) app.use('/api/*', async (c, next) => {
     const pathname = new URL(c.req.url).pathname;
+    if (pathname.startsWith('/api/connector/') || pathname.startsWith('/api/runtimes') || pathname.startsWith('/api/agent-builder/')) return next();
     // These project-scoped routes refresh their own project from durable state.
     // Session reads and controls also load their own durable record.
     const projectScoped = c.req.method === 'GET' && /^\/api\/projects\/[^/]+$/.test(pathname)
@@ -98,6 +116,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     return regularBodyLimit(c, next);
   });
   app.onError((error, c) => {
+    if (error instanceof ConnectorError) return c.json({ code: error.code, error: error.message }, error.status as 400);
     const detail = providerError(error);
     if (detail) return c.json({ error: detail.message, code: detail.code, ...(detail.upstreamStatus ? { upstreamStatus: detail.upstreamStatus } : {}) }, detail.status as 400);
     if (error instanceof HttpError) return c.json({ error: error.message }, error.status as 400);
@@ -108,14 +127,48 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   });
 
   app.get('/api/config', async c => {
-    if (!models) return c.json(config);
     const projectId = c.req.query('projectId');
+    if (!models && !projectId) return c.json(config);
     const project = projectId ? manager.listProjects().find(item => item.id === projectId) : undefined;
     if (projectId && !project) throw new HttpError(404, '项目不存在');
+    const signal = c.req.raw.signal;
+    if (project?.workspaceId) {
+      const engines = await manager.registeredHostEngines(project);
+      const [nativeCodex, nativeClaude, catalog] = await Promise.all([
+        engines.includes('codex') ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
+        engines.includes('claude-code') ? manager.hostClaudeDefaults(project, signal).catch(() => undefined) : undefined,
+        engines.includes('claude-code') ? models?.sessionModelConfig() : undefined,
+      ]);
+      const modelOptions = engines.includes('codex')
+        ? [runtimeDefaultOption(registeredHostModel, nativeCodex?.find(option => option.isDefault)?.model), ...nativeCodexOptions(nativeCodex ?? [])] : [];
+      const claudeModelOptions = engines.includes('claude-code')
+        ? [runtimeDefaultOption(registeredHostModel, nativeClaude?.model), ...(nativeClaude ? catalog?.claudeModelOptions ?? [] : [])] : [];
+      return c.json({ ...config, models: modelOptions.map(option => option.model), modelOptions, claudeModelOptions,
+        defaults: registeredHostSettings(config.defaults, project.workingDirectory),
+        claudeDefaults: registeredHostModel, capabilities: { ...config.capabilities, codex: engines.includes('codex'),
+          claudeCode: engines.includes('claude-code'), nativeWebSocket: false, sandboxPreviews: false } });
+    }
+    if (project?.hostExecution === 'unavailable') return c.json({ ...config, models: [], modelOptions: [], claudeModelOptions: [],
+      capabilities: { ...config.capabilities, codex: false, claudeCode: false, nativeWebSocket: false, sandboxPreviews: false } });
+    if (!models) return c.json(config);
     const catalog = agentModels && (!project || project.executionMode === 'sandbox')
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
-    return c.json({ ...config, ...catalog, models: [...new Set(catalog.modelOptions.map(option => option.model))],
-      defaults: { ...config.defaults, ...catalog.defaults },
+    const [nativeCodex, nativeClaude] = await Promise.all([
+      project && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
+      project && catalog.claudeDefaults ? manager.sandboxClaudeModel(project, signal).catch(() => undefined) : undefined,
+    ]);
+    const modelOptions = nativeCodex?.length ? nativeCodexOptions(nativeCodex).map(option =>
+      catalog.modelOptions.find(existing => existing.channelId === 'agent' && existing.model === option.model) ?? option) : catalog.modelOptions;
+    const sandboxClaude = (!project || project.executionMode === 'sandbox') && catalog.claudeDefaults;
+    const claudeModelOptions = sandboxClaude
+      ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
+    const defaults = modelOptions.find(option => option.id === catalog.defaults.modelEntryId)
+      ?? modelOptions.find(option => option.model === (nativeCodex?.find(model => model.isDefault)?.model ?? catalog.defaults.model))
+      ?? catalog.defaults;
+    return c.json({ ...config, ...catalog, modelOptions, claudeModelOptions,
+      claudeDefaults: sandboxClaude ? sandboxClaudeDefault : catalog.claudeDefaults,
+      models: [...new Set(modelOptions.map(option => option.model))],
+      defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
       capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
         claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
   });
@@ -128,6 +181,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     recordPageLoad(runtimeLog, parsed.data, c.req.header('user-agent'));
     return c.body(null, 204);
   });
+  if (operatorAccess?.hostGateway) installHostRuntimeRoutes(app, operatorAccess.hostGateway, manager);
   if (apiResources) installApiResourceRoutes(app, apiResources);
   if (models) installModelRoutes(app, models);
   installMemoryRoutes(app, memory);
@@ -135,7 +189,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installReportRoutes(app, reports);
   installFileFavoriteRoutes(app, manager, fileFavorites);
   installProjectsRoutes(app, manager, operatorAccess?.previewSubdomains
-    ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents);
+    ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents, agentRuntime, operatorAccess?.hostGateway?.store);
   if (projectDefects) installProjectDefectRoutes(app, projectDefects);
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);
@@ -147,6 +201,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installImageRoutes(app, images);
   installSharedFilesRoutes(app, agents ? profileFiles(agents,'default') : sharedFiles);
   if (agents) installAgentRoutes(app,agents);
+  if (agentBuilder) installAgentBuilderRoutes(app, agentBuilder);
   if (skills) {
     // Keep the Agent usage scan and Skill deletion in the same lock as binding publication.
     if (agents) app.on('DELETE', '/api/skills/:id', async (_c, next) => agents.lockSkillBindings(next));

@@ -1,4 +1,5 @@
 import type { ProjectSummary } from '../protocol/types.js';
+import { isCellboxProject } from './project-sandbox.js';
 
 export type ProjectSandboxViewState = 'local' | 'running' | 'paused' | 'released' | 'missing' | 'processing' | 'failed' | 'unknown';
 export type ProjectSandboxAction = 'checkpoint' | 'resume' | 'release' | 'create' | 'backup' | 'restore' | 'refresh' | 'upgradeHarness';
@@ -22,7 +23,7 @@ const actionLabels: Record<ProjectSandboxAction, string> = {
 const transitionPhases = new Set(['creating', 'checkpointing', 'suspending', 'resuming', 'restoring', 'staged', 'deleting']);
 
 export function projectSandboxViewState(project: ProjectSummary): ProjectSandboxViewState {
-  if (project.executionMode !== 'sandbox') return 'local';
+  if (!isCellboxProject(project)) return 'local';
   const sandbox = project.sandbox;
   if (sandbox?.operationId || sandbox?.phase && transitionPhases.has(sandbox.phase)) return 'processing';
   // Pending and uncertain lifecycle requests remain visible after navigation.

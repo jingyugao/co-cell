@@ -18,6 +18,7 @@ import type { SandboxState } from '../../protocol/sandbox-types.js';
 import type { WorkspaceTarget } from './types.js';
 import { SandboxRuntimeConfig, type SandboxRuntimeConfigOptions } from './runtime-config.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
+import { readClaudeModelSettings, type ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
 const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const node = '/usr/local/bin/node';
 const workspace = '/home/agent/workspace';
@@ -166,6 +167,15 @@ export class CellboxRuntimeIntegration {
         url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
         return { url: url.href, headers: access.headers };
     }
+    async readClaudeDefaults(boxId: string, signal: AbortSignal): Promise<ClaudeModelSettings> {
+        const handle = await this.options.provider.connect(boxId, { signal });
+        // Older ACP releases set this same explicit CLAUDE_CONFIG_DIR and lack the defaults endpoint.
+        const path = `${CELLBOX_PRODUCT_PATHS.root}/claude`;
+        const script = `(${readClaudeModelSettings.toString()})(${JSON.stringify(path)}).then(result => console.log(JSON.stringify(result)))`;
+        const result = await handle.commands.run(`${guestNode(boxId, node)} -e ${q(script)}`, { user: 'agent', signal, timeoutMs: 2500 });
+        if (result.exitCode !== 0) throw new HttpError(502, '无法读取 Sandbox 的 Claude 默认模型');
+        return JSON.parse(result.stdout) as ClaudeModelSettings;
+    }
     private async timed<T>(phase: string, sandboxId: string, action: () => Promise<T>, recordSpan = true): Promise<T> {
         const startedAt = new Date().toISOString();
         const started = performance.now();
@@ -189,8 +199,10 @@ export class CellboxRuntimeIntegration {
         const box = await provider.client.getBox(boxId);
         if (!sharedDataRoot || !box.capabilities.workloadReleases) throw new HttpError(422, '此 Box 未配置挂载的 Harness');
         if (box.phase !== 'running') throw new HttpError(409, 'Sandbox 未运行');
-        if (await agentRuntime?.hasInstalledRuntime(boxId))
-            requested = await requireHarnessRelease(sharedDataRoot, requested, true);
+        const selection = await agentRuntime?.upgradeSelection(boxId, requested);
+        requested = selection?.revision ?? requested ?? box.harnessRevision;
+        if (box.harnessRevision && requested !== box.harnessRevision) throw new HttpError(409, '镜像模板已固定其他 Harness');
+        if (selection?.modelRuntime) requested = await requireHarnessRelease(sharedDataRoot, requested, true);
         const revision = await selectHarness(sharedDataRoot, boxId, requested);
         await provider.client.updateWorkload(boxId, revision);
         return revision;

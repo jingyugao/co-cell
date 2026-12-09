@@ -97,6 +97,8 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "3001"
+            - name: COCELL_HOST_GATEWAY_URL
+              value: {{ printf "http://%s:3001" (include "co-cell.hostGatewayName" .) | quote }}
             - name: NODE_ENV
               value: production
             - name: COCELL_MULTI_API
@@ -136,6 +138,12 @@ spec:
               value: /app/data/logs
             - name: COCELL_MOUNTS_CONFIG
               value: /etc/co-cell/mounts/mounts.json
+            {{- if $shared.publisherHostPath }}
+            - name: COCELL_AGENT_BUILD_SPOOL
+              value: /app/agent-build-spool
+            - name: COCELL_AGENT_RELEASE_RECORDS
+              value: /app/agent-release-records
+            {{- end }}
             - name: NOTIFICATIONS_DATA_PATH
               value: /app/data/notifications.json
             - name: COCELL_ACCESS_TOKEN
@@ -236,6 +244,19 @@ spec:
             {{- if $shared.enabled }}
             - name: shared
               mountPath: /app/shared
+            {{- if $shared.publisherHostPath }}
+            - name: published-harness
+              mountPath: /app/shared/harness
+              readOnly: true
+            - name: shared
+              subPath: harness/boxes
+              mountPath: /app/shared/harness/boxes
+            - name: release-records
+              mountPath: /app/agent-release-records
+              readOnly: true
+            - name: build-spool
+              mountPath: /app/agent-build-spool
+            {{- end }}
             {{- end }}
       volumes:
         {{- if .Values.cellbox.runtimeNamespace }}
@@ -263,6 +284,20 @@ spec:
           hostPath:
             path: {{ $shared.hostPath | quote }}
             type: Directory
+        {{- if $shared.publisherHostPath }}
+        - name: published-harness
+          hostPath:
+            path: {{ printf "%s/harness" $shared.publisherHostPath | quote }}
+            type: Directory
+        - name: release-records
+          hostPath:
+            path: {{ printf "%s/records" $shared.publisherHostPath | quote }}
+            type: Directory
+        - name: build-spool
+          hostPath:
+            path: {{ printf "%s/spool" $shared.publisherHostPath | quote }}
+            type: Directory
+        {{- end }}
         {{- end }}
       {{- $selectors := deepCopy .Values.nodeSelector }}
       {{- if $shared.enabled }}

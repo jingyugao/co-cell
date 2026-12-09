@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -327,6 +328,57 @@ test('unexpected Codex exit is reported as launcher failure', async () => {
     assert.ok(logs.some(message => message.includes('exited (code 0')));
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Claude ACP binding returns only the native thread ID for a long parent history', async t => {
+  const { startClaudeAcpHost } = await import('./acp/server.mjs');
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-acp-binding-'));
+  const webId = randomUUID(), nativeId = randomUUID(), corruptId = randomUUID();
+  let host;
+  try {
+    const path = join(directory, webId + '.json');
+    // Stream one large completed item to disk, reusing the same 1 MiB chunk.
+    await writeFile(path, [
+      `{"id":"${webId}","threadId":"${nativeId}","turns":[{"status":"completed","items":[{"type":"agent_message","text":"`,
+      ...Array(65).fill('x'.repeat(1024 * 1024)), '"}]}]}',
+    ]);
+    const parentBytes = (await stat(path)).size;
+    assert.ok(parentBytes > 64 * 1024 * 1024);
+    await writeFile(join(directory, corruptId + '.json'), JSON.stringify({ id: corruptId, threadId: 'invalid', turns: [] }));
+    host = await startClaudeAcpHost({ directory, port: 0 });
+    // A binding poll must also succeed when the loaded parent history is unavailable on disk.
+    await rm(path);
+    const sessions = `http://127.0.0.1:${host.port}/sessions/`;
+    const read = (id, init) => fetch(sessions + id + '/binding', init);
+    const clone = globalThis.structuredClone;
+    t.mock.method(globalThis, 'structuredClone', (value, options) => {
+      assert.ok(value?.threadId !== nativeId || !Array.isArray(value.turns), 'binding cloned the parent turns');
+      return clone(value, options);
+    });
+    const responseBytes = [];
+    for (let poll = 0; poll < 2; poll++) {
+      const result = await read(webId);
+      assert.equal(result.status, 200);
+      const body = await result.text();
+      const size = Buffer.byteLength(body);
+      assert.ok(size < 128, `binding response was ${size} bytes`);
+      assert.deepEqual(JSON.parse(body), { threadId: nativeId });
+      responseBytes.push(size);
+    }
+    t.diagnostic(`parent state ${parentBytes} bytes, binding responses ${responseBytes.join(' and ')} bytes`);
+
+    const reserved = randomUUID();
+    assert.equal((await read(reserved)).status, 404);
+    assert.equal((await fetch(sessions + reserved)).status, 404);
+    assert.equal((await fetch(sessions + reserved, { method: 'PUT' })).status, 200);
+    assert.deepEqual(await (await read(reserved)).json(), { threadId: null });
+    assert.equal((await read('invalid')).status, 400);
+    assert.equal((await read(corruptId)).status, 409);
+    assert.equal((await read(webId, { method: 'POST', body: '{}' })).status, 404);
+  } finally {
+    await host?.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

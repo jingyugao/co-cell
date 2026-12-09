@@ -1,0 +1,25 @@
+[Unit]
+Description=CoCell Agent build publisher (%i)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/cocell-agent-builder/%i/agent_build_worker.py --config /etc/cocell-agent-builder/worker.json
+Restart=on-failure
+RestartSec=5
+UMask=0022
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=~user
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_NET_ADMIN CAP_SETPCAP CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+KillMode=control-group
+TimeoutStopSec=10
+# The installation drop-in grants ReadWritePaths only for spool, records and harness.
+[Install]
+WantedBy=multi-user.target

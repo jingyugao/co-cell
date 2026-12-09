@@ -1,13 +1,56 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ProjectSummary, SessionSummary } from '../../protocol/types.js';
-import { resolveSelection } from './navigation.js';
+import { readRoute, resolveSelection, routeUrl } from './navigation.js';
 
 const project = (id: string, archivedAt: string | null): ProjectSummary => ({
   id, name: id, requirementUrl: null, executionMode: 'sandbox', workingDirectory: '/home/agent/workspace',
   archivedAt, createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-09-01T00:00:00.000Z',
   sessionCount: 0, activeSessionId: null,
   sandbox: { id: `sandbox-${id}`, status: 'ready', template: 'default', workingDirectory: '/home/agent/workspace' },
+});
+
+test('workspace and management paths select distinct pages and round-trip', () => {
+  const workspace = readRoute(new URL('http://localhost/projects/project_1'));
+  assert.equal(workspace.page, 'chat');
+  assert.equal(workspace.projectId, 'project_1');
+  assert.equal(workspace.projectManage, undefined);
+  assert.equal(routeUrl(workspace.page, workspace), '/projects/project_1');
+
+  for (const path of ['/projects/project_1/manage', '/projects/project_1/manage/']) {
+    const manage = readRoute(new URL(`http://localhost${path}`));
+    assert.deepEqual(manage, {
+      page: 'projects', projectId: 'project_1', projectManage: true, sessionId: null, explicit: true, invalid: false,
+    });
+    assert.equal(routeUrl(manage.page, manage, manage.hashSearch, manage.projectManage), '/projects/project_1/manage');
+  }
+});
+
+test('management routing leaves session and defect routes intact and rejects malformed paths', () => {
+  const defects = readRoute(new URL('http://localhost/projects/project-1/#defects'));
+  assert.equal(defects.page, 'defects');
+  assert.equal(defects.projectId, 'project-1');
+  assert.equal(defects.projectManage, undefined);
+  assert.equal(routeUrl(defects.page, defects), '/projects/project-1#defects');
+
+  const session = readRoute(new URL('http://localhost/sessions/session-1/'));
+  assert.equal(session.sessionId, 'session-1');
+  assert.equal(session.invalid, false);
+  for (const path of ['/sessions/session-1/manage', '/projects//manage', '/projects/project.1/manage',
+    '/projects/project-1/manage/extra', `/projects/${'a'.repeat(101)}/manage`]) {
+    const route = readRoute(new URL(`http://localhost${path}`));
+    assert.equal(route.invalid, true, path);
+    assert.equal(route.projectManage, undefined, path);
+    assert.equal(route.projectId, null, path);
+  }
+});
+
+test('direct management routes can inspect archived projects and retain the ID of a missing project', () => {
+  const archived = project('archived', '2026-09-01T00:00:00.000Z');
+  for (const id of [archived.id, 'missing']) {
+    const route = readRoute(new URL(`http://localhost/projects/${id}/manage`));
+    assert.deepEqual(resolveSelection(route, [], [archived]), { sessionId: null, projectId: id });
+  }
 });
 
 test('workspace routes open pending and checkpointed projects before their runtime is ready', () => {

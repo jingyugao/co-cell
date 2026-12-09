@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { parse as parseYaml } from 'yaml';
 import { publishSharedDirectory } from './mount.js';
 import { SharedFiles } from './service.js';
 import { loadSharedMountConfig } from './config.js';
@@ -16,6 +18,7 @@ import type { StoredModelCatalog } from '../models/repository.js';
 import { HttpError } from '../../util/errors.js';
 import { AgentModels } from '../models/agent-models.js';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
+import { AgentRuntime } from './agent-runtime.js';
 import { SkillCatalog } from '../skills/catalog.js';
 import { createApp } from '../app.js';
 import type { AppConfig } from '../../protocol/types.js';
@@ -115,6 +118,53 @@ test('Agent profiles migrate effective rules once, publish isolated revisions an
     rejectPublish = false;
     assert.equal((await catalog.setCoCellSkill(clone.id, true, selected.revision)).revision, current.revision);
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test('saved Agent revisions hash and publish a generated, credential-free deployment manifest', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-agent-manifest-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = new AgentHarnessCredentials(new SecretCrypto(Buffer.alloc(32, 5).toString('base64')));
+  const published = new Map<string, Buffer | undefined>();
+  const profiles = new AgentProfiles(root, undefined, async (revision, files) => {
+    published.set(revision, files.find(file => file.path === 'agent.yaml')?.bytes);
+  }, credentials);
+  await profiles.init();
+  const initial = await profiles.get('default');
+  const files = await assetFiles(profiles.assets(initial.revision));
+  const saved = await readFile(join(profiles.assets(initial.revision), 'agent.yaml'));
+  const hook = { name: 'cocell-exec-link', handler: 'hooks/codex-exec-link.mjs', timeoutSeconds: 5 };
+  assert.deepEqual(parseYaml(saved.toString()), {
+    apiVersion: 'agents.cellbox.io/v1alpha1', kind: 'AgentConfiguration', metadata: { name: 'cocell-default' },
+    spec: { agents: { codex: { hooks: {
+      sessionStart: [hook], stop: [hook], sessionEnd: [{ ...hook, timeoutSeconds: 3 }],
+    } } } },
+  });
+  assert.deepEqual(saved, await readFile(new URL('../../deploy/box-wrap/agent.yaml', import.meta.url)));
+  assert.deepEqual(published.get(initial.revision), saved);
+  const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+  assert.equal(initial.revision, sha256(JSON.stringify(files.map(file => [file.path, file.executable, sha256(file.bytes)]))));
+
+  const profile = await profiles.create('Agent with credentials', '', undefined, true, {
+    codex: { endpoint: 'https://models.example/v1', model: 'private-model', credential: 'fixture-private-key' },
+  });
+  assert.ok(profile.harnesses?.codex?.hasCredential);
+  assert.deepEqual(published.get(profile.revision), saved);
+  const edited = await profiles.edit(profile.id, async assets => {
+    await writeFile(join(assets, 'agent.yaml'), 'kind: injected\n');
+    await chmod(join(assets, 'agent.yaml'), 0o755);
+  });
+  assert.equal(edited.revision, profile.revision);
+  const external = join(root, 'external.yaml');
+  await writeFile(external, 'unrelated');
+  const next = await profiles.edit(profile.id, async assets => {
+    await rm(join(assets, 'agent.yaml'));
+    await symlink(external, join(assets, 'agent.yaml'));
+    await writeFile(join(assets, 'docs/new.md'), 'new revision');
+  });
+  assert.notEqual(next.revision, profile.revision);
+  assert.deepEqual(published.get(next.revision), saved);
+  assert.deepEqual(await readFile(join(profiles.assets(next.revision), 'agent.yaml')), saved);
+  assert.equal(await readFile(external, 'utf8'), 'unrelated');
 });
 
 test('Agent revisions pin Skill metadata and bytes across updates, copies, and unbinds', async t => {
@@ -350,6 +400,51 @@ test('Agent model discovery routes validate kind and preserve the Claude request
   assert.deepEqual(await agents.get(agent.id), agent);
 });
 
+test('Agent installation metadata reads only the current Box pin', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-agent-installation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const profiles = new AgentProfiles(root);
+  const credentials = new AgentHarnessCredentials(new SecretCrypto(Buffer.alloc(32, 5).toString('base64')));
+  const runtime = new AgentRuntime(profiles, async () => assert.fail('read the selected profile'), '/harness/bin/node',
+    credentials, async () => assert.fail('read a file from the Sandbox'));
+  const box = { id: 'installed-box', status: 'paused', template: 'default', workingDirectory: '/workspace' } as const;
+  const project = { id: 'project', sandbox: box };
+  const installation = { agentId: 'installed-agent', revision: 'a'.repeat(64) };
+  const pins = join(profiles.root, 'boxes');
+  await mkdir(pins, { recursive: true });
+  const pin = join(pins, `${box.id}.json`);
+  const legacyPin = JSON.stringify({ projectId: project.id, ...installation });
+  const installedPin = JSON.stringify({ projectId: project.id, ...installation, installed: true,
+    modelsDigest: 'b'.repeat(64), refreshedCodexCwd: '/workspace' });
+  await writeFile(pin, installedPin);
+
+  await t.test('no Sandbox or current Box ID has no installation', async () => {
+    assert.equal(await runtime.installationFor({ id: project.id }), undefined);
+    assert.equal(await runtime.installationFor({ ...project, sandbox: { ...box, id: '' } }), undefined);
+  });
+  await t.test('a Box without a pin has no installation', async () => {
+    assert.equal(await runtime.installationFor({ ...project, sandbox: { ...box, id: 'missing-box' } }), undefined);
+  });
+  await t.test('only the pinned Agent ID and revision are returned', async () => {
+    assert.deepEqual(await runtime.installationFor(project), installation);
+    assert.equal(await readFile(pin, 'utf8'), installedPin);
+  });
+  await t.test('a mismatched pin throws 409', async () => {
+    await assert.rejects(async () => runtime.installationFor({ ...project, id: 'other-project' }),
+      { status: 409, message: 'Sandbox 的 Agent 安装记录与项目不匹配' });
+  });
+  await t.test('legacy installation pins are readable', async () => {
+    await writeFile(pin, legacyPin);
+    assert.deepEqual(await runtime.installationFor(project), installation);
+  });
+  await t.test('invalid installation fields are omitted', async () => {
+    for (const fields of [{ agentId: installation.agentId }, { ...installation, revision: { private: 'fixture' } }]) {
+      await writeFile(pin, JSON.stringify({ projectId: project.id, ...fields }));
+      assert.equal(await runtime.installationFor(project), undefined);
+    }
+  });
+});
+
 test('Agent migration and credential edits affect new Boxes while installed Boxes keep their revision', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-agent-models-'));
   const crypto = new SecretCrypto(Buffer.alloc(32, 5).toString('base64'));
@@ -366,7 +461,6 @@ test('Agent migration and credential edits affect new Boxes while installed Boxe
   }] });
   const credentials = new AgentHarnessCredentials(crypto);
   const { AgentProfiles } = await import('./agent-profiles.js');
-  const { AgentRuntime } = await import('./agent-runtime.js');
   const profiles = new AgentProfiles(root, undefined, undefined, credentials);
   let agentId = 'default';
   const runtime = new AgentRuntime(profiles, async () => agentId, '/harness/bin/node', credentials);

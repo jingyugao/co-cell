@@ -1,0 +1,233 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { posix, win32 } from 'node:path';
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import { connectorV1, type HostRuntimeSummary, type PairingCodeGrant, type WorkspaceRegistration, type WorkspaceScope } from '../../protocol/runtime-connector.js';
+import { HttpError } from '../../util/errors.js';
+import type { Session } from '../../protocol/types.js';
+import { PROJECT_COLUMNS, projectValues, SESSION_COLUMNS, sessionFromRow, sessionValues } from '../infra/storage/relational-records.js';
+
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const workspaceIdFor = (runtimeId: string, path: string) => digest(runtimeId + '\0' + path);
+const unauthorized = () => new ConnectorError(401, 'UNAUTHORIZED', 'Runtime 凭据无效或已撤销');
+export class ConnectorError extends HttpError {
+  constructor(status: number, readonly code: string, message: string) { super(status, message); }
+}
+
+function pathFormat(path: string) {
+  const format = path.startsWith('/') ? posix : win32;
+  if ((!path.startsWith('/') && !/^[A-Za-z]:\\/.test(path)) || /[\x00-\x1f\x7f]/.test(path)
+    || !format.isAbsolute(path) || format.normalize(path) !== path
+    || (path.endsWith(format.sep) && path !== format.parse(path).root))
+    throw new HttpError(400, 'Workspace 必须使用 Host 校验后的规范绝对路径');
+  return format;
+}
+
+interface RuntimeRow extends RowDataPacket {
+  id: string; name: string; generation: number; connected: number; created_at: number; last_seen_at: number | null; revoked_at: number | null;
+  codex?: number | null; claude?: number | null;
+}
+const runtimeColumns = 'id,name,generation,connected,created_at,last_seen_at,revoked_at';
+
+export class HostRuntimeStore {
+  constructor(private readonly pool: Pool, private readonly now = Date.now) {}
+
+  async init() {
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS host_pairing_codes (
+      code_hash CHAR(64) PRIMARY KEY, expires_at BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=ascii`);
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS host_runtimes (
+      id CHAR(36) PRIMARY KEY, name VARCHAR(100) NOT NULL, credential_hash CHAR(64) NOT NULL UNIQUE,
+      generation BIGINT NOT NULL DEFAULT 0, connected BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at BIGINT NOT NULL, last_seen_at BIGINT NULL, revoked_at BIGINT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS host_runtime_engines (
+      id CHAR(36) PRIMARY KEY, codex BOOLEAN NOT NULL, claude BOOLEAN NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=ascii`);
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS host_conversation_bindings (
+      session_id CHAR(36) PRIMARY KEY, runtime_id CHAR(36) NOT NULL, workspace_id CHAR(64) NOT NULL,
+      project_id CHAR(36) NOT NULL, agent_kind VARCHAR(32) NOT NULL, native_id CHAR(36) NOT NULL,
+      import_mode VARCHAR(16) NULL, import_request_id CHAR(36) NULL, created_at BIGINT NOT NULL,
+      UNIQUE (runtime_id,agent_kind,native_id), UNIQUE (project_id,import_request_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=ascii`);
+  }
+
+  private async transaction<T>(run: (db: PoolConnection) => Promise<T>): Promise<T> {
+    const db = await this.pool.getConnection();
+    try {
+      await db.beginTransaction();
+      const result = await run(db);
+      await db.commit();
+      return result;
+    } catch (error) { await db.rollback(); throw error; }
+    finally { db.release(); }
+  }
+
+  async issueCode(): Promise<PairingCodeGrant> {
+    const code = randomBytes(18).toString('base64url');
+    const now = this.now(), expires = now + 5 * 60_000;
+    await this.pool.query('DELETE FROM host_pairing_codes WHERE expires_at <= ?', [now]);
+    await this.pool.query('INSERT INTO host_pairing_codes (code_hash,expires_at) VALUES (?,?)', [digest(code), expires]);
+    return { code, expiresAt: new Date(expires).toISOString() };
+  }
+
+  async register(code: string, name: string) {
+    return this.transaction(async db => {
+      const [used] = await db.query<ResultSetHeader>('DELETE FROM host_pairing_codes WHERE code_hash=? AND expires_at>?', [digest(code), this.now()]);
+      if (!used.affectedRows) throw new ConnectorError(401, 'INVALID_PAIRING_CODE', '配对码无效、已使用或已过期');
+      const runtimeId = randomUUID(), credential = randomBytes(32).toString('base64url');
+      await db.query('INSERT INTO host_runtimes (id,name,credential_hash,created_at) VALUES (?,?,?,?)', [runtimeId, name, digest(credential), this.now()]);
+      return { runtimeId, credential };
+    });
+  }
+
+  private async active(db: Pick<Pool, 'query'>, token: string, lock: boolean) {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw unauthorized();
+    const [rows] = await db.query<RuntimeRow[]>(`SELECT ${runtimeColumns} FROM host_runtimes WHERE credential_hash=?${lock ? ' FOR UPDATE' : ''}`, [digest(token)]);
+    if (!rows[0] || rows[0].revoked_at !== null) throw unauthorized();
+    return rows[0];
+  }
+
+  async authenticate(token: string) { await this.active(this.pool, token, false); }
+
+  async registerWorkspace(token: string, path: string, name?: string): Promise<WorkspaceRegistration> {
+    const format = pathFormat(path);
+    return this.transaction(async db => {
+      const { id: runtimeId } = await this.active(db, token, true);
+      // One Project per Workspace in v1. Hash the bytes to preserve filesystem case
+      // and avoid indexing long paths with the database's default collation.
+      const workspaceId = workspaceIdFor(runtimeId, path);
+      const [existing] = await db.query<RowDataPacket[]>('SELECT id,status,removed_at FROM projects WHERE workspace_id=? FOR UPDATE', [workspaceId]);
+      if (existing[0]?.removed_at) throw new HttpError(409, '工作区项目已删除');
+      if (existing[0]?.status === 'archived' || existing[0]?.status === 'deleting') throw new HttpError(409, '工作区授权已解除');
+      if (existing[0]) return { runtimeId, workspaceId, projectId: existing[0].id, path };
+      const projectId = randomUUID(), at = new Date(this.now()).toISOString();
+      const values = projectValues({ id: projectId, workspaceId, runtimeId, name: name ?? (format.basename(path) || path).slice(0, 100),
+        workingDirectory: path, executionMode: 'local', status: 'active', type: 1, requirementUrl: null, createdAt: at, updatedAt: at });
+      await db.query(`INSERT INTO projects (${PROJECT_COLUMNS}) VALUES (${values.map(() => '?').join(',')})`, values);
+      return { runtimeId, workspaceId, projectId, path };
+    });
+  }
+
+  async connect(token: string) {
+    return this.transaction(async db => {
+      const row = await this.active(db, token, true);
+      const generation = Number(row.generation) + 1;
+      await db.query('UPDATE host_runtimes SET generation=?,connected=1,last_seen_at=? WHERE id=?', [generation, this.now(), row.id]);
+      return { runtimeId: row.id, generation };
+    });
+  }
+
+  async heartbeat(id: string, generation: number, workspace?: WorkspaceScope, engines?: NonNullable<HostRuntimeSummary['engines']>) {
+    return this.transaction(async db => {
+      const [rows] = await db.query<RuntimeRow[]>('SELECT generation,connected,last_seen_at,revoked_at FROM host_runtimes WHERE id=? FOR UPDATE', [id]);
+      if (!rows[0] || rows[0].revoked_at !== null) throw unauthorized();
+      if (!rows[0].connected || Number(rows[0].generation) !== generation)
+        throw new ConnectorError(409, 'STALE_GENERATION', 'Runtime 连接已被替换');
+      const now = this.now();
+      if (rows[0].last_seen_at === null || now - Number(rows[0].last_seen_at) >= connectorV1.timeoutMs)
+        throw new ConnectorError(408, 'HEARTBEAT_TIMEOUT', '心跳已过期，请重新连接');
+      let rejectedWorkspace;
+      if (workspace) {
+        const { workspaceId, projectId, path } = workspace;
+        if (workspaceId !== workspaceIdFor(id, path)) throw new ConnectorError(403, 'WORKSPACE_DENIED', '目录未获授权');
+        const [grants] = await db.query<RowDataPacket[]>(`SELECT id,working_directory FROM projects
+          WHERE runtime_id=? AND workspace_id=? AND removed_at IS NULL AND status IN ('active','completed') FOR UPDATE`, [id, workspaceId]);
+        const grant = grants[0];
+        if (grant && grant.working_directory !== path) throw new ConnectorError(403, 'WORKSPACE_DENIED', '目录未获授权');
+        if (!grant || (projectId !== undefined && grant.id !== projectId)) rejectedWorkspace = { workspaceId, projectId };
+      }
+      await db.query('UPDATE host_runtimes SET last_seen_at=? WHERE id=?', [now, id]);
+      if (engines) await db.query(`INSERT INTO host_runtime_engines (id,codex,claude) VALUES (?,?,?)
+        ON DUPLICATE KEY UPDATE codex=VALUES(codex),claude=VALUES(claude)`,
+        [id, Number(engines.includes('codex')), Number(engines.includes('claude-code'))]);
+      return rejectedWorkspace;
+    });
+  }
+
+  async executionScope(projectId: string, write: boolean) {
+    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT p.workspace_id,p.runtime_id,p.working_directory,p.status,
+      r.generation,r.connected,r.last_seen_at,r.revoked_at
+      FROM projects p JOIN host_runtimes r ON r.id=p.runtime_id WHERE p.id=? AND p.removed_at IS NULL`, [projectId]);
+    const row = rows[0];
+    if (!row?.workspace_id || !['active', 'completed'].includes(row.status) || (write && row.status !== 'active'))
+      throw new ConnectorError(403, 'WORKSPACE_DENIED', '项目工作区当前未授权');
+    if (row.revoked_at !== null) throw unauthorized();
+    if (!row.connected || row.last_seen_at === null || this.now() - Number(row.last_seen_at) >= connectorV1.timeoutMs)
+      throw new ConnectorError(503, 'RUNTIME_OFFLINE', 'Host Connector 离线');
+    if (row.workspace_id !== workspaceIdFor(row.runtime_id, row.working_directory))
+      throw new ConnectorError(403, 'WORKSPACE_DENIED', '项目工作区当前未授权');
+    return { runtimeId: row.runtime_id as string, generation: Number(row.generation),
+      workspace: { projectId, workspaceId: row.workspace_id as string, path: row.working_directory as string } };
+  }
+
+  async importedSession(projectId: string, requestId: string, kind: Session['agentKind'], nativeId: string) {
+    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT session_id,agent_kind,native_id FROM host_conversation_bindings
+      WHERE project_id=? AND import_request_id=?`, [projectId, requestId]);
+    if (!rows[0]) return;
+    if (rows[0].agent_kind !== kind || rows[0].native_id !== nativeId)
+      throw new ConnectorError(409, 'REQUEST_CONFLICT', '导入请求标识已用于另一条原生会话');
+    const [sessions] = await this.pool.query<RowDataPacket[]>(`SELECT ${SESSION_COLUMNS} FROM sessions WHERE id=? AND project_id=?`, [rows[0].session_id, projectId]);
+    if (!sessions[0]) throw new ConnectorError(409, 'BINDING_REMOVED', '此前导入的网页会话已删除');
+    return sessionFromRow(sessions[0]);
+  }
+
+  async bindConversation(session: Session, nativeId: string, importRequestId?: string) {
+    if (!session.projectId) throw new ConnectorError(403, 'WORKSPACE_DENIED', '项目工作区当前未授权');
+    try {
+      await this.transaction(async db => {
+        const [projects] = await db.query<RowDataPacket[]>(`SELECT id,runtime_id,workspace_id,working_directory,status FROM projects
+          WHERE id=? AND removed_at IS NULL FOR UPDATE`, [session.projectId]);
+        const project = projects[0];
+        if (!project?.workspace_id || project.working_directory !== session.settings.workingDirectory
+          || !['active', 'completed'].includes(project.status) || importRequestId && project.status !== 'active')
+          throw new ConnectorError(403, 'WORKSPACE_DENIED', '项目工作区当前未授权');
+        const [bindings] = await db.query<RowDataPacket[]>('SELECT native_id,import_request_id,agent_kind FROM host_conversation_bindings WHERE session_id=? FOR UPDATE', [session.id]);
+        if (bindings[0]) {
+          if (bindings[0].native_id !== nativeId || bindings[0].agent_kind !== session.agentKind
+            || importRequestId && bindings[0].import_request_id !== importRequestId)
+            throw new ConnectorError(409, 'BINDING_CONFLICT', '原生会话绑定冲突');
+          return;
+        }
+        await db.query(`INSERT INTO host_conversation_bindings
+          (session_id,runtime_id,workspace_id,project_id,agent_kind,native_id,import_mode,import_request_id,created_at)
+          VALUES (?,?,?,?,?,?,?,?,?)`, [session.id, project.runtime_id, project.workspace_id, project.id, session.agentKind, nativeId,
+          importRequestId ? 'direct' : null, importRequestId ?? null, this.now()]);
+        if (importRequestId) {
+          const values = sessionValues({ ...session, threadId: nativeId });
+          await db.query(`INSERT INTO sessions (${SESSION_COLUMNS}) VALUES (${values.map(() => '?').join(',')})`, values);
+        } else {
+          const [result] = await db.query<ResultSetHeader>(`UPDATE sessions SET thread_id=? WHERE id=? AND project_id=? AND agent_kind=?
+            AND (thread_id IS NULL OR thread_id=?)`, [nativeId, session.id, session.projectId, session.agentKind, nativeId]);
+          if (!result.affectedRows) throw new ConnectorError(409, 'BINDING_CONFLICT', '无法保存原生会话绑定');
+        }
+      });
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ER_DUP_ENTRY')
+        throw new ConnectorError(409, 'BINDING_CONFLICT', '此原生会话已有可写绑定');
+      throw error;
+    }
+  }
+
+  async disconnect(id: string, generation: number) {
+    await this.pool.query('UPDATE host_runtimes SET connected=0 WHERE id=? AND generation=?', [id, generation]);
+  }
+
+  async revoke(id: string) {
+    const [result] = await this.pool.query<ResultSetHeader>('UPDATE host_runtimes SET revoked_at=COALESCE(revoked_at,?),connected=0 WHERE id=?', [this.now(), id]);
+    if (!result.affectedRows) throw new HttpError(404, 'Runtime 不存在');
+  }
+
+  async list(ids?: string[]): Promise<HostRuntimeSummary[]> {
+    if (ids?.length === 0) return [];
+    const where = ids ? ` WHERE r.id IN (${ids.map(() => '?').join(',')})` : '';
+    const columns = runtimeColumns.split(',').map(column => 'r.' + column).join(',');
+    const [rows] = await this.pool.query<RuntimeRow[]>(`SELECT ${columns},e.codex,e.claude
+      FROM host_runtimes r LEFT JOIN host_runtime_engines e ON e.id=r.id${where} ORDER BY r.created_at,r.id`, ids ?? []);
+    const iso = (ms: number) => new Date(Number(ms)).toISOString();
+    return rows.map(r => ({ id: r.id, name: r.name, kind: 'host', configurationMode: 'native', protocolVersion: 1,
+      status: r.revoked_at !== null ? 'revoked' : r.connected && r.last_seen_at !== null && this.now() - Number(r.last_seen_at) < connectorV1.timeoutMs ? 'online' : 'offline',
+      generation: Number(r.generation), createdAt: iso(r.created_at), lastSeenAt: r.last_seen_at === null ? null : iso(r.last_seen_at),
+      revokedAt: r.revoked_at === null ? null : iso(r.revoked_at),
+      ...(r.codex === null || r.codex === undefined ? {} : { engines: [...(r.codex ? ['codex' as const] : []), ...(r.claude ? ['claude-code' as const] : [])] }) }));
+  }
+}

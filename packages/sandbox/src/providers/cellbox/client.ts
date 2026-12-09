@@ -72,6 +72,7 @@ export interface CellboxVolumeExport {
   createdAt: string; expiresAt: string;
 }
 export interface CellboxBox {
+  harnessRevision?: string;
   mounts?: CellboxMount[];
   homeVolumeId?: string;
   id: string; ownerKey: string; profileId: string; templateId: string; revisionId: string;

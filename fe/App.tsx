@@ -3,7 +3,8 @@ import { projectDefectsPath, type DefectReference } from '../protocol/defect-typ
 import ImagesPage from './features/images/ImagesPage';
 import HarnessPage from './features/harness/HarnessPage';
 import BillingRail from './features/chat/LazyBillingRail';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import type { AgentProfile } from '../protocol/agent-profile-types';
 import type { AgentKind, AppConfig, ProjectSummary, Session, SessionSummary, Settings } from '../protocol/types';
 import { useProjects } from './features/projects/useProjects';
 import { useProjectEntry } from './features/projects/useProjectEntry';
@@ -25,12 +26,15 @@ import ConversationHistory from './features/chat/ConversationHistory';
 import type { FileSelection } from './features/chat/Markdown';
 import { SubagentHistoryButton, useSubagentConversations } from './features/chat/SubagentConversations';
 import SettingsModal from './features/chat/SettingsModal';
+import NativeConversationImport from './features/chat/NativeConversationImport';
 import { effectiveSettings } from './features/chat/settings';
 import SandboxManager from './features/sandboxes/SandboxManager';
 import ProjectsPage from './features/projects/ProjectsPage';
+import ProjectDetailPage from './features/projects/ProjectDetailPage';
 import ResumeTimeline from './features/projects/ResumeTimeline';
 import ProjectPicker from './features/projects/ProjectPicker';
-import { canAutoResumeProject, canEnterProject, isProjectSandboxReady } from '../util/project-sandbox';
+import { canAutoResumeProject, canEnterProject, isCellboxProject, isProjectSandboxReady, isWslExecutionUnavailable } from '../util/project-sandbox';
+import { WslEnvironmentPanel } from './features/projects/ProjectEnvironmentPanel';
 import { projectSandboxActions } from '../util/project-sandbox-actions';
 import AgentManagement from './features/shared-files/AgentManagement';
 import SkillsPage from './features/skills/SkillsPage';
@@ -54,10 +58,10 @@ const archivedAt = (value: ArchivableSession) => value.archivedAt || '';
 const dateTime = (value: string) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '—';
 const turnPrompt = (session: Session | null) => session?.turns.at(-1)?.prompt || '继续';
 
-async function submitClaudeTurn(sessionId: string, prompt: string, images: string[]) {
+async function submitIdentifiedTurn(sessionId: string, prompt: string, images: string[], agentKind: AgentKind) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({ prompt, images })));
   const fingerprint = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
-  const storageKey = `cocell-claude-submissions:${sessionId}`;
+  const storageKey = agentKind === 'claude-code' ? `cocell-claude-submissions:${sessionId}` : `cocell-host-submissions:${sessionId}`;
   let pending: Record<string, string> = {};
   try { pending = JSON.parse(sessionStorage.getItem(storageKey) || '{}'); } catch { /* A fresh ID remains safe. */ }
   const clientRequestId = pending[fingerprint] || crypto.randomUUID();
@@ -138,11 +142,85 @@ function ConversationList({ items, archivedItems, selected, liveSession, project
   </nav>;
 }
 
+function WslProjectWorkspace({ project, onMenu, onManage }: {
+  project: ProjectSummary;
+  onMenu: () => void;
+  onManage: () => void;
+}) {
+  return <main className="main-pane project-detail-page">
+    <header className="topbar">
+      <button className="icon-button mobile-only" aria-label="打开导航" onClick={onMenu}><Icon name="menu" /></button>
+      <div className="breadcrumbs"><strong>项目工作区</strong></div>
+      <button type="button" className="secondary-button" onClick={onManage}>项目详情</button>
+    </header>
+    <div className="projects-scroll project-detail-scroll"><div className="project-detail-content">
+      <header className="project-detail-heading"><h1>{projectDisplayName(project)}</h1></header>
+      <WslEnvironmentPanel project={project} />
+    </div></div>
+  </main>;
+}
+
+function ProjectManagement({ id, project, loading, refreshProject, ...props }:
+  Omit<ComponentProps<typeof ProjectDetailPage>, 'project' | 'agents' | 'onRefresh'> & {
+    id: string;
+    project: ProjectSummary | null;
+    loading: boolean;
+    refreshProject: (id: string, signal?: AbortSignal) => Promise<ProjectSummary>;
+  }) {
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [read, setRead] = useState<{ missing?: boolean; error?: string }>();
+  const controller = useRef<AbortController | null>(null);
+  const refresh = useCallback(async () => {
+    const signal = controller.current?.signal;
+    try {
+      await refreshProject(id, signal);
+      setRead({});
+    } catch (error) {
+      if (!signal?.aborted && error instanceof ApiError && error.status === 404) setRead({ missing: true });
+      else throw error;
+    }
+  }, [id, refreshProject]);
+  function readInitialProject() {
+    setRead(undefined);
+    const signal = controller.current?.signal;
+    void refresh().catch(error => { if (!signal?.aborted) setRead({ error: message(error) }); });
+  }
+  useEffect(() => {
+    if (loading) return;
+    const request = new AbortController();
+    controller.current = request;
+    void refresh().catch(error => { if (!request.signal.aborted) setRead({ error: message(error) }); });
+    void api<AgentProfile[]>('/api/agents', { signal: request.signal })
+      .then(agents => { if (!request.signal.aborted) setAgents(agents); })
+      .catch(() => {}); // Project inspection still works without the Agent catalog.
+    return () => request.abort();
+  }, [loading, refresh]);
+
+  if (read && !read.missing && !read.error && project && !project.removedAt) {
+    return <ProjectDetailPage {...props} project={project} agents={agents} onRefresh={refresh} />;
+  }
+  return <main className="main-pane project-detail-page">
+    <div className="projects-scroll"><div className="project-detail-content">
+      <div className="project-detail-actions">
+        {props.onMenu && <button type="button" className="secondary-button mobile-only" onClick={props.onMenu}>打开导航</button>}
+        <button type="button" className="secondary-button" onClick={props.onBack}>返回项目列表</button>
+      </div>
+      <h1>项目详情</h1>
+      {!read ? <p role="status">正在读取项目…</p>
+        : read.error ? <>
+          <p role="alert">读取项目失败：{read.error}</p>
+          <button type="button" className="secondary-button" onClick={readInitialProject}>刷新状态</button>
+        </> : <p role="alert">项目不存在或已删除。</p>}
+    </div></div>
+  </main>;
+}
+
 export default function App() {
   const shell = useMobileViewport();
   const [conversationDetailsOpen, setConversationDetailsOpen] = useState(false);
   const watchMode = new URLSearchParams(window.location.search).get('watch') === '1';
   const [page, setPage] = useState<Page>(() => readRoute().page);
+  const [projectManage, setProjectManage] = useState(() => Boolean(readRoute().projectManage));
   const currentPage = useRef(page); currentPage.current = page;
   const currentUrl = useRef(window.location.pathname + window.location.search + window.location.hash);
   const filesDirty = useRef(false);
@@ -170,15 +248,15 @@ export default function App() {
     }
     return true;
   };
-  function navigate(next: Page, target?: Selection, replace = false) {
+  function navigate(next: Page, target?: Selection, replace = false, manage = false) {
     if (!allowNavigation(next)) return false;
     const selection = target ?? { sessionId: selected, projectId: selectedProject };
-    const url = routeUrl(next, selection);
+    const url = routeUrl(next, selection, '', manage);
     if (url !== currentUrl.current) window.history[replace ? 'replaceState' : 'pushState'](null, '', url);
     currentUrl.current = url;
     if (target) applySelection(target);
     currentPage.current = next;
-    setPage(next); setSidebar(false); return true;
+    setPage(next); setProjectManage(manage); setSidebar(false); return true;
   }
 
   const [archiveDetail, setArchiveDetail] = useState<{ key: string; versionId?: string;
@@ -187,7 +265,7 @@ export default function App() {
   const [baseConfig, setConfig] = useState<AppConfig | null>(null);
   const [projectConfig, setProjectConfig] = useState<{ scope: string; config: AppConfig } | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const { projects, hasProjectIndex, resumeTimelines, wakingProjects, ensureProjectAwake, refreshProjects, enterProject, createProject, updateProject, deleteProject, createSandbox, restoreSandbox, releaseSandbox, resumeSandbox, checkpointSandbox, upgradeHarness, backupSandbox, archiveProject } = useProjects();
+  const { projects, hasProjectIndex, resumeTimelines, wakingProjects, ensureProjectAwake, refreshProjects, refreshProject, enterProject, createProject, updateProject, deleteProject, createSandbox, restoreSandbox, releaseSandbox, resumeSandbox, checkpointSandbox, upgradeHarness, backupSandbox, archiveProject, restoreProject } = useProjects();
   const [selectedProject, setSelectedProject] = useState<string | null>(() => readRoute().explicit ? readRoute().projectId : localStorage.getItem('codex-project'));
   const [selected, setSelected] = useState<string | null>(() => readRoute().explicit ? readRoute().sessionId : localStorage.getItem('codex-session'));
   const archivedProjectAccess = useRef<string | null>(null);
@@ -206,6 +284,7 @@ export default function App() {
   const bootstrapProject = useRef<ProjectSummary | null>(null);
   const [sidebar, setSidebar] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [nativeImportOpen, setNativeImportOpen] = useState(false);
   const [openFile, setOpenFile] = useState<ProjectFileSelection | null>(null);
   const [sessionMenuOpen, setSessionMenuOpen] = useState<string | null>(null);
   const [conversationScope, setConversationScope] = useState<'recent' | 'project'>('recent');
@@ -243,19 +322,22 @@ export default function App() {
     return projects;
   }, [refreshSessions, refreshProjects]);
   const project = projects.find(item => item.id === selectedProject) ?? null;
+  const wslExecutionUnavailable = project ? isWslExecutionUnavailable(project) : false;
+  const hostProject = project?.hostExecution === 'connector';
   const modelBoxId = project?.sandbox?.creation ? undefined : project?.sandbox?.id;
-  const modelScope = project ? JSON.stringify([project.id, modelBoxId ?? project.agentProfileId]) : '';
+  const modelScope = project ? JSON.stringify([project.id, modelBoxId ?? project.agentProfileId, project.sandbox?.status,
+    project.hostRuntime?.generation, project.hostRuntime?.engines, project.hostRuntime?.status]) : '';
   const modelProjectId = project?.id;
   const config = modelScope && projectConfig?.scope === modelScope ? projectConfig.config : baseConfig;
   const modelConfigPending = Boolean(modelScope && projectConfig?.scope !== modelScope);
   useEffect(() => {
-    if (!modelProjectId || page !== 'chat') return;
+    if (!modelProjectId || page !== 'chat' || wslExecutionUnavailable) return;
     const controller = new AbortController();
     void api<AppConfig>(`/api/config?projectId=${encodeURIComponent(modelProjectId)}`, { signal: controller.signal })
       .then(config => { if (!controller.signal.aborted) setProjectConfig({ scope: modelScope, config }); })
       .catch(error => { if (!controller.signal.aborted) setError(message(error)); });
     return () => controller.abort();
-  }, [modelProjectId, modelScope, page]);
+  }, [modelProjectId, modelScope, page, wslExecutionUnavailable]);
 
   const selectedSummary = sessions.find(item => item.id === selected);
   const [defectSource, setDefectSource] = useState<{ sessionId: string; reference: DefectReference } | null>(null);
@@ -270,7 +352,7 @@ export default function App() {
     return () => controller.abort();
   }, [defectProjectId, page, selected]);
   const defectReference = defectSource?.sessionId === selected ? defectSource?.reference : undefined;
-  const projectReadOnly = Boolean(project && !canEnterProject(project));
+  const projectReadOnly = wslExecutionUnavailable || Boolean(project && !canEnterProject(project));
   const projectDeleting = project?.status === 'deleting';
   const entryProjectId = !loading && page === 'chat' && project && canEnterProject(project) ? project.id : null;
   const entry = useProjectEntry(entryProjectId, entryProjectId ?? '', enterProject, bootstrapProject.current);
@@ -309,9 +391,13 @@ export default function App() {
   const nativeHistoryManaged = nativeConnectEnabled && historyReady;
   const { session, setSession, connected: streamConnected, loadOlder, loadingOlder, loadingHistory } = useSessionStream({
     selected, enabled: !loading, historyReady, native: nativeEnabled, nativeHistoryManaged,
+    hostCodex: Boolean(hostProject && agentKind === 'codex'),
     onState: async () => { await refreshWorkspace(); }, onError: setError,
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
+  const claudeWriter = hostProject ? session?.claudeWriter : undefined;
+  const claudeWriterBlocked = claudeWriter && (session?.historyError || claudeWriter.mode === 'terminal'
+    || ['terminal', 'conflict', 'unknown'].includes(claudeWriter.owner));
   const sessionId = session?.id;
   const sessionTitle = session?.title;
   useEffect(() => {
@@ -365,7 +451,7 @@ export default function App() {
   const environmentPending = sandboxNotReady && (waking || resumingProject === project?.id || sandboxView?.state === 'processing' || !entry.error && entry.pending);
   const running = session?.status === 'running';
   const subagentSessionId = page === 'chat' && !watchMode && session?.id === selected
-    && session?.agentKind !== 'claude-code' && session?.threadId ? session.id : null;
+    && session?.threadId ? session.id : null;
   const subagentHistory = useSubagentConversations(subagentSessionId, running, !sandboxNotReady);
   // Native failed turns are execution history rather than user-visible chat.
   // `clientFailure` is injected below only for this browser page's failed POST.
@@ -389,7 +475,7 @@ export default function App() {
   }, [loading, selected, session?.id, loadingHistory, historyReady, nativeHistoryManaged, nativeConnectEnabled, native.connected, conversationTurns.length]);
   const archivedSession = Boolean((session ?? selectedSummary)?.archivedAt);
   const sandbox = settings?.executionMode === 'sandbox';
-  const localReadOnly = Boolean(config?.sandbox?.enabled && settings && !sandbox);
+  const localReadOnly = Boolean(config?.sandbox?.enabled && settings && !sandbox && !hostProject);
   function applySelection(target: Selection) {
     if (target.sessionId !== activeId.current || target.projectId !== activeProjectId.current) {
       setSession(null); setDraftSettings(null); setClaudeDraftModel(null); setClaudeDraftEffort('default'); setAttachments([]); setOpenFile(null);
@@ -405,8 +491,9 @@ export default function App() {
       if (!allowNavigation(route.page)) { window.history.replaceState(null, '', currentUrl.current); return; }
       currentUrl.current = url; currentPage.current = route.page; setPage(route.page); setSidebar(false);
       if (loading) return; // Bootstrap resolves the latest URL after loading project/session records.
+      setProjectManage(Boolean(route.projectManage));
       let projectList = projects;
-      if (!hasProjectIndex) {
+      if (!route.projectManage && !hasProjectIndex) {
         try { projectList = await refreshProjects(); }
         catch (error) { if (currentUrl.current === url) setError(message(error)); return; }
         if (currentUrl.current !== url || window.location.pathname + window.location.search + window.location.hash !== url) return;
@@ -415,7 +502,7 @@ export default function App() {
       applySelection(target); setError(target.error ?? '');
       if (target.error && route.page === 'chat') navigate('projects', { sessionId: null, projectId: null }, true);
       if (!target.error) {
-        const canonical = routeUrl(route.page, target, route.hashSearch);
+        const canonical = routeUrl(route.page, target, route.hashSearch, route.projectManage);
         window.history.replaceState(null, '', canonical); currentUrl.current = canonical;
       }
     };
@@ -497,7 +584,7 @@ export default function App() {
       markPageLoad('bootstrapReadyMs');
       applySelection(target); setError(target.error ?? '');
       const nextPage = !target.projectId && route.page === 'chat' ? 'projects' : route.page;
-      currentPage.current = nextPage; setPage(nextPage);
+      currentPage.current = nextPage; setPage(nextPage); setProjectManage(Boolean(route.projectManage));
       if (!target.error) {
         // Check the original link before a saved selection at "/" becomes a project URL.
         if (foregroundUrl === window.location.href && document.visibilityState === 'visible' && route.explicit && route.page === 'chat') {
@@ -505,7 +592,7 @@ export default function App() {
           const session = list.find(item => item.id === target.sessionId);
           if (project && canAutoResumeProject(project) && !session?.archivedAt) wakeOnActivity(project);
         }
-        const url = routeUrl(nextPage, target, route.hashSearch);
+        const url = routeUrl(nextPage, target, route.hashSearch, route.projectManage);
         window.history.replaceState(null, '', url); currentUrl.current = url;
       }
     }).catch(err => { if (alive) { pageLoadFailure('bootstrap', 'failed'); setError(message(err)); } }).finally(() => { if (alive) setLoading(false); });
@@ -544,7 +631,7 @@ export default function App() {
   useEffect(() => { if (!loading && page === 'chat' && !window.matchMedia('(pointer: coarse)').matches) textarea.current?.focus(); }, [loading, page, selectedProject, selected]);
   useEffect(() => { if (textarea.current) { textarea.current.style.height = 'auto'; textarea.current.style.height = `${Math.min(textarea.current.scrollHeight, 180)}px`; } }, [prompt]);
   function wakeOnActivity(target: ProjectSummary | undefined) {
-    if (!target || target.executionMode !== 'sandbox' || !target.sandbox || target.sandbox.creation || !canEnterProject(target)) return;
+    if (!target || !isCellboxProject(target) || !target.sandbox || target.sandbox.creation || !canEnterProject(target)) return;
     const joining = target.sandboxOperation?.kind === 'resume' && target.sandboxOperation.status === 'running';
     if (!isProjectSandboxReady(target) && !canAutoResumeProject(target) && !joining && target.sandbox.status !== 'unknown') return;
     void ensureProjectAwake(target.id).catch(error => {
@@ -609,7 +696,11 @@ export default function App() {
     if (projectReadOnly) throw new Error('项目当前只读，不能创建会话。');
     if (modelConfigPending) throw new Error('项目 Agent 配置尚未加载');
     if (!codexAvailable && !claudeAvailable) throw new Error('请先为项目 Agent 配置执行引擎');
-    const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ projectId: project.id, agentKind, settings }) });
+    const createKey = `cocell-host-session-create:${project.id}:${agentKind}`;
+    const clientRequestId = project.hostExecution === 'connector' ? sessionStorage.getItem(createKey) || crypto.randomUUID() : undefined;
+    if (clientRequestId) sessionStorage.setItem(createKey, clientRequestId);
+    const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ projectId: project.id, agentKind, settings, ...(clientRequestId && { clientRequestId }) }) });
+    if (clientRequestId) sessionStorage.removeItem(createKey);
     if (selectionCurrent()) {
       moveToSession(created.id);
       navigate(currentPage.current, { sessionId: created.id, projectId: project.id }, true); setSession(created);
@@ -617,7 +708,7 @@ export default function App() {
     await refreshWorkspace(); return created;
   }
   async function send() {
-    if (!prompt.trim() || busy || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || (selected && !selectedSummary && !session)) return;
+    if (!prompt.trim() || busy || claudeWriterBlocked || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || (selected && !selectedSummary && !session)) return;
     const submittedPrompt = prompt.trim();
     const submittedImages = attachments.map(attachment => attachment.path);
     let target: Session | null = null;
@@ -629,7 +720,7 @@ export default function App() {
         await native.waitUntilConnected(target.id);
         if (!selectionCurrent(target.id)) return;
         await native.send(submittedPrompt, submittedImages);
-      } else if (target.agentKind === 'claude-code') await submitClaudeTurn(target.id, submittedPrompt, submittedImages);
+      } else if (target.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(target.id, submittedPrompt, submittedImages, target.agentKind ?? 'codex');
       else await api(`/api/sessions/${target.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt: submittedPrompt, images: submittedImages }) });
       setSessionDraft(target.id, '');
       if (selectionCurrent(target.id)) { setAttachments([]); followOutput.current = true; }
@@ -656,8 +747,18 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function stop() { if (!session || (projectReadOnly && !projectDeleting)) return; setBusy(true); try { if (nativeEnabled && !projectDeleting) await native.stop(); else await api(`/api/sessions/${session.id}/stop`, { method: 'POST' }); } catch (err) { setError(message(err)); } finally { setBusy(false); } }
+  async function changeClaudeWriter(mode: NonNullable<Session['claudeWriter']>['mode']) {
+    if (!session || !claudeWriter || busy || running || archivedSession || projectReadOnly) return;
+    const id = session.id;
+    setBusy(true); setError('');
+    try {
+      const result = await api<Pick<Session, 'claudeWriter'>>(`/api/sessions/${id}/claude-writer`, { method: 'POST', body: JSON.stringify({ mode }) });
+      if (selectionCurrent(id)) setSession(current => current?.id === id ? { ...current, ...result } : current);
+    } catch (err) { if (selectionCurrent(id)) setError(message(err)); }
+    finally { setBusy(false); }
+  }
   async function watchContinue(prompt = '继续') {
-    if (!session || busy || archivedSession || projectReadOnly || localReadOnly) return;
+    if (!session || busy || claudeWriterBlocked || archivedSession || projectReadOnly || localReadOnly) return;
     setBusy(true); setError('');
     try {
       if (project?.executionMode === 'sandbox') await ensureProjectAwake(project.id);
@@ -666,7 +767,7 @@ export default function App() {
         await native.waitUntilConnected(session.id);
         if (selectionCurrent()) await native.send(prompt, []);
       }
-      else if (session.agentKind === 'claude-code') await submitClaudeTurn(session.id, prompt, []);
+      else if (session.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(session.id, prompt, [], session.agentKind ?? 'codex');
       else await api(`/api/sessions/${session.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt, images: [] }) });
       await refreshWorkspace();
     }
@@ -693,7 +794,7 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function upload(files: FileList | null) {
-    if (!files?.length || archivedSession || projectReadOnly) return;
+    if (!files?.length || archivedSession || projectReadOnly || hostProject) return;
     if (files.length + attachments.length > 5) { setError('每条消息最多添加 5 张图片。'); return; }
     if (Array.from(files).some(file => file.size === 0 || file.size > 10 * 1024 * 1024)) { setError('图片大小须在 1 字节到 10 MB 之间。'); return; }
     setBusy(true); setError('');
@@ -713,10 +814,9 @@ export default function App() {
     }
     catch (err) { if (selectionCurrent(targetId)) setError(message(err)); } finally { setBusy(false); if (fileInput.current) fileInput.current.value = ''; }
   }
-  async function saveSettings(next: Settings, threadId: string, title: string) {
+  async function saveSettings(next: Settings, title: string) {
     if (projectDeleting) throw new Error('项目正在删除，不能修改设置。');
-    if (threadId.trim()) { const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ ...(project ? { projectId: project.id } : {}), agentKind, settings: next, threadId: threadId.trim(), title: title || '导入的 CoCell 会话' }) }); selectSession(created.id, false); setSession(created); }
-    else if (session) { const updated = await api<Session>(`/api/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ ...(session.agentKind === 'claude-code' ? {} : { settings: next }), title: title.trim() || session.title }) }); setSession(updated); if (config?.capabilities.nativeWebSocket && updated.agentKind !== 'claude-code' && updated.settings.executionMode === 'sandbox') { await native.waitUntilConnected(); await native.refreshConnection(); } }
+    if (session) { const updated = await api<Session>(`/api/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ ...(session.agentKind === 'claude-code' ? {} : { settings: next }), title: title.trim() || session.title }) }); setSession(updated); if (config?.capabilities.nativeWebSocket && updated.agentKind !== 'claude-code' && updated.settings.executionMode === 'sandbox') { await native.waitUntilConnected(); await native.refreshConnection(); } }
     else if (agentKind !== 'claude-code') setDraftSettings(next);
     await refreshWorkspace(); setSettingsOpen(false);
   }
@@ -749,13 +849,13 @@ export default function App() {
     ...baseSuggestions.slice(1),
   ] : baseSuggestions;
 
-  if (watchMode && page === 'chat') return <WatchView session={session} onSessionUpdate={setSession} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} projectName={project ? projectDisplayName(project) : undefined} busy={busy} readOnly={projectReadOnly} allowStopWhileReadOnly={projectDeleting} onStop={() => void stop()} onRetry={() => void watchContinue(turnPrompt(session))} onOpenPhone={() => { const url = routeUrl('chat', { sessionId: selected, projectId: selectedProject }); window.location.assign(url); }} />;
+  if (watchMode && page === 'chat' && !wslExecutionUnavailable) return <WatchView session={session} onSessionUpdate={setSession} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} projectName={project ? projectDisplayName(project) : undefined} busy={busy} readOnly={projectReadOnly} allowStopWhileReadOnly={projectDeleting} onStop={() => void stop()} onRetry={() => void watchContinue(turnPrompt(session))} onOpenPhone={() => { const url = routeUrl('chat', { sessionId: selected, projectId: selectedProject }); window.location.assign(url); }} />;
   return <div className={`app-shell${page === 'chat' ? ' chat-shell' : ''}`} ref={shell}>
     {sidebar && <button className="sidebar-backdrop" aria-label="关闭导航" onClick={() => setSidebar(false)} />}
     <aside className={`sidebar ${sidebar ? 'open' : ''}`}>
       <div className="brand"><Mark small /><strong>CoCell</strong><span className="demo-tag">WEB</span><button className="icon-button mobile-only" onClick={() => setSidebar(false)} aria-label="关闭导航"><Icon name="close" /></button></div>
       <div className="workspace-switcher" role="tablist" aria-label="工作区域"><button role="tab" aria-selected={!systemManagement} className={!systemManagement ? 'selected' : ''} onClick={() => navigate('chat')}>工作台</button><button role="tab" aria-selected={systemManagement} className={systemManagement ? 'selected' : ''} onClick={() => navigate('sandboxes')}>系统管理</button></div>
-      {!systemManagement ? <><button className="new-session" disabled={busy || projectDeleting} onClick={() => project ? selectSession(null) : navigate('projects')}><Icon name="plus" />新建会话<span>↗</span></button><div className="sidebar-label">当前项目</div><ProjectPicker projects={projects} selected={selectedProject} onSelect={openProject} /><button className={`sandbox-nav ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} onClick={() => navigate('projects')}><Icon name="folder" />项目管理</button><div className="conversation-tabs" role="tablist" aria-label="对话范围"><button role="tab" aria-selected={conversationScope === 'recent'} className={conversationScope === 'recent' ? 'selected' : ''} onClick={() => setConversationScope('recent')}>最近对话</button><button role="tab" aria-selected={conversationScope === 'project'} className={conversationScope === 'project' ? 'selected' : ''} onClick={() => setConversationScope('project')}>项目会话</button></div><ConversationList items={conversationScope === 'recent' ? recentSessions : activeSessions} archivedItems={conversationScope === 'project' ? archivedSessions : undefined} selected={selected} liveSession={liveListSession} projectName={conversationScope === 'recent' ? projectName : undefined} emptyMessage={conversationScope === 'recent' ? '还没有最近对话。' : project ? '此项目还没有会话。' : '请先选择项目。'} busy={busy || projectDeleting} menuOpen={sessionMenuOpen} onMenuOpen={setSessionMenuOpen} onSelect={selectSession} onArchive={id => void archiveSessionById(id)} /></> : <><div className="sidebar-label">系统管理</div><button className={`sandbox-nav ${page === 'sandboxes' ? 'active' : ''}`} aria-current={page === 'sandboxes' ? 'page' : undefined} onClick={() => navigate('sandboxes')}><Icon name="panel" />沙箱管理</button><button className={`sandbox-nav ${page === 'images' ? 'active' : ''}`} aria-current={page === 'images' ? 'page' : undefined} onClick={() => navigate('images')}><Icon name="branch" />镜像管理</button><button className={`sandbox-nav ${page === 'harness' ? 'active' : ''}`} aria-current={page === 'harness' ? 'page' : undefined} onClick={() => navigate('harness')}><Icon name="code" />Harness 管理</button><button className={`sandbox-nav ${page === 'connections' ? 'active' : ''}`} aria-current={page === 'connections' ? 'page' : undefined} onClick={() => navigate('connections')}><Icon name="globe" />连接与凭据</button><button className={`sandbox-nav ${page === 'api-resources' ? 'active' : ''}`} aria-current={page === 'api-resources' ? 'page' : undefined} onClick={() => navigate('api-resources')}><Icon name="globe" />API 资源</button><button className={`sandbox-nav ${page === 'skills' ? 'active' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}><Icon name="folder" />Skill 管理</button><button className={`sandbox-nav ${page === 'files' ? 'active' : ''}`} aria-current={page === 'files' ? 'page' : undefined} onClick={() => navigate('files')}><Icon name="code" />Agent 管理</button><button className={`sandbox-nav ${page === 'favorites' ? 'active' : ''}`} aria-current={page === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="bookmark" />收藏文件</button><button className={`sandbox-nav ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => navigate('memory')}><Icon name="chat" />记忆</button><button className={`sandbox-nav ${page === 'knowledge' ? 'active' : ''}`} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => navigate('knowledge')}><Icon name="folder" />知识库</button><button className={`sandbox-nav ${page === 'reports' ? 'active' : ''}`} aria-current={page === 'reports' ? 'page' : undefined} onClick={() => { navigate('reports'); setSidebar(false); }}><Icon name="chat" />工作报告</button></>}
+      {!systemManagement ? <><button className="new-session" disabled={busy || projectDeleting || wslExecutionUnavailable} onClick={() => project ? selectSession(null) : navigate('projects')}><Icon name="plus" />新建会话<span>↗</span></button><div className="sidebar-label">当前项目</div><ProjectPicker projects={projects} selected={selectedProject} onSelect={openProject} /><button className={`sandbox-nav ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} onClick={() => navigate('projects')}><Icon name="folder" />项目管理</button><div className="conversation-tabs" role="tablist" aria-label="对话范围"><button role="tab" aria-selected={conversationScope === 'recent'} className={conversationScope === 'recent' ? 'selected' : ''} onClick={() => setConversationScope('recent')}>最近对话</button><button role="tab" aria-selected={conversationScope === 'project'} className={conversationScope === 'project' ? 'selected' : ''} onClick={() => setConversationScope('project')}>项目会话</button></div><ConversationList items={conversationScope === 'recent' ? recentSessions : activeSessions} archivedItems={conversationScope === 'project' ? archivedSessions : undefined} selected={selected} liveSession={liveListSession} projectName={conversationScope === 'recent' ? projectName : undefined} emptyMessage={conversationScope === 'recent' ? '还没有最近对话。' : project ? '此项目还没有会话。' : '请先选择项目。'} busy={busy || projectDeleting} menuOpen={sessionMenuOpen} onMenuOpen={setSessionMenuOpen} onSelect={selectSession} onArchive={id => void archiveSessionById(id)} /></> : <><div className="sidebar-label">系统管理</div><button className={`sandbox-nav ${page === 'sandboxes' ? 'active' : ''}`} aria-current={page === 'sandboxes' ? 'page' : undefined} onClick={() => navigate('sandboxes')}><Icon name="panel" />沙箱管理</button><button className={`sandbox-nav ${page === 'images' ? 'active' : ''}`} aria-current={page === 'images' ? 'page' : undefined} onClick={() => navigate('images')}><Icon name="branch" />镜像管理</button><button className={`sandbox-nav ${page === 'harness' ? 'active' : ''}`} aria-current={page === 'harness' ? 'page' : undefined} onClick={() => navigate('harness')}><Icon name="code" />Harness 管理</button><button className={`sandbox-nav ${page === 'connections' ? 'active' : ''}`} aria-current={page === 'connections' ? 'page' : undefined} onClick={() => navigate('connections')}><Icon name="globe" />连接与凭据</button><button className={`sandbox-nav ${page === 'api-resources' ? 'active' : ''}`} aria-current={page === 'api-resources' ? 'page' : undefined} onClick={() => navigate('api-resources')}><Icon name="globe" />API 资源</button><button className={`sandbox-nav ${page === 'skills' ? 'active' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}><Icon name="folder" />Skill 管理</button><button className={`sandbox-nav ${page === 'files' ? 'active' : ''}`} aria-current={page === 'files' ? 'page' : undefined} onClick={() => navigate('files')}><Icon name="code" />Agent 管理</button><button className={`sandbox-nav ${page === 'favorites' ? 'active' : ''}`} aria-current={page === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="bookmark" />收藏文件</button><button className={`sandbox-nav ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => navigate('memory')}><Icon name="chat" />记忆</button><button className={`sandbox-nav ${page === 'knowledge' ? 'active' : ''}`} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => navigate('knowledge')}><Icon name="folder" />知识库</button><button className={`sandbox-nav ${page === 'reports' ? 'active' : ''}`} aria-current={page === 'reports' ? 'page' : undefined} onClick={() => { navigate('reports'); setSidebar(false); }}><Icon name="chat" />工作报告</button></>}
       <div className="sidebar-footer"><button type="button" onClick={() => {
         const unsaved = filesDirty.current || knowledgeDirty.current || connectionsDraft.current.dirty || attachments.length > 0;
         if (unsaved && !window.confirm('有未保存的修改或已添加的图片，刷新可能丢失这些内容。确定刷新页面？')) return;
@@ -770,13 +870,24 @@ export default function App() {
         await refreshWorkspace();
         if (currentPage.current === 'defects' && activeProjectId.current === project.id)
           navigate('chat', { projectId: project.id, sessionId: id });
-      }} /> : page === 'projects' || page === 'defects' ? <ProjectsPage projects={projects} resumeTimelines={resumeTimelines} config={config} loading={loading} onRefresh={refreshProjects} onCreate={createProject} onUpdate={updateProject} onDelete={deleteProject} onCreateSandbox={createSandbox} onRestoreSandbox={restoreSandbox} onReleaseSandbox={releaseSandbox} onResumeSandbox={resumeSandbox} onCheckpointSandbox={checkpointSandbox} onUpgradeHarness={upgradeHarness} onBackupSandbox={backupSandbox} onArchiveProject={archiveProject} onOpenProject={id => openProject(id, true)} onOpenDefects={openDefects} onViewBackup={(key, versionId, meta) => setArchiveDetail({ key, versionId, meta })} onMenu={() => setSidebar(true)} onBack={returnToChat} /> : page === 'sandboxes' ? <SandboxManager config={config} onOpenProject={openProject} onOpenSession={selectSession} onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} /> : <main className='main-pane'>
+      }} /> : page === 'projects' && projectManage && selectedProject ? <ProjectManagement key={selectedProject} id={selectedProject}
+        project={project} loading={loading} refreshProject={refreshProject} sessions={sessions} resumeTimeline={resumeTimelines[selectedProject]}
+        onUpdate={updateProject} onDelete={deleteProject} onCreateSandbox={createSandbox} onRestoreSandbox={restoreSandbox}
+        onReleaseSandbox={releaseSandbox} onResumeSandbox={resumeSandbox} onCheckpointSandbox={checkpointSandbox}
+        onUpgradeHarness={upgradeHarness} onBackupSandbox={backupSandbox} onArchiveProject={archiveProject} onRestoreProject={restoreProject}
+        onOpenProject={openProject} onOpenSession={selectSession} onOpenDefects={openDefects} onOpenFile={setOpenFile}
+        onMenu={() => setSidebar(true)} onBack={() => navigate('projects', { sessionId: null, projectId: null })} />
+      : page === 'projects' || page === 'defects' ? <ProjectsPage projects={projects} resumeTimelines={resumeTimelines} config={config} loading={loading} onRefresh={refreshProjects} onCreate={createProject} onUpdate={updateProject} onDelete={deleteProject} onCreateSandbox={createSandbox} onRestoreSandbox={restoreSandbox} onRestoreProject={restoreProject} onReleaseSandbox={releaseSandbox} onResumeSandbox={resumeSandbox} onCheckpointSandbox={checkpointSandbox} onUpgradeHarness={upgradeHarness} onBackupSandbox={backupSandbox} onArchiveProject={archiveProject} onOpenProject={id => openProject(id, true)}
+        onManageProject={id => navigate('projects', { sessionId: null, projectId: id }, false, true)} onOpenDefects={openDefects} onViewBackup={(key, versionId, meta) => setArchiveDetail({ key, versionId, meta })} onMenu={() => setSidebar(true)} onBack={returnToChat} /> : page === 'sandboxes' ? <SandboxManager config={config} onOpenProject={openProject} onOpenSession={selectSession} onMenu={() => setSidebar(true)} onBack={() => navigate('chat')} />
+      : project && wslExecutionUnavailable ? <WslProjectWorkspace project={project} onMenu={() => setSidebar(true)}
+        onManage={() => navigate('projects', { sessionId: null, projectId: project.id }, false, true)} />
+      : <main className='main-pane'>
 	      <header className='topbar'><button className='icon-button mobile-only' aria-label='打开导航' onClick={() => setSidebar(true)}><Icon name='menu' /></button><div className='breadcrumbs'><span title={project ? projectDisplayName(project) : undefined}>{project ? projectDisplayName(project) : (settings ? basename(settings.workingDirectory) : 'CoCell')}</span><span className='slash'>/</span><strong>{session?.title || '新建会话'}</strong></div><div className='topbar-actions'>
         {subagentSessionId && session && <SubagentHistoryButton key={subagentSessionId} sessionId={subagentSessionId}
           history={subagentHistory} ready={!sandboxNotReady}
           projectId={session.settings.executionMode === 'sandbox' ? session.projectId : undefined}
           workingDirectory={session.settings.workingDirectory} onOpenFile={openConversationFile} />}
-        {defectProjectId && <button type="button" className="icon-button mobile-only" aria-label={defectReference ? '返回缺陷列表' : '缺陷列表'} onClick={() => openDefects(defectProjectId)}><Icon name="form" /></button>}{project?.executionMode === 'sandbox' && <button className='icon-button project-status-shortcut' aria-label='项目进展' title='打开 PROJECT_STATUS.md' disabled={projectDeleting} onClick={() => setOpenFile({ projectId: project.id, workingDirectory: project.workingDirectory, path: `${project.workingDirectory.replace(/\/+$/, '')}/PROJECT_STATUS.md` })}><Icon name='folder' size={16} /><span>项目进展</span></button>}<button className={`icon-button mobile-only ${conversationDetailsOpen ? 'pressed' : ''}`} aria-label='对话详情' aria-expanded={conversationDetailsOpen} aria-controls='conversation-details' onClick={() => setConversationDetailsOpen(!conversationDetailsOpen)}><Icon name='panel' /></button>{agentKind !== 'claude-code' && <button className={'icon-button ' + (showBilling ? 'pressed' : '')} aria-label='费用估算' aria-expanded={showBilling} disabled={!session} onClick={() => setShowBilling(!showBilling)}><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6'/></svg></button>}<div className='notif-bell-wrapper'><button className='icon-button notif-bell' aria-label='消息通知' onClick={() => { setNotifOpen(!notifOpen); if (notifDot && notifications.length > 0) { localStorage.setItem('codex-last-notif', notifications[0].id); setNotifDot(false); } }}>{notifDot && <span className='notif-dot' />}<svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/></svg></button>{notifOpen && <><button className='session-menu-backdrop' onClick={() => setNotifOpen(false)} /><div className='notif-dropdown'><div className='notif-dropdown-header'>消息通知</div><div className='notif-dropdown-body'>{notifications.length === 0 ? <p className='notif-empty'>暂无消息</p> : notifications.slice(0, 20).map(n => <button key={n.id} className='notif-item' onClick={() => { setNotifOpen(false); selectSession(n.sessionId); }}><span className={'notif-type-badge ' + ('turn')}>{n.type === 'turn_completed' ? '完成' : n.type === 'turn_failed' ? '失败' : '停止'}</span><span className='notif-title'>{n.title}</span><span className='notif-body'>{n.body}</span></button>)}</div></div></>}</div></div></header>
+        {project?.hostExecution === 'connector' && <button type="button" className="secondary-button" disabled={projectReadOnly || modelConfigPending || !codexAvailable && !claudeAvailable} onClick={() => setNativeImportOpen(true)}>导入对话</button>}{defectProjectId && <button type="button" className="icon-button mobile-only" aria-label={defectReference ? '返回缺陷列表' : '缺陷列表'} onClick={() => openDefects(defectProjectId)}><Icon name="form" /></button>}{project?.executionMode === 'sandbox' && <button className='icon-button project-status-shortcut' aria-label='项目进展' title='打开 PROJECT_STATUS.md' disabled={projectDeleting} onClick={() => setOpenFile({ projectId: project.id, workingDirectory: project.workingDirectory, path: `${project.workingDirectory.replace(/\/+$/, '')}/PROJECT_STATUS.md` })}><Icon name='folder' size={16} /><span>项目进展</span></button>}<button className={`icon-button mobile-only ${conversationDetailsOpen ? 'pressed' : ''}`} aria-label='对话详情' aria-expanded={conversationDetailsOpen} aria-controls='conversation-details' onClick={() => setConversationDetailsOpen(!conversationDetailsOpen)}><Icon name='panel' /></button>{agentKind !== 'claude-code' && <button className={'icon-button ' + (showBilling ? 'pressed' : '')} aria-label='费用估算' aria-expanded={showBilling} disabled={!session} onClick={() => setShowBilling(!showBilling)}><svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6'/></svg></button>}<div className='notif-bell-wrapper'><button className='icon-button notif-bell' aria-label='消息通知' onClick={() => { setNotifOpen(!notifOpen); if (notifDot && notifications.length > 0) { localStorage.setItem('codex-last-notif', notifications[0].id); setNotifDot(false); } }}>{notifDot && <span className='notif-dot' />}<svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' strokeLinejoin='round'><path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/></svg></button>{notifOpen && <><button className='session-menu-backdrop' onClick={() => setNotifOpen(false)} /><div className='notif-dropdown'><div className='notif-dropdown-header'>消息通知</div><div className='notif-dropdown-body'>{notifications.length === 0 ? <p className='notif-empty'>暂无消息</p> : notifications.slice(0, 20).map(n => <button key={n.id} className='notif-item' onClick={() => { setNotifOpen(false); selectSession(n.sessionId); }}><span className={'notif-type-badge ' + ('turn')}>{n.type === 'turn_completed' ? '完成' : n.type === 'turn_failed' ? '失败' : '停止'}</span><span className='notif-title'>{n.title}</span><span className='notif-body'>{n.body}</span></button>)}</div></div></>}</div></div></header>
       {error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon-button" onClick={() => setError('')} aria-label="关闭错误"><Icon name="close" size={15} /></button></div>}
       {session?.historyError && <div className="error-banner" role="status">{session.historyError}</div>}
       {subagentHistory.error && !sandboxNotReady && <div className="error-banner" role="status">子代理对话暂时无法加载，正在自动重试。</div>}
@@ -787,6 +898,7 @@ export default function App() {
       </div>
       {projectDeleting && <div className="session-archive-notice" role="status">项目正在删除，当前项目已锁定为只读。</div>}
       {archivedSession && <div className="session-archive-notice" role="status">此会话已归档。如需继续工作，请先取消归档。</div>}
+      {project?.hostExecution === 'connector' && project.hostRuntime?.status !== 'online' && <div className="project-run-note" role="status">Connector {project.hostRuntime?.status === 'revoked' ? '已撤销' : '离线'}，原生历史与执行暂不可用。</div>}
       {localReadOnly && <div className="project-run-note" role="status">本机会话仅供查看历史。请在 Sandbox 项目中创建会话继续工作。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
       {needsProject && <div className="project-run-note">先创建或选择项目，再开始新的会话。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
       <div className="content-layout">{session && showBilling && <button className="billing-backdrop mobile-only" aria-label="关闭费用估算" onClick={() => setShowBilling(false)} />}{session && showBilling && <BillingRail sessionId={session.id} turns={conversationTurns} selectedBlockId={billingSelection?.blockId} onSelectBlock={(blockId, turnId, itemIds) => { const targetId = blockId.endsWith(':input') ? itemIds?.at(-1) : itemIds?.[0]; setBillingSelection({ blockId, turnId, itemIds: targetId ? [targetId] : [] }); followOutput.current = false; document.getElementById(`turn-${turnId}-item-${targetId}`)?.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); }} />}<section className="conversation">
@@ -801,14 +913,29 @@ export default function App() {
           </li>)}</ol>
         </section>}
         </div>
-        <div className="composer-area">{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
+        <div className="composer-area">{claudeWriter && session?.threadId && <div className="project-entry-status" role="status">
+          <strong>{session.historyError ? 'Claude 写入状态暂不可用' : {
+            cocell: 'CoCell 持有写入权',
+            terminal: '本机 Claude 进程正在占用',
+            conflict: 'CoCell 和本机 Claude 同时占用，请退出本机 Claude',
+            unknown: '无法确认 Claude 写入方',
+            idle: claudeWriter.mode === 'terminal' ? '已交给终端，当前空闲' : '网页可写，当前空闲',
+          }[claudeWriter.owner]}</strong>
+          {claudeWriter.mode === 'terminal' && <><span>请关闭旧进程并重新运行</span><code>claude --resume {session.threadId}</code></>}
+          {!session.historyError && <button type="button" disabled={busy || running || archivedSession || projectReadOnly
+            || ['terminal', 'conflict', 'unknown'].includes(claudeWriter.owner)}
+            onClick={() => void changeClaudeWriter(claudeWriter.mode === 'terminal' ? 'cocell' : 'terminal')}>
+            {claudeWriter.mode === 'terminal' ? '退出终端后接回网页' : '交给终端'}
+          </button>}
+        </div>}{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
           {environmentPending ? <><span className="spinner" aria-hidden="true" /><span>{project?.sandboxOperation?.kind === 'resume' || project?.sandbox?.status === 'paused' ? '正在恢复环境' : '正在准备环境'}，可以先输入任务…</span></>
             : <><span>{project && canAutoResumeProject(project) ? '环境已暂停，输入任务时会自动恢复。' : entry.error || '环境暂不可用，请重新读取状态。'}</span>{canResumeProject && <button disabled={entry.pending || Boolean(resumingProject)} onClick={() => void resumeCurrentProject()}>恢复运行</button>}<button onClick={entry.retry}>重新读取状态</button><button onClick={() => navigate('projects')}>项目管理</button></>}
-        </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}>{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => void upload(event.target.files)} /><button className="icon-button" aria-label="添加图片" title="添加图片" disabled={busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session)} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{sandbox ? 'Sandbox · 沙箱内完全访问' : settings?.sandboxMode === 'read-only' ? '只读沙箱' : settings?.sandboxMode === 'workspace-write' ? '工作区可写' : '完全访问'}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
+        </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}>{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => void upload(event.target.files)} /><button className="icon-button" aria-label="添加图片" title={hostProject ? "WSL 会话暂仅支持文字" : "添加图片"} disabled={hostProject || busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session)} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(claudeWriterBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{sandbox ? 'Sandbox · 沙箱内完全访问' : hostProject ? 'WSL' : settings?.sandboxMode === 'read-only' ? '只读沙箱' : settings?.sandboxMode === 'workspace-write' ? '工作区可写' : '完全访问'}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
       </section></div>
     </main>}
     {archiveDetail && <ArchiveViewer archiveKey={archiveDetail.key} versionId={archiveDetail.versionId} archiveMeta={archiveDetail.meta} onClose={() => setArchiveDetail(null)} />}
     {openFile && <WorkspaceFileView file={openFile} onOpenFile={setOpenFile} onClose={() => setOpenFile(null)} />}
+    {nativeImportOpen && project?.hostExecution === 'connector' && <NativeConversationImport key={project.id} project={project} engines={[...(codexAvailable ? ['codex' as const] : []), ...(claudeAvailable ? ['claude-code' as const] : [])]} onClose={() => setNativeImportOpen(false)} onImported={async (imported, complete) => { await refreshWorkspace(); if (complete && activeProjectId.current === project.id) { navigate('chat', { projectId: project.id, sessionId: imported[0].id }); setSession(imported[0]); setNativeImportOpen(false); } }} />}
     {settingsOpen && settings && !projectDeleting && <SettingsModal agentKind={agentKind} project={project} readOnly={projectDeleting} settings={settings} session={session} config={config} onClose={() => setSettingsOpen(false)} onSave={saveSettings} onDelete={deleteSession} />}
   </div>;
 }

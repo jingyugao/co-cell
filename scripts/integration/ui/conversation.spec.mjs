@@ -222,13 +222,61 @@ test('an idle Claude session can change its selected channel', async ({ page, ui
   await expect.poll(() => patch?.settings).toEqual({ model: 'claude-sonnet', modelEntryId: 'claude-a', claudeEffort: 'default' });
 });
 
-test('Claude Code session does not request Codex subagent history', async ({ page, ui }) => {
+test('Claude Code session requests Codex subagent history and shows a zero count for an empty result', async ({ page, ui }) => {
   await ui.complete('paused');
   ui.sessions.get('old-session').agentKind = 'claude-code';
   await page.goto('/sessions/old-session');
   await expect(page.getByText('历史任务内容', { exact: true })).toBeVisible();
-  expect(ui.count('GET', '/api/sessions/old-session/subagents')).toBe(0);
+  await expect(page.getByRole('button', { name: /^子代理\s*0$/ })).toBeVisible();
+  expect(ui.count('GET', '/api/sessions/old-session/subagents')).toBe(1);
 });
+
+for (const agentKind of ['codex', 'claude-code']) {
+  test(`imported WSL ${agentKind} displays its runtime default and saves only the session model`, async ({ page, ui }) => {
+    const project = ui.projects.get('paused');
+    Object.assign(project, { executionMode: 'local', sandbox: undefined, hostExecution: 'connector',
+      hostRuntime: { status: 'online', engines: ['codex', 'claude-code'] } });
+    const session = ui.sessions.get('old-session');
+    const defaults = { model: 'WSL 默认', modelEntryId: 'host-connector' };
+    session.agentKind = agentKind;
+    session.settings = { ...session.settings, ...defaults, executionMode: 'local', workingDirectory: project.workingDirectory };
+    const codex = { id: 'codex-choice', model: 'codex-runtime-model', channelId: 'native-codex', channelName: 'Codex App Server', label: 'codex-runtime-model' };
+    const claude = { id: 'claude-choice', model: 'claude-channel-model', channelId: 'channel', channelName: '渠道 A', label: 'claude-channel-model（渠道 A）' };
+    const choice = agentKind === 'codex' ? codex : claude;
+    const runtimeDefault = `${agentKind}-runtime-default`;
+    const option = { id: defaults.modelEntryId, model: runtimeDefault, label: `WSL 默认（${runtimeDefault}）` };
+    await page.route('**/api/config**', route => route.fulfill({ json: {
+      defaults: { ...session.settings, ...defaults }, claudeDefaults: defaults,
+      modelOptions: [option, codex], claudeModelOptions: [option, claude],
+      capabilities: { codex: true, claudeCode: true, nativeWebSocket: false },
+    } }));
+    let patch;
+    await page.route('**/api/sessions/old-session', async route => {
+      if (route.request().method() !== 'PATCH') return route.fallback();
+      patch = route.request().postDataJSON();
+      session.settings = { ...session.settings, ...patch.settings,
+        ...(patch.settings.modelEntryId === defaults.modelEntryId ? defaults : {}) };
+      await route.fulfill({ json: session });
+    });
+    await page.goto('/sessions/old-session');
+    const picker = page.getByRole('button', { name: /^配置模型/ });
+    await expect(picker).toHaveAccessibleName(new RegExp(`当前 ${runtimeDefault}`));
+    await picker.click();
+    const dialog = page.getByRole('dialog', { name: '配置' });
+    await expect(dialog.getByLabel('模型').locator('option')).toHaveCount(2);
+    await dialog.getByLabel('模型').selectOption(choice.id);
+    await dialog.getByRole('button', { name: '完成' }).click();
+    await expect.poll(() => patch?.settings).toEqual({ model: choice.model, modelEntryId: choice.id });
+    await page.reload();
+    await expect(picker).toHaveAccessibleName(new RegExp(`当前 ${choice.model}`));
+    await picker.click();
+    await dialog.getByRole('button', { name: '恢复默认' }).click();
+    await dialog.getByRole('button', { name: '完成' }).click();
+    await expect.poll(() => patch?.settings).toEqual(defaults);
+    await expect(picker).toHaveAccessibleName(new RegExp(`当前 ${runtimeDefault}`));
+    expect(ui.submissions).toHaveLength(0);
+  });
+}
 
 test('Claude host-owned running turns do not display Codex receipt warnings', async ({ page, ui }) => {
   await ui.complete('paused');

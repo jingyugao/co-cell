@@ -17,8 +17,7 @@ Use `pnpm test:integration:live` against the configured test installation for
 runtime changes, and `pnpm test:integration:full` for real model, files, process
 continuity, backup/restore, and conversation-history verification. Model suites
 consume real model tokens. Do not replace live assertions with mocks or add
-unconditional retries to hide failures. Run instructions and the coverage map
-are in [the integration guide](tmp/docs/integration-tests.md).
+unconditional retries to hide failures.
 
 Do not commit `.env`, `data/`, credentials, kubeconfigs, runtime logs, or
 temporary investigation output. Use `.env.example` for documented, sanitized
@@ -27,11 +26,20 @@ configuration values. Kubernetes access is opt-in through
 
 ## Architecture
 
+CoCell is the Agent orchestration and management layer. Cellbox is the
+deployment layer for Sandboxes and immutable Agent packages, with built-in
+Codex and Claude Code drivers. Business instructions, Skills, Plugins and Hooks
+are build-time extensions owned by CoCell, not Cellbox driver concerns.
+
 The Hono backend owns projects, sessions, persistent metadata, and HTTP/SSE
-routes. `packages/agentcore` connects to a persistent Codex App Server in a
-project Sandbox. The React frontend renders sessions, events, project files,
-and previews. Projects own Sandboxes; multiple sessions in one project share a
-workspace while keeping independent conversation threads.
+routes. `backend/agent-builder` turns Agentfile declarations and frozen sources
+into immutable Agent Releases; `backend/host-runtimes` handles actively
+registered Host Runtimes. `packages/agentcore` connects to a persistent Codex
+App Server in a project Sandbox, while the Claude ACP adapter preserves its own
+session semantics. The React frontend renders Agent configuration and builds,
+sessions, events, project files, and previews. Projects own Sandboxes; multiple
+sessions in one project share a workspace while keeping independent conversation
+threads.
 
 Keep route handling, business state, runtime integration, and UI concerns in
 their respective modules. Update the `protocol/` contract with any API change,
@@ -71,5 +79,4 @@ revision build and prints its selector. Save that revision for standalone
 `make deploy-co-cell`. `make deploy-all` passes the newly built revision to
 CoCell automatically; any unconfirmed build result stops the sequence.
 Keep installation addresses, credentials, storage paths, and selectors in
-local configuration. See the [migration plan](tmp/docs/cellbox-migration-plan-2026-10-18.md)
-for data boundaries and validation before any operator-authorized rollout.
+local configuration.

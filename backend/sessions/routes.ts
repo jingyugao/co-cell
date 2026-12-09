@@ -4,6 +4,7 @@ import { HttpError } from '../../util/errors.js';
 import { streamSSE } from 'hono/streaming';
 import { claudeEffortLevels, SESSION_ACTIVITY_BATCH_LIMIT, type AppConfig, type StreamMessage, type SubmitTurnResponse } from '../../protocol/types.js';
 import type { SessionManager } from './manager.js';
+import { claudeWriterMode } from '../../protocol/runtime-connector.js';
 
 const settingsSchema = z.object({
   executionMode: z.enum(['local', 'sandbox']),
@@ -20,8 +21,14 @@ const settingsSchema = z.object({
 }).partial().strict();
 
 export function installSessionsRoutes(app: Hono, manager: SessionManager, config: AppConfig) {
-  const requireAllowedExecution = (mode: string | undefined) => {
-    if (config.sandbox?.enabled && mode !== 'sandbox') throw new HttpError(403, '已启用容器执行，本机会话仅供查看历史；请在 Sandbox 项目中创建会话');
+  const requireAllowedExecution = (mode: string | undefined, projectId?: string) => {
+    if (config.sandbox?.enabled && mode !== 'sandbox' && !(mode === 'local' && manager.registeredHostEnabled(projectId)))
+      throw new HttpError(403, '已启用容器执行，本机会话仅供查看历史；请在 Sandbox 项目中创建会话');
+  };
+  const requireSessionExecution = async (id: string, mode?: string) => {
+    const session = await manager.readMetadata(id);
+    requireAllowedExecution(session.settings.executionMode, session.projectId);
+    if (mode) requireAllowedExecution(mode, session.projectId);
   };
   app.get('/api/sessions', async c => {
     c.header('Cache-Control', 'no-store');
@@ -29,13 +36,12 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.post('/api/sessions', async c => {
     const input = z.object({
-      projectId: z.string().uuid().optional(), agentKind: z.enum(['codex', 'claude-code']).optional(), settings: settingsSchema.optional(), threadId: z.string().uuid().optional(), title: z.string().trim().min(1).max(100).optional(),
+      projectId: z.string().uuid().optional(), agentKind: z.enum(['codex', 'claude-code']).optional(), settings: settingsSchema.optional(), title: z.string().trim().min(1).max(100).optional(), clientRequestId: z.uuid().optional(),
     }).strict().parse(await c.req.json());
-    // Mirror the manager's effective mode, including omitted settings and legacy
-    // project defaults, before it can create or resume a host Codex thread.
+    // Use the project's execution mode when the request omits it.
     const project = input.projectId ? manager.getProject(input.projectId) : undefined;
-    requireAllowedExecution(project?.executionMode ?? input.settings?.executionMode ?? config.defaults.executionMode);
-    if (input.settings?.executionMode) requireAllowedExecution(input.settings.executionMode);
+    requireAllowedExecution(project?.executionMode ?? input.settings?.executionMode ?? config.defaults.executionMode, project?.id);
+    if (input.settings?.executionMode) requireAllowedExecution(input.settings.executionMode, project?.id);
     return c.json(await manager.create(input), 201);
   });
   app.get('/api/sessions/activity', async c => {
@@ -61,18 +67,17 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.get('/api/sessions/:id/billing', async c => c.json(await manager.billing(c.req.param('id'))));
   app.post('/api/sessions/:id/connection', async c => {
-    requireAllowedExecution((await manager.readMetadata(c.req.param('id'))).settings.executionMode);
+    await requireSessionExecution(c.req.param('id'));
     return c.json(await manager.nativeConnection(c.req.param('id'), c.req.raw.signal));
   });
   app.post('/api/sessions/:id/thread', async c => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(191) }).strict().parse(await c.req.json());
-    requireAllowedExecution((await manager.readMetadata(c.req.param('id'))).settings.executionMode);
+    await requireSessionExecution(c.req.param('id'));
     return c.json(await manager.bindNativeThread(c.req.param('id'), threadId));
   });
   app.patch('/api/sessions/:id', async c => {
     const input = z.object({ title: z.string().trim().min(1).max(100).optional(), settings: settingsSchema.optional(), archived: z.boolean().optional() }).strict().parse(await c.req.json());
-    requireAllowedExecution((await manager.readMetadata(c.req.param('id'))).settings.executionMode);
-    if (input.settings?.executionMode) requireAllowedExecution(input.settings.executionMode);
+    await requireSessionExecution(c.req.param('id'), input.settings?.executionMode);
     return c.json(await manager.update(c.req.param('id'), input));
   });
   app.delete('/api/sessions/:id', async c => {
@@ -81,7 +86,7 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.post('/api/sessions/:id/turns', async c => {
     const input = z.object({ prompt: z.string().trim().min(1).max(200_000), images: z.array(z.string().max(4096)).max(5).default([]), clientRequestId: z.string().uuid().optional() }).strict().parse(await c.req.json());
-    requireAllowedExecution((await manager.readMetadata(c.req.param('id'))).settings.executionMode);
+    await requireSessionExecution(c.req.param('id'));
     const turnId = await manager.startTurn(c.req.param('id'), input.prompt, input.images, input.clientRequestId);
     return c.json({ turnId } satisfies SubmitTurnResponse, 202);
   });
@@ -89,9 +94,14 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
     await manager.stop(c.req.param('id'));
     return c.json({ ok: true });
   });
+  app.post('/api/sessions/:id/claude-writer', async c => {
+    const { mode } = z.strictObject({ mode: claudeWriterMode }).parse(await c.req.json());
+    await requireSessionExecution(c.req.param('id'));
+    return c.json(await manager.changeClaudeWriter(c.req.param('id'), mode));
+  });
   app.post('/api/sessions/:id/turns/:turnId/user-input/:requestId', async c => {
     const { answer, answers } = z.object({ answer: z.string().trim().min(1).max(20_000), answers: z.array(z.string().trim().min(1).max(20_000)).min(1).max(10).optional() }).strict().parse(await c.req.json());
-    requireAllowedExecution((await manager.readMetadata(c.req.param('id'))).settings.executionMode);
+    await requireSessionExecution(c.req.param('id'));
     return c.json(await manager.answerUserInput(c.req.param('id'), c.req.param('turnId'), c.req.param('requestId'), answer, answers));
   });
   app.get('/api/sessions/:id/events', async c => {
@@ -119,7 +129,7 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
     });
   });
   app.post('/api/sessions/:id/images', async c => {
-    requireAllowedExecution((await manager.readMetadata(c.req.param('id'))).settings.executionMode);
+    await requireSessionExecution(c.req.param('id'));
     const form = await c.req.formData();
     const image = form.get('image');
     if (!(image instanceof File)) throw new HttpError(400, '请选择图片文件');

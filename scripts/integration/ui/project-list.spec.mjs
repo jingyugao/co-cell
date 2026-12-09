@@ -1,0 +1,290 @@
+import { test, expect } from './fixture.mjs';
+
+const row = (page, name) => page.getByRole('article', { name, exact: true });
+const button = (container, name) => container.getByRole('button', { name, exact: true });
+
+test('registered WSL workspace opens from list and detail without execution or Sandbox actions', async ({ page, ui }) => {
+  ui.projects.set('registered', {
+    ...ui.projects.get('other'), id: 'registered', name: 'Connector 工作区', executionMode: 'local',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'offline' },
+  });
+  await page.goto('/#projects');
+  const project = row(page, 'Connector 工作区');
+  await expect(project.getByText('/src/example', { exact: true })).toBeVisible();
+  await expect(project).toContainText('开发机');
+  await expect(project).toContainText('离线');
+  const sandboxAction = /Checkpoint|释放运行环境|磁盘备份|手动归档|恢复运行|新建 Sandbox/;
+  await expect(project.getByRole('button', { name: sandboxAction })).toHaveCount(0);
+  await button(project, '进入项目').click({ timeout: 3_000 });
+  await expect(page).toHaveURL(/\/projects\/registered$/);
+  await expect(page.getByRole('status').filter({ hasText: /Connector.*尚未支持 Agent 执行/ })).toBeVisible();
+  await expect(ui.editor).toHaveCount(0);
+  await expect(button(page, '发送任务')).toHaveCount(0);
+
+  await page.goto('/#projects');
+  await project.getByRole('link', { name: '项目详情' }).click();
+  await expect(page).toHaveURL(/\/projects\/registered\/manage$/);
+  await expect(page.getByRole('region', { name: '运行环境' })).toContainText('WSL');
+  await expect(page.getByRole('region', { name: '运行环境' })).toContainText('离线');
+  await expect(page.getByText('本地运行', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: '备份与记录' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: sandboxAction })).toHaveCount(0);
+  await page.getByRole('tab', { name: '配置' }).click();
+  await expect(page.getByRole('region', { name: 'Agent 配置' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: sandboxAction })).toHaveCount(0);
+  await button(page, '进入项目').click();
+  await expect(page).toHaveURL(/\/projects\/registered$/);
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+});
+
+test('project list title opens more actions while the workspace button opens chat', async ({ page, ui }) => {
+  await page.goto('/#projects');
+  const project = row(page, '另一个项目');
+  await expect(project.getByText('Cellbox', { exact: true })).toBeVisible();
+  await expect(project.locator('button.primary-button')).toHaveCount(1);
+  await expect(project.getByText('进行中', { exact: true })).toBeVisible();
+  await expect(project.getByText('空闲', { exact: true })).toBeVisible();
+  await expect(project.getByText('运行中', { exact: true })).toBeVisible();
+  await expect(project.getByText('暂无备份', { exact: true })).toBeVisible();
+  await expect(project.getByRole('combobox')).toHaveCount(0);
+  await expect(project.getByRole('button', { name: /Checkpoint|释放运行环境|磁盘备份|手动归档/ })).toHaveCount(0);
+
+  await button(project, '另一个项目').click();
+  await expect(project.getByRole('group', { name: '更多项目操作' })).toBeVisible();
+  await expect(page).toHaveURL(/#projects$/);
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  await button(project, '进入项目').click();
+  await expect(page).toHaveURL(/\/projects\/other$/);
+  await expect(ui.editor).toBeEditable();
+  await expect.poll(() => ui.count('POST', '/api/projects/other/sandbox/ensure-awake')).toBe(1);
+  expect(ui.calls.filter(call => call.method !== 'GET').map(call => call.path))
+    .toEqual(['/api/projects/other/sandbox/ensure-awake']);
+});
+
+test('WSL can complete and archive through project actions while the Runtime stays online', async ({ page, ui }) => {
+  ui.projects.set('registered', {
+    ...ui.projects.get('other'), id: 'registered', name: 'WSL 生命周期', executionMode: 'local', runtimeType: 'wsl',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workspaceBindingStatus: 'bound', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online' },
+  });
+  await page.goto('/projects/registered/manage');
+  const lifecycle = page.getByRole('region', { name: '项目操作' });
+  const environment = page.getByRole('region', { name: '运行环境' });
+  await expect(button(lifecycle, '标记已完成')).toBeEnabled({ timeout: 3_000 });
+  await expect(button(lifecycle, '归档项目')).toBeEnabled();
+  await button(lifecycle, '标记已完成').click();
+  await expect(button(lifecycle, '恢复使用中')).toBeEnabled();
+  await expect(environment).toContainText('已绑定');
+  await expect(environment).toContainText('在线');
+  page.once('dialog', dialog => dialog.accept());
+  await button(lifecycle, '归档项目').click();
+  await expect(environment).toContainText('已解绑');
+  await expect(environment).toContainText('在线');
+  await expect(button(page, '进入项目')).toHaveCount(0);
+  expect(ui.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`)).toEqual([
+    'PATCH /api/projects/registered', 'POST /api/projects/registered/archive',
+  ]);
+});
+
+test('project list search and lifecycle filters work at 320px', async ({ page, ui }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const longName = '项目' + 'LongName'.repeat(12);
+  Object.assign(ui.projects.get('other'), {
+    name: longName,
+    requirementUrl: 'https://example.test/requirement/' + 'identifier'.repeat(25),
+    agentInstallation: { agentId: 'custom-agent', revision: 'a'.repeat(64) },
+    sessionCount: 3,
+  });
+  ui.addCompletedProject();
+  ui.projects.set('archived', {
+    ...ui.projects.get('paused'), id: 'archived', name: '归档项目', status: 'archived',
+    sandbox: undefined, archivedAt: '2026-01-05T00:00:00Z',
+  });
+
+  await page.goto('/#projects');
+  const project = row(page, longName);
+  const search = page.getByRole('textbox', { name: '搜索项目' });
+  await expect(project.getByRole('link', { name: /飞书需求/ })).toBeVisible();
+  await expect(project.getByText('3 个会话', { exact: true })).toBeVisible();
+  await button(project, '更多').click();
+  await expect(project.getByRole('group', { name: '更多项目操作' })).toBeVisible();
+  const widths = await project.evaluate(element => {
+    const scroll = element.closest('.projects-scroll');
+    return {
+      viewport: window.innerWidth,
+      page: document.documentElement.scrollWidth,
+      container: scroll.scrollWidth - scroll.clientWidth,
+      row: element.scrollWidth - element.clientWidth,
+    };
+  });
+  expect(widths).toEqual({ viewport: 320, page: 320, container: 0, row: 0 });
+
+  await search.fill(' OTHER-BOX ');
+  await expect(project).toBeVisible();
+  await expect(row(page, '暂停项目')).toHaveCount(0);
+  await search.fill('requirement/identifier');
+  await expect(project).toBeVisible();
+  await page.getByRole('button', { name: /^已完成 1$/ }).click();
+  await expect(page.getByText('没有匹配的项目')).toBeVisible();
+  await search.clear();
+  await expect(button(row(page, '已完成项目'), '恢复使用中')).toBeVisible();
+  await page.getByRole('button', { name: /^归档 1$/ }).click();
+  const archived = row(page, '归档项目');
+  await expect(archived.getByText('已归档', { exact: true })).toBeVisible();
+  await expect(page.locator('.project-week-group').filter({ has: archived })).toHaveCount(1);
+  await expect(project).toHaveCount(0);
+});
+
+test('project list resumes a paused Box once while disk backup is running', async ({ page, ui }) => {
+  ui.projects.get('paused').sandboxBackup = {
+    id: 'backup', sandboxId: 'paused-box', status: 'running', phase: '上传中', updatedAt: '2026-01-01T00:00:00Z',
+  };
+  await page.goto('/#projects');
+  const paused = row(page, '暂停项目');
+  await expect(paused.getByText('备份中', { exact: true })).toBeVisible();
+  await expect(paused.locator('button.primary-button')).toHaveText('恢复运行');
+  await button(paused, '恢复运行').click();
+  await expect.poll(() => ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
+  await ui.complete('paused');
+  await expect(paused.locator('button.primary-button')).toHaveText('进入项目');
+  expect(ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
+});
+
+test('project list reports an unconfirmed resume and only refreshes on review', async ({ page, ui }) => {
+  ui.disconnectResume('paused');
+  await page.goto('/#projects');
+  const paused = row(page, '暂停项目');
+  await button(paused, '恢复运行').click();
+  await expect(paused.getByRole('alert')).toHaveText('恢复运行结果待确认，请刷新项目状态。');
+
+  await button(paused, '查看状态').click();
+  const details = paused.getByRole('group', { name: '更多项目操作' });
+  await expect(details).toBeVisible();
+  const refresh = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects'
+    && response.request().method() === 'GET');
+  await button(details, '刷新状态').click();
+  await refresh;
+  expect(ui.calls.filter(call => call.method !== 'GET').map(call => call.path))
+    .toEqual(['/api/projects/paused/sandbox/resume']);
+});
+
+test('project list requires restore confirmation and wraps failures at 320px', async ({ page, ui }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const project = ui.projects.get('other');
+  project.sandbox.status = 'unavailable';
+  project.latestBackup = { createdAt: '2026-01-01T00:00:00Z', sizeBytes: 42, sha256: 'a'.repeat(64) };
+  await page.goto('/#projects');
+  const unavailable = row(page, '另一个项目');
+  const restore = button(unavailable, '从备份恢复');
+  const restorePath = '/api/projects/other/sandbox/restore';
+
+  page.once('dialog', async dialog => {
+    expect(dialog.message()).toContain('恢复会创建新的 Sandbox 和新的挂载盘，原挂载盘保留');
+    await dialog.dismiss();
+  });
+  await restore.click();
+  expect(ui.count('POST', restorePath)).toBe(0);
+
+  page.once('dialog', dialog => dialog.accept());
+  await restore.click();
+  await expect.poll(() => ui.count('POST', restorePath)).toBe(1);
+  const message = 'restore-failed-'.repeat(28);
+  await ui.fail('other', message);
+  await expect(unavailable.getByRole('alert')).toContainText(message);
+  expect(await unavailable.evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0);
+  expect(ui.count('POST', restorePath)).toBe(1);
+});
+
+
+test('registered Host imports selected conversations with stable per-row request IDs', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', name: 'Connector 执行', executionMode: 'local',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', hostExecution: 'connector', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['codex', 'claude-code'] } };
+  ui.projects.set(project.id, project);
+  const settings = { executionMode: 'local', workingDirectory: project.workingDirectory, model: 'WSL 默认', modelEntryId: 'host-connector',
+    modelReasoningEffort: 'medium', sandboxMode: 'workspace-write', webSearchMode: 'disabled', networkAccessEnabled: false };
+  await page.route('**/api/config?projectId=registered', route => route.fulfill({ json: {
+    defaults: settings, models: ['WSL 默认'], modelOptions: [{ id: 'host-connector', model: 'WSL 默认', label: 'WSL 默认' }],
+    claudeModelOptions: [{ id: 'host-connector', model: 'WSL 默认', label: 'WSL 默认' }],
+    sandbox: { enabled: true, workingDirectory: '/home/agent/workspace' }, codexVersion: 'test', auth: 'local-codex',
+    capabilities: { codex: true, claudeCode: true, nativeWebSocket: false, sandboxPreviews: false },
+  } }));
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  const requests = [];
+  await page.route('**/api/projects/registered/native-conversations**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() === 'GET') {
+      const claude = url.searchParams.get('agentKind') === 'claude-code';
+      const secondPage = url.searchParams.has('cursor');
+      const number = claude ? '3' : secondPage ? '2' : '1';
+      return route.fulfill({ json: { conversations: [{ nativeId: `00000000-0000-4000-8000-00000000000${number}`,
+        title: `已有对话 ${number}`, updatedAt: '2026-01-01T00:00:00Z' }], nextCursor: !claude && !secondPage ? 'next' : null } });
+    }
+    const body = request.postDataJSON(); requests.push(body);
+    if (requests.length === 1) return route.fulfill({ status: 503, json: { code: 'UNKNOWN_OUTCOME', error: '导入结果未知，请重试查询' } });
+    const results = body.conversations.map(item => {
+      if (requests.length === 2 && item.agentKind === 'claude-code') return { requestId: item.requestId, error: '暂时不可用' };
+      const session = { id: `session-${item.sourceNativeId}`, projectId: project.id, title: '导入会话', threadId: item.sourceNativeId,
+        agentKind: item.agentKind, status: 'idle', settings, turns: [], archivedAt: null, startedAt: '2026-01-01T00:00:00Z',
+        createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
+      ui.sessions.set(session.id, session);
+      return { requestId: item.requestId, session };
+    });
+    return route.fulfill({ status: 201, json: { results } });
+  });
+  await page.goto('/projects/registered');
+  await expect(ui.editor).toBeEditable();
+  await page.getByRole('button', { name: '导入对话', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '导入原生对话' });
+  await expect(dialog).toContainText('网页与命令行会写入同一对话');
+  await dialog.getByRole('checkbox', { name: /已有对话 1/ }).check();
+  await dialog.getByRole('button', { name: '加载更多' }).click();
+  await dialog.getByRole('checkbox', { name: /已有对话 2/ }).check();
+  await dialog.getByRole('combobox', { name: '导入的执行引擎' }).selectOption('claude-code');
+  await dialog.getByRole('checkbox', { name: /已有对话 3/ }).check();
+  await expect(dialog).toContainText('已选择 3 / 12 条对话');
+  await dialog.getByRole('checkbox', { name: /我已确认/ }).check();
+  await dialog.getByRole('button', { name: '导入 3 条对话' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('导入结果未知');
+  await dialog.getByRole('button', { name: '导入 3 条对话' }).click();
+  await expect(dialog.getByText('暂时不可用', { exact: true })).toBeVisible();
+  await expect(dialog).toContainText('已选择 1 / 12 条对话');
+  expect(requests[0]).toEqual(requests[1]);
+  expect(requests[1].confirmed).toBe(true);
+  expect(requests[1].conversations.map(item => item.agentKind)).toEqual(['codex', 'codex', 'claude-code']);
+  await dialog.getByRole('button', { name: '导入 1 条对话' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(requests[2].conversations).toEqual([requests[1].conversations[2]]);
+});
+
+test('WSL Claude handoff keeps a draft and prevents sending while the terminal owns the session', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
+  ui.projects.set(project.id, project);
+  const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code', archivedAt: null,
+    settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'cocell' } };
+  ui.sessions.set(session.id, session);
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  const requests = [];
+  await page.route('**/api/sessions/old-session/claude-writer', route => {
+    const { mode } = route.request().postDataJSON();
+    requests.push(mode);
+    session.claudeWriter = { mode, owner: 'idle' };
+    return route.fulfill({ json: { claudeWriter: session.claudeWriter } });
+  });
+  await page.goto('/sessions/old-session');
+  await expect(page.getByText('CoCell 持有写入权')).toBeVisible();
+  await ui.editor.fill('保留草稿');
+  await button(page, '交给终端').click();
+  await expect(page.getByText('claude --resume ' + session.threadId)).toBeVisible();
+  await expect(button(page, '发送任务')).toBeDisabled();
+  await expect(ui.editor).toHaveValue('保留草稿');
+  await button(page, '退出终端后接回网页').click();
+  await expect(button(page, '发送任务')).toBeEnabled();
+  expect(requests).toEqual(['terminal', 'cocell']);
+  expect(ui.count('POST', '/api/sessions/old-session/turns')).toBe(0);
+});

@@ -1,14 +1,30 @@
+import { z } from 'zod';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
 import type { Session, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
+import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
 
 /** Reserved for the project-local ACP host. Browser previews must never route to this port. */
 export const CLAUDE_HOST_PORT = 4501;
+export const sandboxClaudeDefault = { model: 'Claude 默认', modelEntryId: 'claude-runtime-default' };
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
 interface Snapshot { threadId: string | null; turns: Turn[] }
+const bindingSchema = z.object({ threadId: z.guid().nullable() });
+export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
+
+export function claudeModelRequest(selected: ModelSelection) {
+  const env = { ANTHROPIC_BASE_URL: anthropicBaseUrl(selected.endpoint), ANTHROPIC_MODEL: selected.model,
+    ...(selected.claudeModelAliases?.haiku ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: selected.claudeModelAliases.haiku } : {}),
+    ...(selected.claudeModelAliases?.sonnet ? { ANTHROPIC_DEFAULT_SONNET_MODEL: selected.claudeModelAliases.sonnet } : {}),
+    ...(selected.claudeModelAliases?.opus ? { ANTHROPIC_DEFAULT_OPUS_MODEL: selected.claudeModelAliases.opus } : {}),
+    ...(selected.apiKey && selected.authMode !== 'bearer' ? { ANTHROPIC_API_KEY: selected.apiKey }
+      : { ANTHROPIC_AUTH_TOKEN: selected.apiKey || anonymousClaudeToken }) };
+  return { model: selected.model, env };
+}
 
 export class ClaudeBoxClient {
-  constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>) {}
+  constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>,
+    private readonly readLegacyDefaults?: (box: string, signal: AbortSignal) => Promise<ClaudeModelSettings>) {}
 
   private async request(box: string, path: string, options: RequestInit = {}, apiKey?: string): Promise<Response> {
     const timeout = AbortSignal.timeout(20_000);
@@ -35,6 +51,16 @@ export class ClaudeBoxClient {
     return data;
   }
 
+  async defaultModel(box: string, signal: AbortSignal) {
+    try {
+      const response = await this.request(box, '/model-defaults', { signal });
+      return claudeModelDefaults.parse(await response.json()).model;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 404 || !this.readLegacyDefaults) throw error;
+      return (await this.readLegacyDefaults(box, signal)).model;
+    }
+  }
+
   async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
     const response = await this.request(box, '/sessions/' + encodeURIComponent(session),
       { signal, ...(etag ? { headers: { 'If-None-Match': etag } } : {}) });
@@ -42,6 +68,17 @@ export class ClaudeBoxClient {
     const snapshot = await response.json();
     if (!Array.isArray(snapshot.turns)) throw new HttpError(502, 'Claude 会话快照无效');
     return { snapshot, etag: response.headers.get('etag') ?? undefined };
+  }
+
+  async binding(box: string, session: string, signal?: AbortSignal) {
+    const response = await this.request(box, '/sessions/' + encodeURIComponent(session) + '/binding', { signal });
+    const data = await response.json().catch(error => {
+      if (error instanceof SyntaxError) return undefined;
+      throw error;
+    });
+    const binding = bindingSchema.safeParse(data);
+    if (!binding.success) throw new HttpError(502, 'Claude 会话绑定无效');
+    return binding.data;
   }
 
   async verify(box: string, session: string) {
@@ -59,28 +96,39 @@ export class ClaudeBoxClient {
   }
 
   private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile',
-    selected: ModelSelection, input: Record<string, unknown>) {
+    selected: ModelSelection | undefined, input: Record<string, unknown>) {
     const effort = session.settings.claudeEffort;
     if (effort && effort !== 'default' && (await this.health(box)).supportsEffort !== true)
       throw new HttpError(409, '当前 Sandbox 镜像不支持设置 Claude 推理强度，请选择默认或升级镜像');
-    const env = { ANTHROPIC_BASE_URL: anthropicBaseUrl(selected.endpoint), ANTHROPIC_MODEL: selected.model,
-      ...(selected.claudeModelAliases?.haiku ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: selected.claudeModelAliases.haiku } : {}),
-      ...(selected.claudeModelAliases?.sonnet ? { ANTHROPIC_DEFAULT_SONNET_MODEL: selected.claudeModelAliases.sonnet } : {}),
-      ...(selected.claudeModelAliases?.opus ? { ANTHROPIC_DEFAULT_OPUS_MODEL: selected.claudeModelAliases.opus } : {}),
-      ...(selected.apiKey && selected.authMode !== 'bearer' ? { ANTHROPIC_API_KEY: selected.apiKey }
-        : { ANTHROPIC_AUTH_TOKEN: selected.apiKey || anonymousClaudeToken }) };
+    if (!selected) return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, {
+      method: 'POST', body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort }),
+    });
+    const useRuntimeDefault = session.settings.modelEntryId === sandboxClaudeDefault.modelEntryId;
+    let options = selected.installedAgent ? { installedAgent: true } : claudeModelRequest(selected);
+    if (useRuntimeDefault && this.readLegacyDefaults) {
+      const signal = AbortSignal.timeout(5000);
+      try { await (await this.request(box, '/model-defaults', { signal })).arrayBuffer(); }
+      catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        const defaults = await this.readLegacyDefaults(box, signal);
+        if (defaults.model || Object.keys(defaults.env).length) {
+          const configured = claudeModelRequest(selected);
+          const model = defaults.model ?? selected.model;
+          options = { model, env: { ...configured.env, ...defaults.env, ANTHROPIC_MODEL: model } };
+        }
+      }
+    }
     return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, { method: 'POST',
-      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort,
-        ...(selected.installedAgent ? { installedAgent: true } : { model: selected.model, env }) }) }, selected.apiKey);
+      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort, ...(useRuntimeDefault && { useRuntimeDefault }), ...options }) }, selected.apiKey);
   }
 
-  async submit(box: string, session: Session, selected: ModelSelection, id: string, prompt: string, images: string[]) {
+  async submit(box: string, session: Session, selected: ModelSelection | undefined, id: string, prompt: string, images: string[]) {
     const result = await (await this.sendModelRequest(box, session, 'turns', selected, { id, prompt, images })).json();
     if (!result.turnId || typeof result.turnId !== 'string') throw new HttpError(502, 'Claude 输入接收状态未知，请刷新会话');
     return result.turnId as string;
   }
 
-  async answer(box: string, session: Session, selected: ModelSelection, turnId: string, requestId: string, answers: string[]) {
+  async answer(box: string, session: Session, selected: ModelSelection | undefined, turnId: string, requestId: string, answers: string[]) {
     await (await this.sendModelRequest(box, session, 'answers', selected, { ownerTurnId: turnId, requestId, answers })).arrayBuffer();
   }
 

@@ -119,7 +119,10 @@ export class SandboxRuntimeConfig {
     assertActive(signal);
     if (this.options.sharedDataRoot && box.capabilities.workloadReleases
         && (context.action === 'create' || box.phase === 'staged' && ['activate', 'restore'].includes(context.action))) {
-      const revision = await selectHarness(this.options.sharedDataRoot, boxId, undefined, true);
+      const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
+      const revision = projectId && this.options.agentRuntime
+        ? await this.options.agentRuntime.selectForBox(this.options.sharedDataRoot, boxId, projectId, box.harnessRevision)
+        : await selectHarness(this.options.sharedDataRoot, boxId, box.harnessRevision, true);
       // Ordinary creates are already running; staged restores start their selected release on activate.
       if (box.phase === 'running') await this.options.provider.client.updateWorkload(boxId, revision, signal);
     }

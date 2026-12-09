@@ -42,6 +42,7 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles) {
   const skillId = z.string().min(1).max(128);
   const bindingChange = z.object({ expectedRevision: revision }).strict();
   app.get('/api/agents', async (c) => c.json(await catalog.list()));
+  app.get('/api/agents/:id/release', async c => c.body(await catalog.releaseManifest(c.req.param('id')), 200, { 'Content-Type': 'application/json' }));
   app.post('/api/agents/discover-models', async (c) => {
     const { kind, agentId, ...connection }: AgentModelDiscoveryRequest = modelDiscoveryInput.parse(await c.req.json());
     return c.json<AgentModelDiscoveryResponse>({ models: await catalog.discoverModels(kind, connection, agentId) });

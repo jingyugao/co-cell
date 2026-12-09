@@ -2,19 +2,27 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import type { SandboxHandle } from '@co-cell/sandbox';
+import type { AgentInstallationSummary, Project } from '../../protocol/types.js';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
 import { agentCodexProvider, agentModelAsset, agentModelFile, harnessBaseUrl, harnessKinds, sameClaudeConnection,
   type AgentHarnessCredentials, type AgentModelManifest, type StoredAgentHarnesses } from './agent-harnesses.js';
 import { HttpError } from '../../util/errors.js';
+import { selectHarness } from './harness.js';
+import type { AssetFile } from './github-skill.js';
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 const shared = '/var/lib/cellbox/shared';
 const workspace = '/home/agent/workspace';
 const agentAssetsPath = (revision: string) => `.cocell/agent-versions/${revision}/assets`;
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-export function guestNode(boxId: string, fallback: string) {
+export function guestNode(boxId: string, fallback: string, revision?: string) {
   // Platform scripts use the selected Harness Node independently of the project PATH.
   const harness = shared + '/harness';
+  if (revision) {
+    const selected = quote(posix.join(harness, 'boxes', boxId));
+    return 'node_bin=' + quote(posix.join(harness, 'versions', revision, 'bin/node'))
+      + '; test "$(cat ' + selected + ')" = ' + quote(revision) + ' && "$node_bin"';
+  }
   return `node_bin=${quote(fallback)}; if rev=$(cat ${quote(harness + '/boxes/' + boxId)} 2>/dev/null || cat ${quote(harness + '/current')} 2>/dev/null); then candidate=${quote(harness + '/versions/')}"$rev/bin/node"; if [ -x "$candidate" ]; then node_bin="$candidate"; fi; fi; "$node_bin"`;
 }
 
@@ -26,6 +34,8 @@ interface BoxAgent {
   installed?: true;
   modelsDigest?: string;
   refreshedCodexCwd?: string;
+  harnessRevision?: string;
+  reserved?: true;
 }
 
 export class AgentRuntime {
@@ -61,6 +71,18 @@ export class AgentRuntime {
   async forget(boxId: string) {
     await this.profiles.lock('box:' + boxId, () => rm(this.pin(boxId), { force: true }));
   }
+
+  async installationFor(project: Pick<Project, 'id' | 'sandbox'>): Promise<AgentInstallationSummary | undefined> {
+    const boxId = project.sandbox?.id;
+    if (!boxId) return undefined;
+    const pin = await this.selection(boxId);
+    if (!pin || pin.reserved) return undefined;
+    if (pin.projectId !== project.id) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
+    const { agentId, revision } = pin;
+    if (typeof agentId !== 'string' || typeof revision !== 'string') return undefined;
+    return { agentId, revision };
+  }
+
   async projectRuntime(projectId?: string, boxId?: string, readSandbox?: AbortSignal): Promise<{
     runtime?: StoredAgentHarnesses;
     modelRuntime?: boolean;
@@ -104,9 +126,29 @@ export class AgentRuntime {
       throw new HttpError(409, 'Sandbox 尚未完成当前项目的 Agent 安装');
   }
 
-  async hasInstalledRuntime(boxId: string) {
+  async upgradeSelection(boxId: string, requested?: string) {
     const selection = await this.selection(boxId);
-    return Boolean(selection?.installed || selection?.modelRuntime);
+    if (requested && selection?.harnessRevision && requested !== selection.harnessRevision)
+      throw new HttpError(409, '此 Box 的 Agent Release 已固定 Harness，请重建以切换版本');
+    return { revision: selection?.harnessRevision ?? requested, modelRuntime: Boolean(selection?.installed || selection?.modelRuntime) };
+  }
+
+  async selectForBox(sharedRoot: string, boxId: string, projectId: string, templatePin?: string) {
+    return this.profiles.lock('box:' + boxId, async () => {
+      const previous = await this.selection(boxId);
+      if (previous && previous.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
+      const profile = previous ? undefined : await this.profiles.get(await this.projectAgent(projectId));
+      const required = previous?.harnessRevision ?? profile?.release?.harnessRevision;
+      if (required && templatePin && templatePin !== required)
+        throw new HttpError(409, '镜像模板固定了其他 Harness，请选择兼容的模板');
+      // Freeze the profile and Harness together before a concurrent project edit or activation.
+      if (profile) await this.saveSelection(this.pin(boxId), { projectId, agentId: profile.id, revision: profile.revision,
+        reserved: true, ...(required ? { harnessRevision: required } : {}) });
+      const revision = await selectHarness(sharedRoot, boxId, required ?? templatePin, true);
+      if ((required && required !== revision) || (templatePin && templatePin !== revision))
+        throw new HttpError(409, '已有 Box 的 Harness 与 Agent Release 不匹配');
+      return revision;
+    });
   }
 
   async refreshCodexSkills(boxId: string, projectId: string, cwd: string, reload: () => Promise<void>) {
@@ -127,12 +169,15 @@ export class AgentRuntime {
       if (previous && previous.projectId !== projectId) throw new HttpError(409, 'Sandbox 的 Agent 安装记录与项目不匹配');
       if (previous?.installed) return previous.revision;
       const agentId = previous?.agentId ?? await this.projectAgent(projectId);
-      const revision = previous?.revision ?? (await this.profiles.get(agentId)).revision;
+      const profile = previous ? undefined : await this.profiles.get(agentId);
+      if (profile?.release) throw new HttpError(409, 'Agent Release 需要支持只读 Harness 选择的 Box');
+      const revision = previous?.revision ?? profile!.revision;
       const runtime = await this.profiles.runtime(revision);
       const local = this.profiles.assets(revision);
       const remote = `${workspace}/${agentAssetsPath(revision)}`;
       const models = agentModelAsset(runtime);
-      const launcher = guestNode(id, this.node) + ' "${node_bin%/bin/node}/apply-agent.mjs" ';
+      const releaseRoot = previous?.harnessRevision && posix.join(shared, 'harness/versions', previous.harnessRevision);
+      const launcher = guestNode(id, this.node, previous?.harnessRevision) + ' "${node_bin%/bin/node}/apply-agent.mjs" ';
       const support = await handle.commands.run(launcher + '--supports-cold-agent-install', { user: 'agent', timeoutMs: 5000, signal });
       if (support.exitCode !== 0) throw new HttpError(409, '当前 Sandbox 的 Harness 不支持安装 Agent 配置');
       const run = async (command: string) => {
@@ -141,8 +186,18 @@ export class AgentRuntime {
       };
       const staged = posix.dirname(remote) + '.' + randomUUID();
       try {
-        await run('mkdir -p ' + quote(staged + '/assets/docs') + ' ' + quote(staged + '/assets/skills'));
-        const files = await assetFiles(local);
+        const stageAssets = staged + '/assets';
+        let files: AssetFile[] = [];
+        if (releaseRoot) {
+          const released = releaseRoot + '/assets';
+          await run(['set -eu', 'src=' + quote(released), 'dst=' + quote(stageAssets),
+            'mkdir -p "$dst"', 'test -f "$src/AGENTS.md"', 'ln -s "$src/AGENTS.md" "$dst/AGENTS.md"',
+            'for dir in docs skills; do if test -d "$src/$dir"; then ln -s "$src/$dir" "$dst/$dir"; else mkdir "$dst/$dir"; fi; done',
+            'if test -f "$src/cocell-skill-disabled"; then ln -s "$src/cocell-skill-disabled" "$dst/"; fi'].join('\n'));
+        } else {
+          await run('mkdir -p ' + quote(stageAssets + '/docs') + ' ' + quote(stageAssets + '/skills'));
+          files = await assetFiles(local);
+        }
         if (models) files.push(models);
         for (const f of files) {
           const dest = staged + '/assets/' + f.path;
@@ -174,7 +229,7 @@ export class AgentRuntime {
         throw new HttpError(502, '无法在 Sandbox 中安装 Agent 运行配置');
       }
       signal.throwIfAborted();
-      await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true,
+      await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true, harnessRevision: previous?.harnessRevision,
         ...(models ? { modelsDigest: digest(models.bytes) } : {}) });
       return revision;
     });

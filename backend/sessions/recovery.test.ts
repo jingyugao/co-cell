@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Session, Settings, Turn } from '../../protocol/types.js';
 import { TurnObserverDetached, type SandboxRuntime } from '../execution/container-runtime.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 
 const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'test',
@@ -34,8 +34,8 @@ test('legacy running turns are cancelled on restart instead of resubmitted', asy
   const directory = await mkdtemp(join(tmpdir(), 'hive-legacy-'));
   const runtime = { ...provisioning, async close() {}, async *run() { assert.fail('must not resubmit'); }, async *recover() { assert.fail('legacy cannot recover'); } } as unknown as SandboxRuntime;
   const state = new MemoryWebStateStore();
-  const first = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
-  const second = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  const first = new SessionManager(directory, defaults, state, runtime);
+  const second = new SessionManager(directory, defaults, state, runtime);
   try {
     await first.init();
     const session = await first.create();
@@ -74,8 +74,8 @@ test('an accepted App Server turn is recovered after restart without submitting 
     },
   } as unknown as SandboxRuntime;
   const state = new MemoryWebStateStore();
-  const first = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
-  const second = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  const first = new SessionManager(directory, defaults, state, runtime);
+  const second = new SessionManager(directory, defaults, state, runtime);
   try {
     await first.init();
     const session = await first.create();
@@ -130,7 +130,7 @@ test('closing Web detaches an accepted App Server turn without aborting it', asy
     },
   } as unknown as SandboxRuntime;
   const state = new MemoryWebStateStore();
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  const manager = new SessionManager(directory, defaults, state, runtime);
   try {
     await manager.init();
     const session = await manager.create();
@@ -151,8 +151,8 @@ test('closing Web detaches an accepted App Server turn without aborting it', asy
 test('session archive timestamps are persisted and legacy records are backfilled', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'hive-session-archive-'));
   const state = new MemoryWebStateStore();
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state);
-  const restarted = new SessionManager({} as CodexClient, directory, defaults, state);
+  const manager = new SessionManager(directory, defaults, state);
+  const restarted = new SessionManager(directory, defaults, state);
   try {
     await manager.init();
     const session = await manager.create({ settings: { executionMode: 'local', workingDirectory: process.cwd() } });

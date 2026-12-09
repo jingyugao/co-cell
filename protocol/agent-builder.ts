@@ -1,0 +1,45 @@
+export type AgentStep = { kind: 'plugin' | 'skill' | 'instructions'; source: string; op?: 'ADD' | 'COPY' };
+
+export type AgentDraftInput = {
+  name: string;
+  description: string;
+  agentfile: string;
+  files: Record<string, string>;
+  models: { codex?: string; 'claude-code'?: string };
+  multiAgent: boolean;
+};
+
+export type AgentBuildDraft = AgentDraftInput & { id: string; version: string };
+
+export type AgentBuild = {
+  id: string;
+  draftId: string;
+  draftVersion?: string;
+  status: 'queued' | 'running' | 'failed' | 'succeeded';
+  logs: string[];
+  createdAt: string;
+  error?: string;
+  release?: {
+    id: string;
+    digest: string;
+    harnessRevision: string;
+    pins: { kind: string; source: string; digest: string; version?: string }[];
+  };
+};
+
+export type AgentBuilderOptions = {
+  bases: { name: string; digest: string }[];
+  models: { codex?: string[]; 'claude-code'?: string[] };
+  marketplaces: string[];
+  configured: boolean;
+};
+
+/** Exact JSON bytes from GET /api/agents/:id/release hash to the published digest. */
+export type AgentReleaseManifest = Pick<AgentDraftInput, 'name' | 'description' | 'agentfile' | 'models' | 'multiAgent'> & {
+  format: 1;
+  base: string;
+  baseDigest: string;
+  harnessRevision: string;
+  runtimeDigest: string;
+  pins: NonNullable<AgentBuild['release']>['pins'];
+};

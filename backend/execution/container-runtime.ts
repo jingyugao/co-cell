@@ -4,7 +4,8 @@ import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
 import type { SandboxImageIdentity, SandboxState } from '../../protocol/sandbox-types.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
-import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeTurnOptions } from '../../packages/agentcore/src/index.mjs';
+import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeModelList, nativeTurnOptions, type NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
+import { isNativeCodexModel } from '../models/native-codex.js';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, posix } from 'node:path';
 import type { SandboxHandle, SandboxInfo, SandboxProvider, SandboxRecord, CellboxServiceAccess, SandboxReleaseObservation, SandboxResumeProgress } from '@co-cell/sandbox';
@@ -16,12 +17,46 @@ import type { AgentEvent } from '../../protocol/types.js';
 import type { CompactionContent, CompactionSelector, Session, SubagentConversation, Turn } from '../../protocol/types.js';
 import type { NativeSessionConnection } from '../../protocol/native-app-server.js';
 import { parseNativeCompaction, type NativeHistory } from './native-history.mjs';
+import { readCodexExecLinks } from './codex-exec-links.js';
 import { AppServerReader, type AppServerEndpoint } from './app-server-reader.js';
 import { INITIALIZE_PROJECT_FOLLOWUP, PROJECT_FOLLOWUP_FILE, projectFollowupDocument, type FollowupProject } from '../projects/followup.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 import { HttpError } from '../../util/errors.js';
 import { abortable } from '../../util/abortable.js';
 import type { WorkspaceFileResult } from '../workspaces/files.js';
+
+export function mapAppServerTurn(rawTurn: any): Turn {
+  const status = rawTurn.status === 'completed' ? 'completed'
+    : rawTurn.status === 'inProgress' ? 'running'
+      : ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(rawTurn.status) ? 'cancelled' : 'failed';
+  const turn: Turn = { id: rawTurn.id, prompt: '', images: [], status, items: [], codexAccepted: true,
+    startedAt: new Date((rawTurn.startedAt ?? 0) * 1000).toISOString(),
+    ...(rawTurn.completedAt ? { completedAt: new Date(rawTurn.completedAt * 1000).toISOString() } : {}),
+    ...(rawTurn.error?.message ? { error: rawTurn.error.message } : {}) };
+  const adapter = new AppServerEventAdapter();
+  let hasOriginalPrompt = false;
+  for (const entry of rawTurn.items ?? []) {
+    const item = entry.item ?? entry;
+    if (item.type === 'userMessage') {
+      const text = (item.content ?? []).filter((part: any) => part.type === 'text').map((part: any) => part.text ?? '').join('');
+      if (!hasOriginalPrompt) {
+        turn.prompt = text;
+        turn.userInputItemId = item.id;
+        turn.images = (item.content ?? []).flatMap((part: any) =>
+          part.type === 'localImage' && typeof part.path === 'string' ? [part.path]
+            : part.type === 'image' && typeof part.url === 'string' ? [part.url] : []);
+        hasOriginalPrompt = true;
+      } else {
+        (turn.additionalUserInputs ??= []).push(text);
+        (turn.additionalUserInputPositions ??= []).push({ beforeItemIndex: turn.items.length, itemId: item.id });
+      }
+      continue;
+    }
+    const converted = adapter.convert(item);
+    if (converted) turn.items.push(converted);
+  }
+  return withNativeUserInput(turn);
+}
 
 export interface ServiceProxyAccess {
   url: string;
@@ -34,6 +69,7 @@ export interface SandboxRuntime {
   prepareNativeSession?(session: Session, signal: AbortSignal, onSandbox: SaveSandbox): Promise<Pick<NativeSessionConnection, 'threadId' | 'threadOptions' | 'turnOptions'>>;
   openNativeConnection?(session: Session, signal: AbortSignal): Promise<AppServerEndpoint & { release(): Promise<void> }>;
   nativeRequest?(session: Session, method: string, params: unknown, guard?: () => Promise<void>, signal?: AbortSignal): Promise<any>;
+  codexModels?(boxId: string, signal: AbortSignal): Promise<NativeCodexModel[]>;
   compaction?(session: Session, selector: CompactionSelector, threadId?: string, signal?: AbortSignal): Promise<CompactionContent | undefined>;
   uploadNativeImage?(session: Session, path: string): Promise<string>;
   observe?(session: Session, turn: Turn, signal: AbortSignal): AsyncGenerator<NativeTurnObservation>;
@@ -57,6 +93,8 @@ export interface SandboxRuntime {
   hasActiveThreads?(sandbox: SandboxState, signal?: AbortSignal): Promise<boolean>;
   history(session: Session, options?: { cursor?: string; limit?: number; signal?: AbortSignal }): Promise<NativeHistory>;
   subagents?(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]>;
+  /** Reads external Codex links for a Claude session whose threadId was resolved by the ACP host. */
+  externalSubagents?(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]>;
   delete(session: WorkspaceTarget): Promise<void>;
   rebuild(target: WorkspaceTarget, onSandbox: (value: SandboxState) => Promise<void>): Promise<void>;
   rebuildPersistent?(target: WorkspaceTarget, key: string, onSandbox: (value: SandboxState) => Promise<void>): Promise<void>;
@@ -283,7 +321,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
    * The App Server is the Sandbox entrypoint. Web owns the JSON-RPC client and
    * persistence, so ordinary execution no longer needs a copied worker or journal.
    */
-  private async *runAppServer(session: Session, turn: Turn, signal: AbortSignal, onSandbox: SaveSandbox, onInputRequest?: InputRequestHook): AsyncGenerator<AgentEvent> {
+  async *run(session: Session, turn: Turn, signal: AbortSignal, onSandbox: SaveSandbox, onInputRequest?: InputRequestHook): AsyncGenerator<AgentEvent> {
     if (!this.options.appServer) throw new Error('Sandbox App Server endpoint is not configured');
     const observer = new AbortController();
     this.observers.set(turn.id, observer);
@@ -342,10 +380,6 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     }
   }
 
-  async *run(session: Session, turn: Turn, signal: AbortSignal, onSandbox: SaveSandbox, onInputRequest?: InputRequestHook): AsyncGenerator<AgentEvent> {
-    yield* this.runAppServer(session, turn, signal, onSandbox, onInputRequest);
-  }
-
   async prepareNativeSession(session: Session, signal: AbortSignal, onSandbox: SaveSandbox) {
     const entry = await this.acquire(session, true, onSandbox, signal);
     try {
@@ -360,6 +394,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
         config: { web_search: session.settings.webSearchMode, 'features.fast_mode': true,
           'sandbox_workspace_write.network_access': true } };
       const threadId = await this.reader.read(entry.metadata.id, async client => {
+        if (isNativeCodexModel(session.settings) && !(await nativeModelList(client)).some(option => option.model === effectiveModel))
+          throw new HttpError(409, '当前 Sandbox 的 Codex 运行时不再提供所选模型，请重新选择');
         // Provider definitions belong in native configuration. The browser only
         // needs the provider name, never a channel credential.
         const edits = Object.entries(model?.providerConfig ?? {}).map(([keyPath, value]) => ({ keyPath, value, mergeStrategy: 'replace' }));
@@ -381,6 +417,10 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       }, signal);
       return { threadId, threadOptions, turnOptions: nativeTurnOptions(session.settings, effectiveModel) };
     } finally { await this.releaseEntry(entry, true); }
+  }
+
+  codexModels(boxId: string, signal: AbortSignal) {
+    return this.reader.read(boxId, nativeModelList, signal);
   }
 
   private async refreshCodexSkills(session: Session, entry: Entry, signal: AbortSignal) {
@@ -491,38 +531,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     }
   }
 
-  private mapAppServerTurn(rawTurn: any): Turn {
-    const status = rawTurn.status === 'completed' ? 'completed'
-      : rawTurn.status === 'inProgress' ? 'running'
-        : ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(rawTurn.status) ? 'cancelled' : 'failed';
-    const turn: Turn = { id: rawTurn.id, prompt: '', images: [], status, items: [], codexAccepted: true,
-      startedAt: new Date((rawTurn.startedAt ?? 0) * 1000).toISOString(),
-      ...(rawTurn.completedAt ? { completedAt: new Date(rawTurn.completedAt * 1000).toISOString() } : {}),
-      ...(rawTurn.error?.message ? { error: rawTurn.error.message } : {}) };
-    const adapter = new AppServerEventAdapter();
-    let hasOriginalPrompt = false;
-    for (const entry of rawTurn.items ?? []) {
-      const item = entry.item ?? entry;
-      if (item.type === 'userMessage') {
-        const text = (item.content ?? []).filter((part: any) => part.type === 'text').map((part: any) => part.text ?? '').join('');
-        if (!hasOriginalPrompt) {
-          turn.prompt = text;
-          turn.userInputItemId = item.id;
-          turn.images = (item.content ?? []).flatMap((part: any) =>
-            part.type === 'localImage' && typeof part.path === 'string' ? [part.path]
-              : part.type === 'image' && typeof part.url === 'string' ? [part.url] : []);
-          hasOriginalPrompt = true;
-        } else {
-          (turn.additionalUserInputs ??= []).push(text);
-          (turn.additionalUserInputPositions ??= []).push({ beforeItemIndex: turn.items.length, itemId: item.id });
-        }
-        continue;
-      }
-      const converted = adapter.convert(item);
-      if (converted) turn.items.push(converted);
-    }
-    return withNativeUserInput(turn);
-  }
+  private mapAppServerTurn = mapAppServerTurn;
 
   private async readAppServerTurns(client: CodexAppServerClient, threadId: string, latestOnly = false): Promise<Turn[]> {
     const response = await client.request('thread/turns/list', { threadId, itemsView: 'full',
@@ -775,6 +784,13 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     await this.reader.read(session.sandbox.id, client =>
       client.turnInterrupt({ threadId: session.threadId!, turnId: turn.nativeTurnId! }));
   }
+  async externalSubagents(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]> {
+    const { threadId, sandbox } = session;
+    if (session.agentKind !== 'claude-code' || !threadId || !sandbox) return [];
+    return this.reader.read(sandbox.id, client => readCodexExecLinks(client, session.settings.workingDirectory, threadId, signal),
+      signal).catch(error => { throw this.safeError(error); });
+  }
+
   async subagents(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]> {
     if (!session.threadId) return [];
     if (!session.sandbox) return [];

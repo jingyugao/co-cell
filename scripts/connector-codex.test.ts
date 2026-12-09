@@ -98,6 +98,19 @@ test('Codex steers the active turn and answers only its associated native questi
   await assert.rejects(codex.answer(cwd, nativeId, 'turn', 'request_user_input:7', ['A']), { code: 'ACTIVITY_UNKNOWN' });
 });
 
+test('Codex reads all native model pages and applies only the selected session turn model', async () => {
+  const client = new AppServer();
+  const codex = Reflect.construct(ConnectorCodex, [client, { exitCode: 0, signalCode: null }]) as ConnectorCodex;
+  assert.deepEqual(await codex.models(), [{ model: 'local-model', isDefault: true }, { model: 'alternate-model', isDefault: false }]);
+  await assert.rejects(codex.submit(cwd, nativeId, 'fixture', 'hidden-model'), { code: 'MODEL_UNAVAILABLE' });
+  assert.ok(!client.requests.some(request => request.method === 'turn/start'));
+  assert.equal(await codex.submit(cwd, nativeId, 'fixture', 'alternate-model'), 'next-turn');
+  assert.equal(client.requests.find(request => request.method === 'thread/resume')?.params.modelProvider, 'native');
+  assert.equal(client.requests.at(-1)?.params.model, 'alternate-model');
+  await codex.submit(cwd, nativeId, 'fixture');
+  assert.equal(client.requests.at(-1)?.params.model, undefined);
+});
+
 test('a newly created Codex thread stays idle and accepts its first turn before materializing history', async () => {
   const client = new AppServer();
   const codex = Reflect.construct(ConnectorCodex, [client, { exitCode: 0, signalCode: null }]) as ConnectorCodex;

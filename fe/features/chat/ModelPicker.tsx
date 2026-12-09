@@ -152,14 +152,15 @@ export default function ModelPicker({ model, modelEntryId, effort, claudeEffort 
   const choices = modelOptions ?? (models?.length ? models : MODEL_OPTIONS).map(value => ({ id: value, model: value, label: value, channelId: '', channelName: '' }));
   const selected = choices.find(option => option.id === (managed ? modelEntryId : model))
     ?? choices.find(option => option.channelId === 'agent' && option.model === model);
+  const displayModel = selected?.model ?? model;
   return <div className="model-picker">
-    <button ref={trigger} type="button" className="model-picker-trigger" aria-label={`配置模型，当前 ${model}${selected?.channelName ? `，${selected.channelName}` : ''}，${isClaude ? claudeEfforts[claudeEffort] : `${efforts[effort]}${fastMode ? '，Fast' : ''}`}`}
+    <button ref={trigger} type="button" className="model-picker-trigger" aria-label={`配置模型，当前 ${displayModel}${selected?.channelName ? `，${selected.channelName}` : ''}，${isClaude ? claudeEfforts[claudeEffort] : `${efforts[effort]}${fastMode ? '，Fast' : ''}`}`}
       aria-haspopup="dialog" aria-expanded={open} title={selected?.label || model} disabled={disabled} onClick={() => {
         if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         trigger.current?.focus({ preventScroll: true });
         setOpen(true);
       }}>
-      <span className="model-picker-name">{model || '选择模型'}</span><span className="model-picker-effort">{isClaude ? claudeEfforts[claudeEffort] : efforts[effort]}</span>
+      <span className="model-picker-name">{displayModel || '选择模型'}</span><span className="model-picker-effort">{isClaude ? claudeEfforts[claudeEffort] : efforts[effort]}</span>
     </button>
     {open && <ModelConfiguration current={{ model, modelEntryId, modelReasoningEffort: effort, fastMode, claudeEffort }} defaults={defaults} choices={choices} managed={managed} isClaude={isClaude}
       disabled={disabled} anchor={trigger} onSave={onSettingsChange} onClose={() => setOpen(false)} />}

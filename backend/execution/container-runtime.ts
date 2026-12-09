@@ -4,7 +4,8 @@ import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
 import type { SandboxImageIdentity, SandboxState } from '../../protocol/sandbox-types.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
-import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeTurnOptions } from '../../packages/agentcore/src/index.mjs';
+import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeModelList, nativeTurnOptions, type NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
+import { isNativeCodexModel } from '../models/native-codex.js';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, posix } from 'node:path';
 import type { SandboxHandle, SandboxInfo, SandboxProvider, SandboxRecord, CellboxServiceAccess, SandboxReleaseObservation, SandboxResumeProgress } from '@co-cell/sandbox';
@@ -67,6 +68,7 @@ export interface SandboxRuntime {
   prepareNativeSession?(session: Session, signal: AbortSignal, onSandbox: SaveSandbox): Promise<Pick<NativeSessionConnection, 'threadId' | 'threadOptions' | 'turnOptions'>>;
   openNativeConnection?(session: Session, signal: AbortSignal): Promise<AppServerEndpoint & { release(): Promise<void> }>;
   nativeRequest?(session: Session, method: string, params: unknown, guard?: () => Promise<void>, signal?: AbortSignal): Promise<any>;
+  codexModels?(boxId: string, signal: AbortSignal): Promise<NativeCodexModel[]>;
   compaction?(session: Session, selector: CompactionSelector, threadId?: string, signal?: AbortSignal): Promise<CompactionContent | undefined>;
   uploadNativeImage?(session: Session, path: string): Promise<string>;
   observe?(session: Session, turn: Turn, signal: AbortSignal): AsyncGenerator<NativeTurnObservation>;
@@ -389,6 +391,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
         config: { web_search: session.settings.webSearchMode, 'features.fast_mode': true,
           'sandbox_workspace_write.network_access': true } };
       const threadId = await this.reader.read(entry.metadata.id, async client => {
+        if (isNativeCodexModel(session.settings) && !(await nativeModelList(client)).some(option => option.model === effectiveModel))
+          throw new HttpError(409, '当前 Sandbox 的 Codex 运行时不再提供所选模型，请重新选择');
         // Provider definitions belong in native configuration. The browser only
         // needs the provider name, never a channel credential.
         const edits = Object.entries(model?.providerConfig ?? {}).map(([keyPath, value]) => ({ keyPath, value, mergeStrategy: 'replace' }));
@@ -410,6 +414,10 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       }, signal);
       return { threadId, threadOptions, turnOptions: nativeTurnOptions(session.settings, effectiveModel) };
     } finally { await this.releaseEntry(entry, true); }
+  }
+
+  codexModels(boxId: string, signal: AbortSignal) {
+    return this.reader.read(boxId, nativeModelList, signal);
   }
 
   private async refreshCodexSkills(session: Session, entry: Entry, signal: AbortSignal) {

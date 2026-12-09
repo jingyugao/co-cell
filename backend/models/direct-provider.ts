@@ -3,6 +3,7 @@ import type { ThreadOptions } from '../../packages/agentcore/src/index.mjs';
 import type { Session } from '../../protocol/types.js';
 import { harnessBaseUrl } from '../shared-files/agent-harnesses.js';
 import type { ModelSelection, ModelService } from './service.js';
+import { isNativeCodexModel } from './native-codex.js';
 
 /** Resolve the selected channel into a provider used directly by the Sandbox. */
 export class DirectModelProvider {
@@ -11,6 +12,7 @@ export class DirectModelProvider {
 
   async threadOptions(session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind'>, boxId?: string,
     storeCredential?: (provider: string, credential: string) => Promise<string>): Promise<Pick<ThreadOptions, 'model' | 'modelProvider' | 'providerConfig'>> {
+    if (isNativeCodexModel(session.settings)) return { model: session.settings.model };
     const selected = this.projectSelection ? await this.projectSelection(session, boxId) : await this.models.selection(session.settings);
     if (!selected) return {};
     const endpoint = harnessBaseUrl('codex', selected.endpoint);

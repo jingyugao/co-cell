@@ -241,7 +241,8 @@ manager = new SessionManager(webDataDirectory, defaults, webState, runtime, sand
     autoCheckpointAfterMs,
     ...(lifecycleScanIntervalMs === undefined ? {} : { scanIntervalMs: lifecycleScanIntervalMs }),
   }, notifications, coordinator);
-const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session));
+const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session),
+  (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal));
 manager.setClaudeRuntime(claude);
 manager.setModelService(models);
 manager.setAgentModels(agentModels);

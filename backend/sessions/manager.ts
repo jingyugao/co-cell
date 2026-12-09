@@ -8,7 +8,7 @@ import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve, sep, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type ProjectSummary, type Session, type SessionSummary, type SessionTurnPage, type Settings, type StreamMessage, type SubagentConversation, type Turn } from '../../protocol/types.js';
-import { CLAUDE_HOST_PORT, type ClaudeBoxClient } from '../execution/claude-box.js';
+import { CLAUDE_HOST_PORT, sandboxClaudeDefault, type ClaudeBoxClient } from '../execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
 import type { AgentKind } from '../../protocol/types.js';
 import type { SandboxRuntime, ServiceProxyAccess } from '../execution/container-runtime.js';
@@ -203,10 +203,15 @@ export class SessionManager {
     return this.registeredHost?.claudeDefaults(project.id, deadline);
   }
 
+  async sandboxClaudeModel(project: Project, signal: AbortSignal) {
+    if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
+    return this.claude?.defaultModel(project.sandbox.id, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
+  }
   async projectCodexModels(project: Project, signal: AbortSignal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
     if (project.workspaceId) return this.registeredHost?.codexModels(project.id, deadline);
     if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
+    return this.sandbox?.codexModels?.(project.sandbox.id, deadline);
   }
 
   private async validateNativeCodexModel(projectId: string | undefined, settings: Settings) {
@@ -1225,9 +1230,13 @@ export class SessionManager {
 
   private async boundClaudeModel(session: Session) {
     await this.claude?.prepare(session);
+    const runtimeDefault = session.settings.modelEntryId === sandboxClaudeDefault.modelEntryId;
+    const settings = runtimeDefault ? (this.agentModels ? (await this.agentModels.config(session.projectId, session.sandbox?.id)).claudeDefaults
+      : await this.claudeModels.claudeDefaultSelection()) : session.settings;
+    if (!settings) throw new HttpError(409, '请先在项目 Agent 中配置 Claude Code');
     const selected = this.agentModels
-      ? (await this.agentModels.selection(session, session.settings, 'resume'))!
-      : await this.claudeModels.claudeSelection(session.settings);
+      ? (await this.agentModels.selection(session, settings, 'resume'))!
+      : await this.claudeModels.claudeSelection(settings);
     // Pin a legacy name-only session once its channel can be identified unambiguously.
     if (!session.settings.modelEntryId) {
       session.settings.modelEntryId = selected.modelEntryId;
@@ -1240,7 +1249,7 @@ export class SessionManager {
     if (this.closing || !this.claude || session.archivedAt || this.claudeReplyRecoveries.has(session.id)) return;
     this.claudeReplyRecoveries.add(session.id);
     const task = this.claudeControl(session, async (client, current, box) =>
-      client.reconcile(box, current, await this.boundClaudeModel(current)))
+      client.reconcile(box, current, (await this.boundClaudeModel(current))!))
       .catch(error => { void this.logger?.write({ event: 'session.claude_answer_recovery_failed', sessionId: session.id, error }); })
       .finally(() => this.claudeReplyRecoveries.delete(session.id));
     this.inputTasks.add(task);
@@ -2225,10 +2234,15 @@ export class SessionManager {
         ...(executionMode !== this.defaults.executionMode ? { networkAccessEnabled: executionMode === 'sandbox' } : {}), ...input.settings,
         ...(project ? { executionMode: project.executionMode, workingDirectory: project.workingDirectory } : {}), };
       if (input.settings?.model !== undefined && !input.settings.modelEntryId) delete proposed.modelEntryId;
-      const selected = agentModels ? await agentModels.selection({ projectId: project?.id, sandbox: project?.sandbox,
+      const runtimeDefault = claude && Boolean(modelDefaults)
+        && (input.settings?.model === undefined && input.settings?.modelEntryId === undefined || proposed.modelEntryId === sandboxClaudeDefault.modelEntryId);
+      const nativeCodex = !claude && executionMode === 'sandbox' && isNativeCodexModel(proposed);
+      if (nativeCodex) await this.validateNativeCodexModel(project?.id, proposed);
+      const selected = runtimeDefault || nativeCodex ? undefined : agentModels ? await agentModels.selection({ projectId: project?.id, sandbox: project?.sandbox,
         agentKind: input.agentKind }, proposed, 'new')
         : claude ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
-      const settings = await this.validateSettings({ ...proposed, ...(selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) });
+      const settings = await this.validateSettings({ ...proposed, ...(runtimeDefault ? sandboxClaudeDefault
+          : selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) });
       if (!project && settings.executionMode === 'sandbox') {
         project = await this.projects.create({ name: input.title ?? '新项目' }, settings);
         // A caller creating a session without a project waits for its implicit
@@ -2308,7 +2322,10 @@ export class SessionManager {
       !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort'].includes(key)))
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
-    if (changedModel && !registered) selected = this.agentModels && session.settings.executionMode === 'sandbox'
+    const runtimeDefault = session.agentKind === 'claude-code' && !registered && proposed.modelEntryId === sandboxClaudeDefault.modelEntryId;
+    const nativeCodex = session.agentKind !== 'claude-code' && !registered && session.settings.executionMode === 'sandbox' && isNativeCodexModel(proposed);
+    if (changedModel && nativeCodex) await this.validateNativeCodexModel(projectId, proposed);
+    if (changedModel && !registered && !runtimeDefault && !nativeCodex) selected = this.agentModels && session.settings.executionMode === 'sandbox'
       ? await this.agentModels.selection(session, proposed, 'update') : session.agentKind === 'claude-code'
       ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
     let settings = normalizeExecutionSettings(session.settings);
@@ -2319,7 +2336,8 @@ export class SessionManager {
         model: session.settings.model, modelEntryId: session.settings.modelEntryId,
       };
     } else if (input.settings) {
-      settings = await this.validateSettings({ ...proposed, ...(selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) });
+      settings = await this.validateSettings({ ...proposed, ...(runtimeDefault ? sandboxClaudeDefault
+        : selected ? { model: selected.model, modelEntryId: selected.modelEntryId } : {}) });
     }
     this.lookup(id);
     // Re-check after filesystem validation so a concurrent turn cannot change settings mid-run.

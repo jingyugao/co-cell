@@ -148,6 +148,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (!envNames.has(key) || typeof value !== 'string' || value.length > 8192 || value.includes('\0')) throw failure(400, '模型配置无效');
       env[key] = value;
     }
+    // Register the channel's chosen ID before ACP invokes the Agent SDK model switch.
+    // This lets Claude recognize model IDs from compatible gateways locally.
+    if (managed && env.ANTHROPIC_MODEL) env.ANTHROPIC_CUSTOM_MODEL_OPTION = env.ANTHROPIC_MODEL;
     return env;
   }
   function redactWorkerError(error, env) {
@@ -502,6 +505,10 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) throw failure(403, '无权限');
     }
     if (req.method === 'GET' && url.pathname === '/health') return { protocol: 'cocell-claude-acp-v1', supportsEffort: true, active: [...sessions.values()].some(state => state.steers?.some(item => item.status === 'sending') || state.turns.some(turn => turn.status === 'running' || turn.userInputRequests?.some(request => request.status === 'queued' && ['queued', 'sending'].includes(request.deliveryStatus)))) };
+    if (req.method === 'GET' && url.pathname === '/model-defaults') {
+      const { model } = await readClaudeModelSettings(configDirectory);
+      return { model };
+    }
     if (local && req.method === 'POST' && url.pathname === '/conversations/list') {
       const body = await requestBody(req);
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'cursor')) throw failure(400, '请求格式无效');
@@ -603,7 +610,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (local && (body.cwd !== workspace || body.installedAgent !== undefined || body.images?.length
         || (body.env !== undefined && (!body.env?.ANTHROPIC_BASE_URL || body.env.ANTHROPIC_MODEL !== body.model))))
         throw failure(400, 'WSL 会话工作目录或模型配置无效');
-      const useRuntimeDefault = local && body.model === undefined && body.env === undefined;
+      const useRuntimeDefault = body.useRuntimeDefault === true || local && body.model === undefined && body.env === undefined;
       if (body.installedAgent === true) {
         if (!agentModel) throw failure(409, 'Sandbox 未安装 Claude Code 运行配置');
         body.env = claudeEnvironment(agentModel);

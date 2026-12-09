@@ -1,5 +1,7 @@
 import { installProjectDefectRoutes, type ProjectDefects } from './projects/defects.js';
+import { sandboxClaudeDefault } from './execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings } from './host-runtimes/execution.js';
+import { nativeCodexOptions } from './models/native-codex.js';
 import type { AgentProfiles } from './shared-files/agent-profiles.js';
 import { installAgentRoutes, profileFiles } from './shared-files/agent-routes.js';
 import { installApiResourceRoutes } from './resource-proxy/routes.js';
@@ -24,10 +26,16 @@ import { ConnectorError } from './host-runtimes/store.js';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { AppConfig } from '../protocol/types.js';
+import type { ModelOption } from '../protocol/model-types.js';
 import { SessionManager } from './sessions/manager.js';
 import { HttpError, providerError } from '../util/errors.js';
 import type { SandboxInventoryReader } from './sandboxes/inventory.js';
 import { SharedFiles } from './shared-files/service.js';
+
+function runtimeDefaultOption(defaults: { model: string; modelEntryId: string }, model = defaults.model): ModelOption {
+  return { id: defaults.modelEntryId, model, channelId: 'runtime-default', channelName: '',
+    label: model === defaults.model ? model : `${defaults.model}（${model}）` };
+}
 
 import { installProjectsRoutes } from './projects/routes.js';
 import { installSharedFilesRoutes } from './shared-files/routes.js';
@@ -122,9 +130,20 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     if (!models && !projectId) return c.json(config);
     const project = projectId ? manager.listProjects().find(item => item.id === projectId) : undefined;
     if (projectId && !project) throw new HttpError(404, '项目不存在');
+    const signal = c.req.raw.signal;
     if (project?.workspaceId) {
       const engines = await manager.registeredHostEngines(project);
-      return c.json({ ...config, defaults: registeredHostSettings(config.defaults, project.workingDirectory),
+      const [nativeCodex, nativeClaude, catalog] = await Promise.all([
+        engines.includes('codex') ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
+        engines.includes('claude-code') ? manager.hostClaudeDefaults(project, signal).catch(() => undefined) : undefined,
+        engines.includes('claude-code') ? models?.sessionModelConfig() : undefined,
+      ]);
+      const modelOptions = engines.includes('codex')
+        ? [runtimeDefaultOption(registeredHostModel, nativeCodex?.find(option => option.isDefault)?.model), ...nativeCodexOptions(nativeCodex ?? [])] : [];
+      const claudeModelOptions = engines.includes('claude-code')
+        ? [runtimeDefaultOption(registeredHostModel, nativeClaude?.model), ...(nativeClaude ? catalog?.claudeModelOptions ?? [] : [])] : [];
+      return c.json({ ...config, models: modelOptions.map(option => option.model), modelOptions, claudeModelOptions,
+        defaults: registeredHostSettings(config.defaults, project.workingDirectory),
         claudeDefaults: registeredHostModel, capabilities: { ...config.capabilities, codex: engines.includes('codex'),
           claudeCode: engines.includes('claude-code'), nativeWebSocket: false, sandboxPreviews: false } });
     }
@@ -133,8 +152,22 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     if (!models) return c.json(config);
     const catalog = agentModels && (!project || project.executionMode === 'sandbox')
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
-    return c.json({ ...config, ...catalog, models: [...new Set(catalog.modelOptions.map(option => option.model))],
-      defaults: { ...config.defaults, ...catalog.defaults },
+    const [nativeCodex, nativeClaude] = await Promise.all([
+      project && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
+      project && catalog.claudeDefaults ? manager.sandboxClaudeModel(project, signal).catch(() => undefined) : undefined,
+    ]);
+    const modelOptions = nativeCodex?.length ? nativeCodexOptions(nativeCodex).map(option =>
+      catalog.modelOptions.find(existing => existing.channelId === 'agent' && existing.model === option.model) ?? option) : catalog.modelOptions;
+    const sandboxClaude = (!project || project.executionMode === 'sandbox') && catalog.claudeDefaults;
+    const claudeModelOptions = sandboxClaude
+      ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
+    const defaults = modelOptions.find(option => option.id === catalog.defaults.modelEntryId)
+      ?? modelOptions.find(option => option.model === (nativeCodex?.find(model => model.isDefault)?.model ?? catalog.defaults.model))
+      ?? catalog.defaults;
+    return c.json({ ...config, ...catalog, modelOptions, claudeModelOptions,
+      claudeDefaults: sandboxClaude ? sandboxClaudeDefault : catalog.claudeDefaults,
+      models: [...new Set(modelOptions.map(option => option.model))],
+      defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
       capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
         claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
   });

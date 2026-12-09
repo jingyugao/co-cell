@@ -2,9 +2,11 @@ import { z } from 'zod';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
 import type { Session, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
+import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
 
 /** Reserved for the project-local ACP host. Browser previews must never route to this port. */
 export const CLAUDE_HOST_PORT = 4501;
+export const sandboxClaudeDefault = { model: 'Claude 默认', modelEntryId: 'claude-runtime-default' };
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
 interface Snapshot { threadId: string | null; turns: Turn[] }
 export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
@@ -20,7 +22,8 @@ export function claudeModelRequest(selected: ModelSelection) {
 }
 
 export class ClaudeBoxClient {
-  constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>) {}
+  constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>,
+    private readonly readLegacyDefaults?: (box: string, signal: AbortSignal) => Promise<ClaudeModelSettings>) {}
 
   private async request(box: string, path: string, options: RequestInit = {}, apiKey?: string): Promise<Response> {
     const timeout = AbortSignal.timeout(20_000);
@@ -45,6 +48,16 @@ export class ClaudeBoxClient {
     if (data.protocol !== 'cocell-claude-acp-v1' || typeof data.active !== 'boolean')
       throw new HttpError(503, '当前 Sandbox 镜像不支持 Claude Code');
     return data;
+  }
+
+  async defaultModel(box: string, signal: AbortSignal) {
+    try {
+      const response = await this.request(box, '/model-defaults', { signal });
+      return claudeModelDefaults.parse(await response.json()).model;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 404 || !this.readLegacyDefaults) throw error;
+      return (await this.readLegacyDefaults(box, signal)).model;
+    }
   }
 
   async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
@@ -78,9 +91,23 @@ export class ClaudeBoxClient {
     if (!selected) return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, {
       method: 'POST', body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort }),
     });
-    const options = selected.installedAgent ? { installedAgent: true } : claudeModelRequest(selected);
+    const useRuntimeDefault = session.settings.modelEntryId === sandboxClaudeDefault.modelEntryId;
+    let options = selected.installedAgent ? { installedAgent: true } : claudeModelRequest(selected);
+    if (useRuntimeDefault && this.readLegacyDefaults) {
+      const signal = AbortSignal.timeout(5000);
+      try { await (await this.request(box, '/model-defaults', { signal })).arrayBuffer(); }
+      catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        const defaults = await this.readLegacyDefaults(box, signal);
+        if (defaults.model || Object.keys(defaults.env).length) {
+          const configured = claudeModelRequest(selected);
+          const model = defaults.model ?? selected.model;
+          options = { model, env: { ...configured.env, ...defaults.env, ANTHROPIC_MODEL: model } };
+        }
+      }
+    }
     return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, { method: 'POST',
-      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort, ...options }) }, selected.apiKey);
+      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort, ...(useRuntimeDefault && { useRuntimeDefault }), ...options }) }, selected.apiKey);
   }
 
   async submit(box: string, session: Session, selected: ModelSelection | undefined, id: string, prompt: string, images: string[]) {

@@ -248,7 +248,8 @@ export default function App() {
   const wslExecutionUnavailable = project ? isWslExecutionUnavailable(project) : false;
   const hostProject = project?.hostExecution === 'connector';
   const modelBoxId = project?.sandbox?.creation ? undefined : project?.sandbox?.id;
-  const modelScope = project ? JSON.stringify([project.id, modelBoxId ?? project.agentProfileId]) : '';
+  const modelScope = project ? JSON.stringify([project.id, modelBoxId ?? project.agentProfileId, project.sandbox?.status,
+    project.hostRuntime?.generation, project.hostRuntime?.engines, project.hostRuntime?.status]) : '';
   const modelProjectId = project?.id;
   const config = modelScope && projectConfig?.scope === modelScope ? projectConfig.config : baseConfig;
   const modelConfigPending = Boolean(modelScope && projectConfig?.scope !== modelScope);

@@ -89,21 +89,26 @@ test('Claude sessions pin their managed entry and resolve channel edits before t
   manager.setClaudeRuntime(new Host(async () => assert.fail('unexpected service access')));
   try {
     await manager.init();
-    const session = await manager.create({ projectId: 'project', agentKind: 'claude-code' });
+    const defaults = await manager.create({ projectId: 'project', agentKind: 'claude-code' });
+    assert.equal(defaults.settings.modelEntryId, 'claude-runtime-default');
+    const session = await manager.create({ projectId: 'project', agentKind: 'claude-code',
+      settings: { model: 'same', modelEntryId: 'a-entry' } });
     assert.equal(session.settings.modelEntryId, 'a-entry');
     const saved = await models.catalog();
     await models.update({ ...saved, claudeDefaultModelId: 'b-entry', channels: saved.channels.map(channel =>
       channel.id === 'a' ? { ...channel, endpoint: 'http://rotated.test', apiKey: 'rotated' } : channel) });
+    await manager.startTurn(defaults.id, 'use the fallback for the runtime default');
     await manager.startTurn(session.id, 'continue');
     await manager.update(session.id, { settings: { claudeEffort: 'xhigh' } });
     const updated = await manager.update(session.id, { settings: { model: 'same', modelEntryId: 'b-entry' } });
     assert.equal(updated.settings.claudeEffort, 'xhigh');
     await manager.startTurn(session.id, 'continue on B');
-    assert.deepEqual(calls, [['a-entry', 'http://rotated.test', 'rotated', 'default'], ['b-entry', 'http://b.test', 'test-b', 'xhigh']]);
+    assert.deepEqual(calls, [['b-entry', 'http://b.test', 'test-b', 'default'],
+      ['a-entry', 'http://rotated.test', 'rotated', 'default'], ['b-entry', 'http://b.test', 'test-b', 'xhigh']]);
     const disabled = await models.catalog();
     await models.update({ ...disabled, claudeDefaultModelId: 'a-entry', channels: disabled.channels.map(channel =>
       channel.id === 'b' ? { ...channel, enabled: false } : channel) });
     await assert.rejects(manager.startTurn(session.id, 'blocked'), /停用/);
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
   } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
 });

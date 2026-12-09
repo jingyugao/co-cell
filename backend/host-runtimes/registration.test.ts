@@ -129,6 +129,73 @@ async function fixture(models?: ModelService) {
   };
 }
 
+test('imported WSL sessions persist engine-specific settings and submit them over the authorized connector', async t => {
+  let catalog: StoredModelCatalog | null = null;
+  const models = new ModelService({ init: async () => {}, load: async () => structuredClone(catalog),
+    save: async (_revision, next) => { catalog = structuredClone(next); return true; } },
+  new SecretCrypto(Buffer.alloc(32, 3).toString('base64')), { model: 'irrelevant', models: [] });
+  await models.init();
+  await models.update({ revision: 1, defaultModelId: null, claudeDefaultModelId: 'claude-entry', channels: [
+    { id: 'managed', name: 'Managed', protocol: 'anthropic-messages', endpoint: 'https://provider.test/v1/messages',
+      apiKey: 'synthetic-provider-key', authMode: 'bearer', enabled: true,
+      models: [{ id: 'claude-entry', model: 'managed-claude', visible: true }, { id: 'hidden', model: 'hidden', visible: false }] },
+  ] });
+  const f = await fixture(models);
+  t.after(() => f.close());
+  const { credential } = await (await f.pair(await f.code())).json();
+  const workspace = await (await f.workspace(credential, '/repo/models')).json() as WorkspaceRegistration;
+  const ws = new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
+    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1', [v1.modelsHeader]: '1' } });
+  const { generation } = JSON.parse((await once(ws, 'message'))[0].toString());
+  ws.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['codex', 'claude-code'],
+    workspace: { workspaceId: workspace.workspaceId, projectId: workspace.projectId, path: workspace.path } }));
+  await once(ws, 'message');
+  const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
+  const submitted: any[] = [];
+  ws.on('message', raw => {
+    const { id, operation } = JSON.parse(raw.toString());
+    const nativeId = ids[operation.agentKind as keyof typeof ids];
+    if (operation.action === 'submit') submitted.push(operation);
+    const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
+      : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
+      : operation.action === 'import' ? { nativeId } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
+      : { nativeId, turns: [], status: 'notLoaded' };
+    ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
+  });
+  const response = await f.request('/api/config?projectId=' + workspace.projectId, 'GET', operator);
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  assert.ok(!raw.includes('synthetic-provider-key'));
+  const config = JSON.parse(raw);
+  assert.deepEqual(config.claudeModelOptions.map((item: { model: string }) => item.model), ['host-claude', 'managed-claude']);
+  assert.deepEqual(config.modelOptions.map((item: { model: string }) => item.model), ['host-codex', 'host-codex', 'codex-alternate']);
+  const { results } = await (await f.request(`/api/projects/${workspace.projectId}/native-conversations/batch`, 'POST', operator, {
+    confirmed: true, conversations: Object.entries(ids).map(([agentKind, sourceNativeId]) => ({ agentKind, sourceNativeId, requestId: sourceNativeId })),
+  })).json();
+  for (const { session } of results) {
+    const claude = session.agentKind === 'claude-code';
+    const option = claude ? config.claudeModelOptions[1] : config.modelOptions[2];
+    const path = '/api/sessions/' + session.id;
+    assert.equal(session.settings.modelEntryId, 'host-connector');
+    const rejected = await f.request(path, 'PATCH', operator, { settings: { model: 'hidden', modelEntryId: 'hidden' } });
+    assert.equal(rejected.status, 400);
+    const settings = { model: option.model, modelEntryId: option.id };
+    const patched = await f.request(path, 'PATCH', operator, { settings });
+    assert.equal(patched.status, 200);
+    assert.equal((await patched.json()).settings.modelEntryId, option.id);
+    assert.equal(f.db.prepare('SELECT model_entry_id FROM sessions WHERE id=?').get(session.id)?.model_entry_id, option.id);
+    const turn = await f.request(path + '/turns', 'POST', operator, { prompt: 'synthetic connector response' });
+    assert.equal(turn.status, 202);
+    if (claude) assert.deepEqual(submitted.at(-1).claudeConfig, { model: option.model, env: {
+      ANTHROPIC_BASE_URL: 'https://provider.test', ANTHROPIC_MODEL: option.model, ANTHROPIC_AUTH_TOKEN: 'synthetic-provider-key',
+    } });
+    else assert.equal(submitted.at(-1).codexModel, option.model);
+    const reset = await f.request(path, 'PATCH', operator, { settings: { model: 'WSL 默认', modelEntryId: 'host-connector' } });
+    assert.equal(reset.status, 200);
+    assert.equal((await reset.json()).settings.modelEntryId, 'host-connector');
+  }
+});
+
 test('Gateway addresses an authorized Workspace and fences in-flight operations on reconnect and revoke', async t => {
   const f = await fixture();
   t.after(() => f.close());

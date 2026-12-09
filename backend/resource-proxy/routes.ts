@@ -1,11 +1,13 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
-import { RESOURCE_NAME } from '../../protocol/api-resource-types.js';
+import { RESOURCE_DISPLAY_NAME_MAX_LENGTH, RESOURCE_NAME } from '../../protocol/api-resource-types.js';
 import { HttpError } from '../../util/errors.js';
 import type { ApiResourceStore } from './store.js';
 
 const settings = z.object({
   name: z.string().regex(RESOURCE_NAME), description: z.string().trim().max(500).default(''),
+  displayName: z.string().refine(value => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value), '显示名必须为单行文本')
+    .trim().max(RESOURCE_DISPLAY_NAME_MAX_LENGTH).optional(),
   endpoint: z.string().trim().min(1).max(2048), authHeader: z.string().trim().max(128).default(''),
   authScheme: z.string().regex(/^[A-Za-z0-9_-]{0,64}$/).default(''), apiKey: z.string().min(1).max(8192).optional(),
   headers: z.array(z.object({ name: z.string().trim().min(1).max(128), value: z.string().max(8192).optional() }).strict()).max(64).optional(),

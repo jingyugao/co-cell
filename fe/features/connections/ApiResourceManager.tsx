@@ -1,17 +1,17 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { RESOURCE_NAME, type ApiResourceHeader, type ApiResourceSettings, type ManagedApiResource } from '../../../protocol/api-resource-types';
+import { RESOURCE_DISPLAY_NAME_MAX_LENGTH, RESOURCE_NAME, type ApiResourceHeader, type ApiResourceSettings, type ManagedApiResource } from '../../../protocol/api-resource-types';
 import { api, errorMessage } from '../../lib/api';
 import { useDraftStatus } from './DraftGuard';
 import EditorDialog from './EditorDialog';
 
 const path = '/api/proxy-resources';
 type Draft = ApiResourceSettings & { headers: ApiResourceHeader[] };
-const initial: Draft = { name: '', description: '', endpoint: '', authHeader: '', authScheme: '', headers: [] };
+const initial: Draft = { name: '', displayName: '', description: '', endpoint: '', authHeader: '', authScheme: '', headers: [] };
 
 function resourceDraft(item?: ManagedApiResource): Draft {
   if (!item) return initial;
   const { revision, headerNames, ...settings } = item;
-  return { ...settings, headers: (headerNames ?? []).map(name => ({ name })) };
+  return { ...settings, displayName: settings.displayName ?? '', headers: (headerNames ?? []).map(name => ({ name })) };
 }
 
 export default function ApiResourceManager() {
@@ -81,16 +81,20 @@ export default function ApiResourceManager() {
     {error && !editing && <p className="connections-error" role="alert">{error}</p>}
     {loading ? <p role="status">正在读取资源…</p> : !items.length ? <p className="connections-empty">暂无 API 资源</p>
       : <div className="connections-grid">{items.map(item => <article key={item.name} className="connection-card">
-        <h3>{item.name}</h3>{item.description && <p>{item.description}</p>}
-        <dl className="api-resource-details"><dt>上游地址</dt><dd>{item.endpoint}</dd>
+        <h3>{item.displayName || item.name}</h3>{item.description && <p>{item.description}</p>}
+        <dl className="api-resource-details">
+          {item.displayName && item.displayName !== item.name && <><dt>服务名</dt><dd>{item.name}</dd></>}
+          <dt>上游地址</dt><dd>{item.endpoint}</dd>
           <dt>配置的请求头</dt><dd>{[item.authHeader, ...(item.headerNames ?? [])].filter(Boolean).join('、') || '无'}</dd></dl>
         <div className="tool-manager-actions"><button className="secondary-button" disabled={busy} onClick={() => start(item)}>编辑</button>
           <button className="secondary-button" disabled={busy} onClick={() => void remove(item)}>删除</button></div>
       </article>)}</div>}
-    {editing && <EditorDialog title={editing === 'new' ? '新建 API 资源' : '编辑 ' + editing.name} busy={busy} error={error} onClose={close}>
+    {editing && <EditorDialog title={editing === 'new' ? '新建 API 资源' : '编辑 ' + (editing.displayName || editing.name)} busy={busy} error={error} onClose={close}>
       <form className="secret-form" onSubmit={save}>
         <label>服务名<input required disabled={busy || editing !== 'new'} pattern={RESOURCE_NAME.source} placeholder="es"
           value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
+        <label>显示名（可选）<input maxLength={RESOURCE_DISPLAY_NAME_MAX_LENGTH} placeholder={draft.name || '留空时使用服务名'}
+          value={draft.displayName} onChange={e => setDraft({ ...draft, displayName: e.target.value })} /></label>
         <label>用途<input maxLength={500} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></label>
         <label>上游地址<input type="url" required maxLength={2048} placeholder="http://service:9200" value={draft.endpoint}
           onChange={e => setDraft({ ...draft, endpoint: e.target.value })} /></label>

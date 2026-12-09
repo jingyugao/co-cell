@@ -1,13 +1,18 @@
 /** GET /proxy lists the resources granted to the Sandbox project's current role.
  * /proxy/{name}/{path} forwards the method, path, query and body to that resource. */
 export const RESOURCE_NAME = /^[a-z0-9][a-z0-9_\-]{0,63}$/;
+export const RESOURCE_DISPLAY_NAME_MAX_LENGTH = 100;
 
 export interface ApiResource {
   name: string;
+  /** Discovery returns the service name when there is no custom display name. */
+  displayName: string;
   description: string;
 }
 
 export interface ApiResourceSettings extends ApiResource {
+  /** The configured display name, or an empty string to use the service name. */
+  displayName: string;
   endpoint: string;
   authHeader: string;
   authScheme: string;
@@ -30,6 +35,8 @@ export interface ApiResourceHeader {
 export interface ApiResourceInput extends Partial<ApiResourceSettings> {
   name: string;
   endpoint: string;
+  /** Omit on update to preserve it. An empty string restores the service name. */
+  displayName?: string;
   apiKey?: string;
   /** Omit to retain the set on update. An empty list clears it. */
   headers?: ApiResourceHeader[];

@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import type { ApiResource, ApiResourceInput, ApiResourceSettings, ManagedApiResource } from '../../protocol/api-resource-types.js';
+import { RESOURCE_DISPLAY_NAME_MAX_LENGTH, type ApiResource, type ApiResourceInput, type ApiResourceSettings, type ManagedApiResource } from '../../protocol/api-resource-types.js';
 import { HttpError } from '../../util/errors.js';
 import type { SecretCrypto } from '../secrets/crypto.js';
 import { projectApiResourceNamesSql } from '../secrets/role-repository.js';
 
-const columns = 'name, description, endpoint, auth_header, auth_scheme, extra_headers, revision';
+const displayNameColumn = `VARCHAR(${RESOURCE_DISPLAY_NAME_MAX_LENGTH}) NOT NULL DEFAULT ''`;
+const columns = 'name, display_name, description, endpoint, auth_header, auth_scheme, extra_headers, revision';
 const reservedHeader = /^(?:host$|connection$|keep-alive$|transfer-encoding$|content-length$|te$|trailer$|upgrade$|expect$|forwarded$|proxy-|sec-|x-forwarded-|x-cocell-)/i;
 interface StoredHeader { name: string; sealed: string }
 
@@ -24,7 +25,7 @@ function checkHeader(name: string, value?: string) {
 }
 
 function resource(row: RowDataPacket): ManagedApiResource {
-  return { name: row.name, description: row.description, endpoint: row.endpoint, authHeader: row.auth_header,
+  return { name: row.name, displayName: row.display_name, description: row.description, endpoint: row.endpoint, authHeader: row.auth_header,
     authScheme: row.auth_scheme, headerNames: storedHeaders(row).map(header => header.name), revision: row.revision };
 }
 
@@ -35,12 +36,13 @@ export class ApiResourceStore {
     await this.pool.query(`CREATE TABLE IF NOT EXISTS api_proxy_resources (
       name VARCHAR(64) PRIMARY KEY, description VARCHAR(500) NOT NULL, endpoint VARCHAR(2048) NOT NULL,
       auth_header VARCHAR(128) NOT NULL, auth_scheme VARCHAR(64) NOT NULL, sealed_key TEXT NOT NULL,
-      extra_headers JSON NULL, revision CHAR(36) NOT NULL
+      extra_headers JSON NULL, revision CHAR(36) NOT NULL, display_name ${displayNameColumn}
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
     const [existing] = await this.pool.query<RowDataPacket[]>(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
-      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='api_proxy_resources' AND COLUMN_NAME='extra_headers'`);
-    if (!existing.length) {
-      try { await this.pool.query('ALTER TABLE api_proxy_resources ADD COLUMN extra_headers JSON NULL'); }
+      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='api_proxy_resources' AND COLUMN_NAME IN ('extra_headers', 'display_name')`);
+    for (const [name, definition] of [['extra_headers', 'JSON NULL'], ['display_name', displayNameColumn]]) {
+      if (existing.some(column => column.COLUMN_NAME === name)) continue;
+      try { await this.pool.query(`ALTER TABLE api_proxy_resources ADD COLUMN ${name} ${definition}`); }
       catch (error) { if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME') throw error; }
     }
     // Older replicas require this column during rolling upgrades. New resources leave it empty.
@@ -63,8 +65,8 @@ export class ApiResourceStore {
 
   async available(projectId: string): Promise<ApiResource[]> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT name, description FROM api_proxy_resources WHERE name IN (${projectApiResourceNamesSql}) ORDER BY name`, [projectId]);
-    return rows.map(row => ({ name: row.name, description: row.description }));
+      `SELECT name, display_name, description FROM api_proxy_resources WHERE name IN (${projectApiResourceNamesSql}) ORDER BY name`, [projectId]);
+    return rows.map(row => ({ name: row.name, displayName: row.display_name || row.name, description: row.description }));
   }
 
   async upstream(projectId: string, name: string) {
@@ -87,8 +89,8 @@ export class ApiResourceStore {
     return { endpoint: String(row.endpoint), authHeader: auth, headers };
   }
 
-  async save(input: ApiResourceInput & ApiResourceSettings, expected?: string): Promise<ManagedApiResource> {
-    const { apiKey, headers, ...settings } = input;
+  async save(input: ApiResourceInput & Omit<ApiResourceSettings, 'displayName'>, expected?: string): Promise<ManagedApiResource> {
+    const { apiKey, headers, displayName, ...settings } = input;
     let endpoint: URL;
     try { endpoint = new URL(settings.endpoint); } catch { throw new HttpError(400, '上游地址无效'); }
     if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || /[?#]/.test(endpoint.href))
@@ -97,7 +99,7 @@ export class ApiResourceStore {
 
     let previous: RowDataPacket | undefined;
     if (expected !== undefined) {
-      const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT endpoint, auth_header, sealed_key, extra_headers
+      const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT endpoint, auth_header, sealed_key, extra_headers, display_name
         FROM api_proxy_resources WHERE name=? AND revision=?`, [settings.name, expected]);
       previous = rows[0];
       if (!previous) throw new HttpError(409, '资源已变更，请刷新后重试');
@@ -129,22 +131,23 @@ export class ApiResourceStore {
     });
 
     const revision = randomUUID();
-    const values = [settings.description, settings.endpoint, settings.authHeader, settings.authScheme, sealedKey,
+    const configuredDisplayName = displayName ?? previous?.display_name ?? '';
+    const values = [configuredDisplayName, settings.description, settings.endpoint, settings.authHeader, settings.authScheme, sealedKey,
       JSON.stringify(extraHeaders), revision, settings.name];
     if (expected === undefined) {
       try {
         await this.pool.query(`INSERT INTO api_proxy_resources
-          (description,endpoint,auth_header,auth_scheme,sealed_key,extra_headers,revision,name) VALUES (?,?,?,?,?,?,?,?)`, values);
+          (display_name,description,endpoint,auth_header,auth_scheme,sealed_key,extra_headers,revision,name) VALUES (?,?,?,?,?,?,?,?,?)`, values);
       } catch (error) {
         if ((error as { code?: string }).code === 'ER_DUP_ENTRY') throw new HttpError(409, '资源名已存在');
         throw error;
       }
     } else {
-      const [result] = await this.pool.query<ResultSetHeader>(`UPDATE api_proxy_resources SET description=?, endpoint=?,
+      const [result] = await this.pool.query<ResultSetHeader>(`UPDATE api_proxy_resources SET display_name=?, description=?, endpoint=?,
         auth_header=?, auth_scheme=?, sealed_key=?, extra_headers=?, revision=? WHERE name=? AND revision=?`, [...values, expected]);
       if (!result.affectedRows) throw new HttpError(409, '资源已变更，请刷新后重试');
     }
-    return { ...settings, headerNames: extraHeaders.map(header => header.name), revision };
+    return { ...settings, displayName: configuredDisplayName, headerNames: extraHeaders.map(header => header.name), revision };
   }
 
   async remove(name: string, revision: string) {

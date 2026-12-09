@@ -72,6 +72,72 @@ for (const status of ['completed', 'failed', 'cancelled'] as const) {
   });
 }
 
+test('a manual Claude page fills in an already completed native turn after catch-up fails', async () => {
+  const nativeId = '00000000-0000-4000-8000-000000000001';
+  const runningTool = { id: 'toolu_command', type: 'command_execution' as const,
+    command: 'pwd', aggregated_output: '', status: 'in_progress' as const };
+  const runningMcp = { id: 'toolu_read', type: 'mcp_tool_call' as const,
+    server: 'claude', tool: 'Read', arguments: { path: 'example' }, status: 'in_progress' as const };
+  const opening = { id: '00000000-0000-4000-8000-000000000002-0', type: 'agent_message' as const, text: 'Opening the workspace.' };
+  const shown: Turn = { ...turn(nativeId, now), items: [opening, runningTool, runningMcp],
+    userInputRequests: [{ ...pendingQuestion, status: 'answered', answer: 'yes' }], completedAt: now };
+  const expanded: Turn = { ...shown, items: [
+    { ...opening, text: `${opening.text} Checking files.` },
+    { ...runningTool, status: 'completed', aggregated_output: '/workspace' },
+    { ...runningMcp, status: 'failed', result: { content: [{ type: 'text', text: 'File not found' }] } },
+    { id: '00000000-0000-4000-8000-000000000003-0', type: 'agent_message', text: 'The workspace is ready.' },
+  ], userInputRequests: [pendingQuestion] };
+  const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+  let current: Session = { ...local, turns: [shown], historyNextCursor: `before:${nativeId}` };
+  let calls = 0;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, async cursor => {
+    if (cursor === 'before:latest') {
+      if (++calls === 1) throw new Error('offline');
+      return { turns: [expanded], nextCursor: `before:${nativeId}` };
+    }
+    assert.equal(cursor, `before:${nativeId}`);
+    const stale: Turn = { ...shown, status: 'running', completedAt: undefined, userInputRequests: [pendingQuestion] };
+    return { turns: [turn('older', '2026-09-23T00:00:00.000Z'), stale], nextCursor: null };
+  }, () => {}, 0);
+  coordinator.accept(current);
+  coordinator.accept({ ...local, turns: [turn('latest', '2026-09-25T00:00:00.000Z')], historyNextCursor: 'before:latest' });
+  await tick();
+  assert.equal(current.historyNextCursor, 'before:latest');
+
+  assert.equal(await coordinator.loadOlder(), true);
+  assert.equal(current.historyNextCursor, `before:${nativeId}`);
+  assert.deepEqual(current.turns[0].items, expanded.items);
+  assert.deepEqual(current.turns[0].userInputRequests, shown.userInputRequests);
+  assert.equal(await coordinator.loadOlder(), true);
+  assert.equal(current.historyNextCursor, null);
+  assert.deepEqual(current.turns.map(value => value.id), ['older', nativeId, 'latest']);
+  assert.equal(current.turns[1].status, 'completed');
+  assert.equal(current.turns[1].completedAt, shown.completedAt);
+  assert.deepEqual(current.turns[1].userInputRequests, shown.userInputRequests);
+  assert.deepEqual(current.turns[1].items, expanded.items);
+  coordinator.close();
+});
+
+test('manual Claude history keeps displayed content when native identity or item continuity differs', async () => {
+  const nativeId = '00000000-0000-4000-8000-000000000001';
+  const shown = { ...turn('web-turn', now), nativeTurnId: nativeId };
+  const unrelated = turn('unrelated', now).items[0];
+  const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+  let current: Session = { ...local, turns: [shown], historyNextCursor: 'before:latest' };
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, async cursor => {
+    if (cursor === 'before:latest') return { turns: [{ ...shown, id: nativeId, nativeTurnId: undefined,
+      items: [unrelated, ...turn('different', now).items] }], nextCursor: 'before:older' };
+    return { turns: [{ ...shown, nativeTurnId: '00000000-0000-4000-8000-000000000002',
+      items: [...shown.items, unrelated] }], nextCursor: null };
+  }, () => {}, 0);
+  coordinator.accept(current);
+  assert.equal(await coordinator.loadOlder(), true);
+  assert.equal(await coordinator.loadOlder(), true);
+  assert.deepEqual(current.turns.map(value => [value.id, value.nativeTurnId, value.items]),
+    [[shown.id, shown.nativeTurnId, shown.items]]);
+  coordinator.close();
+});
+
 test('a late manual page does not reopen an answered question on a still-running turn', async () => {
   const older = deferred<{ turns: Turn[]; nextCursor: string | null }>();
   const running = { ...turn('running', now), status: 'running' as const, userInputRequests: [pendingQuestion] };

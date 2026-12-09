@@ -436,9 +436,15 @@ test('WSL Claude keeps a failed SSE gap reachable while an older request finishe
   ui.projects.set(project.id, project);
   const turn = (id, prompt, second) => ({ id, prompt, images: [], items: [], status: 'completed',
     startedAt: `2026-01-01T00:00:0${second}Z` });
+  const partial = { ...turn('one', '原有历史', 1), items: [
+    { id: '00000000-0000-4000-8000-000000000003-0', type: 'agent_message', text: '已显示的正文' },
+  ] };
+  const complete = { ...partial, items: [...partial.items,
+    { id: '00000000-0000-4000-8000-000000000004-0', type: 'agent_message', text: '后来写入的正文' },
+  ] };
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', turns: [turn('one', '原有历史', 1)], historyNextCursor: 'before:one' };
+    threadId: '00000000-0000-4000-8000-000000000001', turns: [partial], historyNextCursor: 'before:one' };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
   await page.addInitScript(initial => {
@@ -454,6 +460,7 @@ test('WSL Claude keeps a failed SSE gap reachable while an older request finishe
   const olderBlocked = new Promise(resolve => { releaseOlder = resolve; });
   const cursors = [];
   let gapCalls = 0;
+  let manualGap = false;
   await page.route('**/api/sessions/old-session/turns?cursor=*', async route => {
     const cursor = new URL(route.request().url()).searchParams.get('cursor');
     cursors.push(cursor);
@@ -461,8 +468,9 @@ test('WSL Claude keeps a failed SSE gap reachable while an older request finishe
       await olderBlocked;
       return route.fulfill({ json: { turns: [turn('zero', '更早历史', 0)], nextCursor: null } });
     }
-    if (++gapCalls === 1) return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
-    return route.fulfill({ json: { turns: [turn('one', '原有历史', 1), turn('two', '缺失历史', 2)], nextCursor: null } });
+    gapCalls++;
+    if (!manualGap) return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
+    return route.fulfill({ json: { turns: [complete, turn('two', '缺失历史', 2)], nextCursor: null } });
   });
   await page.goto('/sessions/old-session');
   await expect(page.getByText('原有历史')).toBeVisible();
@@ -473,7 +481,11 @@ test('WSL Claude keeps a failed SSE gap reachable while an older request finishe
   await expect.poll(() => gapCalls).toBe(1);
   releaseOlder();
   await expect(page.getByText('更早历史')).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: '历史追赶失败，请刷新页面重试' })).toBeVisible();
+  manualGap = true;
   await button(page, '加载更早消息').click();
   await expect(page.getByText('缺失历史')).toBeVisible();
-  expect(cursors.slice(0, 3)).toEqual(['before:one', 'before:three', 'before:three']);
+  await expect(page.getByText('已显示的正文', { exact: true })).toBeVisible();
+  await expect(page.getByText('后来写入的正文', { exact: true })).toBeVisible();
+  expect(cursors).toEqual(['before:one', 'before:three', 'before:three', 'before:three', 'before:three']);
 });

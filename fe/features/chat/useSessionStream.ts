@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ThreadItem } from '../../../protocol/agent-protocol';
 import type { Session, SessionTurnPage, StreamMessage, Turn } from '../../../protocol/types';
 import { applySdkEvent } from '../../../util/session-events';
 import { api, errorMessage } from '../../lib/api';
@@ -78,11 +79,54 @@ function isTerminal(status: Turn['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
 
-function reconcileManualTurn(turn: Turn, current: Turn | undefined): Turn {
+function extendClaudeHistoryItem(current: ThreadItem, item: ThreadItem): ThreadItem {
+  if ((current.type === 'agent_message' || current.type === 'reasoning') && item.type === current.type
+    && item.text.length > current.text.length && item.text.startsWith(current.text)) return { ...current, text: item.text };
+  if (current.type === 'command_execution' && item.type === 'command_execution' && current.command === item.command
+    && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
+    && item.aggregated_output.startsWith(current.aggregated_output)) {
+    return { ...current, status: item.status, aggregated_output: item.aggregated_output };
+  }
+  if (current.type === 'mcp_tool_call' && item.type === 'mcp_tool_call' && current.server === item.server && current.tool === item.tool
+    && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
+    && !current.result && item.result) return { ...current, status: item.status, result: item.result };
+  return current;
+}
+
+function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
+  const nativeId = turn.nativeTurnId ?? turn.id;
+  // Claude projects the user record as completed before all assistant records
+  // arrive. IDs synthesized from record indexes cannot prove continuity.
+  if (turn.status !== 'completed' || nativeId !== (current.nativeTurnId ?? current.id)
+    || nativeId.startsWith('native-record-')) return current.items;
+
+  const items: ThreadItem[] = [];
+  const seen = new Set<string>();
+  let index = 0;
+  for (const item of turn.items) {
+    if (!item.id || item.id.startsWith('native-record-') || seen.has(item.id)) return current.items;
+    seen.add(item.id);
+    const displayed = current.items[index];
+    if (displayed?.id === item.id) {
+      if (displayed.type !== item.type) return current.items;
+      items.push(extendClaudeHistoryItem(displayed, item));
+      index++;
+    } else {
+      items.push(item);
+    }
+  }
+  // The page must account for every displayed item in its existing order.
+  return index === current.items.length ? items : current.items;
+}
+
+function reconcileManualTurn(turn: Turn, current: Turn | undefined, claude: boolean): Turn {
   if (!current) return turn;
-  // An overlapping page has no ordered version. Keep the displayed record
-  // unless the page proves that the same turn has reached a terminal state.
-  if (isTerminal(current.status) || !isTerminal(turn.status)) return current;
+  if (isTerminal(current.status)) {
+    // Keep the terminal state and its questions while filling in proven content.
+    const items = claude ? extendClaudeHistoryItems(current, turn) : current.items;
+    return items === current.items ? current : { ...current, items };
+  }
+  if (!isTerminal(turn.status)) return current;
 
   const requests = new Map(current.userInputRequests?.filter(request => !request.blocking || request.status !== 'pending')
     .map(request => [request.id, request]));
@@ -218,7 +262,8 @@ export class HostHistoryCoordinator {
       const current = this.get();
       if (!current || current.id !== initial?.id || current.threadId !== initial.threadId) return false;
       beforeMerge?.();
-      const turns = page.turns.map(turn => reconcileManualTurn(turn, current.turns.find(previous => sameTurn(previous, turn))));
+      const turns = page.turns.map(turn => reconcileManualTurn(turn, current.turns.find(previous => sameTurn(previous, turn)),
+        current.agentKind === 'claude-code'));
       const merged = mergeSession(current, { ...current, turns }, true);
       this.publish({ ...merged, historyNextCursor: current.historyNextCursor === cursor ? page.nextCursor : current.historyNextCursor });
       // When no catch-up is in flight, manual pagination also advances the

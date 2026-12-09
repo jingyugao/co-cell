@@ -1452,14 +1452,15 @@ export class SessionManager {
     return this.get(id);
   }
 
-  async olderTurns(id: string, cursor: string): Promise<SessionTurnPage> {
+  async olderTurns(id: string, cursor: string, signal?: AbortSignal): Promise<SessionTurnPage> {
     const session = await this.readMetadata(id);
+    signal?.throwIfAborted();
     if (this.registeredHostSession(session)) {
-      const page = await this.requireRegisteredHost().history(session, cursor, 20);
+      const page = await this.requireRegisteredHost().history(session, cursor, 20, signal);
       return { turns: this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
     }
     if (session.agentKind === 'claude-code' || session.settings.executionMode !== 'sandbox' || !session.threadId) throw new HttpError(400, '此会话没有可分页的 Sandbox 历史');
-    const page = await this.readSandboxHistory(session, { cursor, limit: 20 });
+    const page = await this.readSandboxHistory(session, { cursor, limit: 20, signal });
     if (this.isNativeSession(session)) {
       const result = { turns: page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt)), nextCursor: page.nextCursor ?? null };
       await this.applyRecordedReplies({ id, turns: result.turns }, true);
@@ -1612,16 +1613,18 @@ export class SessionManager {
     return estimateSessionCosts(turns, model, rates);
   }
 
-  private async readSandboxHistory(session: Session, options: { cursor?: string; limit?: number } = {}) {
+  private async readSandboxHistory(session: Session, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}) {
     const read = this.projects.beginRead(session.projectId);
+    const signal = options.signal ? AbortSignal.any([read.signal, options.signal]) : read.signal;
     try {
       await this.refreshSessionSandbox(session);
+      signal.throwIfAborted();
       if (session.projectId && !session.sandbox) throw new HttpError(409, '项目环境已切换，请刷新重试');
-      const result = await this.sandbox!.history(structuredClone(session), { ...options, signal: read.signal });
-      read.signal.throwIfAborted();
+      const result = await this.sandbox!.history(structuredClone(session), { ...options, signal });
+      signal.throwIfAborted();
       return result;
     } catch (error) {
-      read.signal.throwIfAborted();
+      signal.throwIfAborted();
       throw error;
     } finally { read.release(); }
   }

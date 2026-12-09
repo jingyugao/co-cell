@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Session, Turn } from '../../../protocol/types.js';
-import { mergeSession, reconcileHostHistory } from './useSessionStream.js';
+import { HostHistoryCoordinator, mergeSession, reconcileHostHistory } from './useSessionStream.js';
 import { applySdkEvent } from '../../../util/session-events.js';
 
 const now = '2026-09-24T00:00:00.000Z';
@@ -11,6 +11,127 @@ const base: Session = { id: 'session', threadId: 'thread', title: 'task', status
   settings: { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'test', modelReasoningEffort: 'low',
     sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true },
   startedAt: now, createdAt: now, updatedAt: now, archivedAt: null, turns: [] };
+
+const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+
+test('manual older request cannot advance past a newer unresolved gap', async () => {
+  const older = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+  const gap = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+  const previous = { ...base, turns: [turn('1', now), turn('20', now)], historyNextCursor: 'before:1' };
+  let current = previous as Session;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; },
+    cursor => cursor === 'before:1' ? older.promise : gap.promise, () => {}, 0);
+  coordinator.accept(previous);
+  const manual = coordinator.loadOlder();
+  coordinator.accept({ ...base, turns: [turn('22', now)], historyNextCursor: 'before:22' });
+  gap.reject(new Error('offline'));
+  await tick();
+  older.resolve({ turns: [turn('0', now)], nextCursor: null });
+  await manual;
+  assert.equal(current.historyNextCursor, 'before:22');
+  assert.ok(current.turns.some(value => value.id === '0'));
+  coordinator.close();
+});
+
+test('new snapshots abort obsolete slow catch-up and immediately publish latest control state', async () => {
+  let current = { ...base, turns: [turn('1', now)], historyNextCursor: 'before:1' } as Session;
+  const calls: { cursor: string; signal: AbortSignal; page: ReturnType<typeof deferred<{ turns: Turn[]; nextCursor: string | null }>> }[] = [];
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, (cursor, signal) => {
+    const page = deferred<{ turns: Turn[]; nextCursor: string | null }>(); calls.push({ cursor, signal, page }); return page.promise;
+  }, () => {}, 0);
+  coordinator.accept(current);
+  coordinator.accept({ ...base, title: 'old', turns: [turn('3', now)], historyNextCursor: 'before:3' });
+  coordinator.accept({ ...base, title: 'latest', turns: [turn('4', now)], historyNextCursor: 'before:4' });
+  assert.equal(current.title, 'latest');
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(calls[1].cursor, 'before:4');
+  calls[1].page.resolve({ turns: [turn('1', now), turn('2', now), turn('3', now)], nextCursor: null });
+  await tick();
+  calls[0].page.resolve({ turns: [turn('1', now)], nextCursor: null });
+  await tick();
+  assert.equal(current.title, 'latest');
+  assert.ok(current.turns.some(value => value.id === '2'));
+  coordinator.close();
+});
+
+test('control-only snapshots do not restart a slow history page or regress the latest controls', async () => {
+  let current = { ...base, turns: [turn('1', now)], historyNextCursor: 'before:1' } as Session;
+  const page = deferred<{ turns: Turn[]; nextCursor: string | null }>();
+  let signal!: AbortSignal, calls = 0;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, (_cursor, value) => {
+    calls++; signal = value; return page.promise;
+  }, () => {}, 0);
+  coordinator.accept(current);
+  const snapshot = { ...base, title: 'old', turns: [turn('3', now)], historyNextCursor: 'before:3' };
+  coordinator.accept(snapshot);
+  coordinator.accept({ ...snapshot, title: 'latest' });
+  assert.equal(current.title, 'latest');
+  assert.equal(calls, 1);
+  assert.equal(signal.aborted, false);
+  page.resolve({ turns: [turn('1', now), turn('2', now)], nextCursor: null });
+  await tick();
+  assert.equal(current.title, 'latest');
+  assert.equal(current.historyNextCursor, 'before:1');
+  coordinator.accept({ ...snapshot, title: 'even newer' });
+  assert.equal(current.historyNextCursor, 'before:1');
+  coordinator.close();
+});
+
+test('rebinding aborts old manual and automatic pages and advances the new history cursor', async () => {
+  let current = { ...base, turns: [turn('1', now)], historyNextCursor: 'before:1' } as Session;
+  const calls: { signal: AbortSignal; page: ReturnType<typeof deferred<{ turns: Turn[]; nextCursor: string | null }>> }[] = [];
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, (_cursor, signal) => {
+    const page = deferred<{ turns: Turn[]; nextCursor: string | null }>(); calls.push({ signal, page }); return page.promise;
+  }, () => {}, 0);
+  coordinator.accept(current);
+  const oldManual = coordinator.loadOlder();
+  coordinator.accept({ ...base, turns: [turn('3', now)], historyNextCursor: 'before:3' });
+  coordinator.accept({ ...base, threadId: 'new-thread', turns: [turn('new', now)], historyNextCursor: 'before:new' });
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(calls[1].signal.aborted, true);
+  calls[0].page.resolve({ turns: [turn('old', now)], nextCursor: null });
+  await oldManual;
+  const newManual = coordinator.loadOlder();
+  calls[2].page.resolve({ turns: [turn('new-older', now)], nextCursor: null });
+  await newManual;
+  coordinator.accept({ ...base, threadId: 'new-thread', title: 'updated', turns: [turn('newer', now)], historyNextCursor: 'before:newer' });
+  calls[3].page.resolve({ turns: [turn('new-older', now), turn('new', now)], nextCursor: null });
+  await tick();
+  assert.equal(current.historyNextCursor, null);
+  assert.ok(!current.turns.some(value => value.id === 'old'));
+  coordinator.close();
+});
+
+test('stable terminal snapshot retries a failed page without another SSE event', async () => {
+  const running = { ...turn('1', now), status: 'running' as const };
+  let current = { ...base, turns: [running], historyNextCursor: null } as Session;
+  let calls = 0;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, async () => {
+    if (++calls === 1) throw new Error('temporary');
+    return { turns: [{ ...running, status: 'completed' as const }], nextCursor: null };
+  }, () => {}, 1);
+  coordinator.accept(current);
+  coordinator.accept({ ...base, turns: [turn('3', now)], historyNextCursor: 'before:3' });
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal(calls, 2);
+  assert.equal(current.turns.find(value => value.id === '1')?.status, 'completed');
+  coordinator.close();
+});
+
+test('exhausted retries leave the gap reachable and explain how to recover', async () => {
+  let current = { ...base, turns: [turn('1', now)], historyNextCursor: 'before:1' } as Session;
+  let error = '';
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; },
+    async () => { throw new Error('offline'); }, value => { error = String(value); }, 0);
+  coordinator.accept(current);
+  coordinator.accept({ ...base, turns: [turn('3', now)], historyNextCursor: 'before:3' });
+  await tick();
+  assert.equal(current.historyNextCursor, 'before:3');
+  assert.match(error, /刷新页面重试/);
+  coordinator.close();
+});
 
 test('paged history remains visible after an SSE state update', () => {
   const older = turn('older', '2026-09-23T00:00:00.000Z');

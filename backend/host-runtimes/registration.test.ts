@@ -157,10 +157,12 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const submitted: any[] = [];
   let writer = { mode: 'cocell', owner: 'idle' };
   let claudeNextCursor: string | null = 'before:first';
+  let holdHistory = false;
   const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
   const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
+    if (holdHistory && operation.action === 'history') return;
     const nativeId = ids[operation.agentKind as keyof typeof ids];
     if (operation.action === 'submit') submitted.push(operation);
     if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
@@ -225,6 +227,25 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       const older = await (await f.request(path + '/turns?cursor=before%3Afirst', 'GET', operator)).json();
       assert.equal(older.turns[0].prompt, 'older page');
       assert.equal(older.nextCursor, null);
+      // Abort real HTTP requests after they occupy every Gateway slot. A later
+      // operation must be admitted even when the Connector never replies.
+      holdHistory = true;
+      const controllers = Array.from({ length: 8 }, () => new AbortController());
+      const requests = controllers.map(controller => fetch(f.url + path + '/turns?cursor=before%3Afirst', {
+        headers: { authorization: 'Bearer ' + operator }, signal: controller.signal,
+      }).catch(() => undefined));
+      const pendingCount = () => [...(f.gateway as any).current.values()].reduce((sum: number, connection: any) => sum + connection.pending.size, 0);
+      const waitFor = async (condition: () => boolean) => {
+        const deadline = Date.now() + 2000;
+        while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+        assert.ok(condition(), 'Gateway pending requests did not reach expected count');
+      };
+      try {
+        await waitFor(() => pendingCount() === 8);
+        controllers.forEach(controller => controller.abort());
+        await Promise.all(requests);
+        await waitFor(() => pendingCount() === 0);
+      } finally { controllers.forEach(controller => controller.abort()); holdHistory = false; }
       assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');

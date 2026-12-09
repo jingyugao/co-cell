@@ -63,7 +63,7 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.get('/api/sessions/:id/turns', async c => {
     const cursor = z.string().min(1).max(4096).parse(c.req.query('cursor'));
-    return c.json(await manager.olderTurns(c.req.param('id'), cursor));
+    return c.json(await manager.olderTurns(c.req.param('id'), cursor, c.req.raw.signal));
   });
   app.get('/api/sessions/:id/billing', async c => c.json(await manager.billing(c.req.param('id'))));
   app.post('/api/sessions/:id/connection', async c => {

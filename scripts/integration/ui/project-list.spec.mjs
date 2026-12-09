@@ -382,3 +382,52 @@ test('WSL Claude catches up when HTTP history arrives after an empty SSE snapsho
   await expect(page.getByText('中间历史')).toBeVisible();
   await expect(page.getByText('新首页')).toBeVisible();
 });
+
+test('WSL Claude keeps a failed SSE gap reachable while an older request finishes', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
+  ui.projects.set(project.id, project);
+  const turn = (id, prompt, second) => ({ id, prompt, images: [], items: [], status: 'completed',
+    startedAt: `2026-01-01T00:00:0${second}Z` });
+  const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
+    settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
+    threadId: '00000000-0000-4000-8000-000000000001', turns: [turn('one', '原有历史', 1)], historyNextCursor: 'before:one' };
+  ui.sessions.set(session.id, session);
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  await page.addInitScript(initial => {
+    window.EventSource = class {
+      constructor() {
+        window.emitTestSession = message => this.onmessage?.({ data: JSON.stringify(message) });
+        queueMicrotask(() => window.emitTestSession({ type: 'snapshot', session: initial }));
+      }
+      close() {}
+    };
+  }, session);
+  let releaseOlder;
+  const olderBlocked = new Promise(resolve => { releaseOlder = resolve; });
+  const cursors = [];
+  let gapCalls = 0;
+  await page.route('**/api/sessions/old-session/turns?cursor=*', async route => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    cursors.push(cursor);
+    if (cursor === 'before:one') {
+      await olderBlocked;
+      return route.fulfill({ json: { turns: [turn('zero', '更早历史', 0)], nextCursor: null } });
+    }
+    if (++gapCalls === 1) return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
+    return route.fulfill({ json: { turns: [turn('one', '原有历史', 1), turn('two', '缺失历史', 2)], nextCursor: null } });
+  });
+  await page.goto('/sessions/old-session');
+  await expect(page.getByText('原有历史')).toBeVisible();
+  await button(page, '加载更早消息').click();
+  await expect.poll(() => cursors.includes('before:one')).toBe(true);
+  await page.evaluate(value => window.emitTestSession({ type: 'state', session: value }),
+    { ...session, turns: [turn('three', '最新历史', 3)], historyNextCursor: 'before:three' });
+  await expect.poll(() => gapCalls).toBe(1);
+  releaseOlder();
+  await expect(page.getByText('更早历史')).toBeVisible();
+  await button(page, '加载更早消息').click();
+  await expect(page.getByText('缺失历史')).toBeVisible();
+  expect(cursors.slice(0, 3)).toEqual(['before:one', 'before:three', 'before:three']);
+});

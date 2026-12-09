@@ -102,6 +102,98 @@ export async function reconcileHostHistory(current: Session, incoming: Session, 
   return mergeSession(result, incoming, true);
 }
 
+/** Coordinates a single contiguous history anchor with manual and automatic reads. */
+export class HostHistoryCoordinator {
+  private anchor: Session | null = null;
+  private active: AbortController | null = null;
+  private manual: AbortController | null = null;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
+  private revision = 0;
+  private historyKey = '';
+  private latest: Session | null = null;
+
+  constructor(private readonly get: () => Session | null, private readonly publish: (session: Session) => void,
+    private readonly fetchPage: (cursor: string, signal: AbortSignal) => Promise<SessionTurnPage>,
+    private readonly onError: (error: unknown) => void, private readonly retries = 2) {}
+
+  accept(incoming: Session, initialRead = false) {
+    if (this.closed || (initialRead && this.anchor?.turns.length)) return;
+    const key = JSON.stringify([incoming.id, incoming.threadId, incoming.historyNextCursor, incoming.historyError, incoming.turns]);
+    this.latest = incoming;
+    if (!initialRead && key === this.historyKey) {
+      this.publish(mergeSession(this.get(), incoming, true));
+      return;
+    }
+    this.historyKey = key;
+    this.active?.abort();
+    this.active = null;
+    clearTimeout(this.timer);
+    const revision = ++this.revision;
+    const anchor = this.anchor;
+    if (anchor && (anchor.id !== incoming.id || anchor.threadId !== incoming.threadId)) {
+      this.manual?.abort();
+      this.manual = null;
+    }
+    if (!anchor || anchor.id !== incoming.id || anchor.threadId !== incoming.threadId || !anchor.turns.length) {
+      this.anchor = mergeSession(anchor, incoming, true);
+      this.publish(mergeSession(this.get(), incoming, true));
+      return;
+    }
+    const current = this.get();
+    const merged = mergeSession(current, incoming, true);
+    // This boundary stays reachable until the new page is connected to the
+    // anchor. A manual request started against an older boundary cannot move it.
+    this.publish({ ...merged, historyNextCursor: incoming.historyNextCursor ?? merged.historyNextCursor });
+    const run = async (remaining: number) => {
+      const controller = new AbortController();
+      this.active = controller;
+      try {
+        const next = await reconcileHostHistory(anchor, incoming, cursor => this.fetchPage(cursor, controller.signal));
+        if (this.closed || controller.signal.aborted || revision !== this.revision) return;
+        this.active = null;
+        const newest = this.latest ?? incoming;
+        this.anchor = mergeSession(next, newest, true);
+        const latest = this.get();
+        const combined = mergeSession(mergeSession(latest, next, true), newest, true);
+        this.publish({ ...combined, historyNextCursor: latest?.historyNextCursor === incoming.historyNextCursor
+          ? next.historyNextCursor : latest?.historyNextCursor });
+      } catch (error) {
+        if (this.closed || controller.signal.aborted || revision !== this.revision) return;
+        this.active = null;
+        this.onError(remaining > 0 ? error : new Error(`${errorMessage(error)}；历史追赶失败，请刷新页面重试。`));
+        if (remaining > 0) this.timer = setTimeout(() => { void run(remaining - 1); }, 1000);
+      }
+    };
+    void run(this.retries);
+  }
+
+  async loadOlder(beforeMerge?: () => void) {
+    const initial = this.get();
+    const cursor = initial?.historyNextCursor;
+    if (!cursor || this.manual || this.closed) return false;
+    const controller = new AbortController();
+    this.manual = controller;
+    try {
+      const page = await this.fetchPage(cursor, controller.signal);
+      if (this.closed || controller.signal.aborted) return false;
+      const current = this.get();
+      if (!current || current.id !== initial?.id || current.threadId !== initial.threadId) return false;
+      beforeMerge?.();
+      const merged = mergeSession(current, { ...current, turns: page.turns }, true);
+      this.publish({ ...merged, historyNextCursor: current.historyNextCursor === cursor ? page.nextCursor : current.historyNextCursor });
+      // When no catch-up is in flight, manual pagination also advances the
+      // contiguous anchor used by the next snapshot.
+      if (!this.active && this.anchor && this.anchor.historyNextCursor === cursor && current.historyNextCursor === cursor)
+        this.anchor = { ...mergeSession(this.anchor, { ...this.anchor, turns: page.turns }, true), historyNextCursor: page.nextCursor };
+      return true;
+    } catch (error) { if (!this.closed && !controller.signal.aborted) this.onError(error); return false; }
+    finally { if (this.manual === controller) this.manual = null; }
+  }
+
+  close() { this.closed = true; this.active?.abort(); this.manual?.abort(); clearTimeout(this.timer); }
+}
+
 export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, hostHistory = false, onState, onError }: {
   selected: string | null;
   enabled: boolean;
@@ -113,7 +205,13 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   onState: () => Promise<void>;
   onError: (error: string) => void;
 }) {
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSessionState] = useState<Session | null>(null);
+  const sessionRef = useRef<Session | null>(null);
+  const setSession = (value: Session | null | ((current: Session | null) => Session | null)) => {
+    const next = typeof value === 'function' ? value(sessionRef.current) : value;
+    sessionRef.current = next;
+    setSessionState(next);
+  };
   const [connected, setConnected] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -130,6 +228,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   const onStateRef = useRef(onState);
   const onErrorRef = useRef(onError);
   const enqueueHostHistory = useRef<((incoming: Session, initialRead?: boolean) => void) | null>(null);
+  const hostCoordinator = useRef<HostHistoryCoordinator | null>(null);
   useEffect(() => { onStateRef.current = onState; }, [onState]);
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
   useEffect(() => {
@@ -146,29 +245,12 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     let revision = 0;
     let historyKey: string | null = null;
     let workspaceKey: string | null = null;
-    let hostSnapshot: Session | null = null;
-    let hostQueue: Promise<void> = Promise.resolve();
-    const hostRequests = new AbortController();
-    const enqueueHost = (incoming: Session, initialRead = false) => {
-      hostQueue = hostQueue.then(async () => {
-        if (!alive || (initialRead && hostSnapshot?.turns.length)) return;
-        try {
-          const next = hostSnapshot ? await reconcileHostHistory(hostSnapshot, incoming, cursor => api<SessionTurnPage>(
-            `/api/sessions/${encodeURIComponent(selected)}/turns?cursor=${encodeURIComponent(cursor)}`,
-            { signal: AbortSignal.any([hostRequests.signal, AbortSignal.timeout(30000)]) })) : incoming;
-          if (!alive) return;
-          hostSnapshot = next;
-          setSession(current => mergeSession(current, next, true));
-        } catch (error) {
-          if (!alive) return;
-          // Keep the new cursor reachable so the user can still fill the
-          // gap if a catch-up request fails; a later event retries it.
-          setSession(current => ({ ...mergeSession(current, incoming, true), historyNextCursor: incoming.historyNextCursor }));
-          onErrorRef.current(errorMessage(error));
-        }
-      });
-    };
-    if (hostHistory) enqueueHostHistory.current = enqueueHost;
+    const coordinator = hostHistory ? new HostHistoryCoordinator(() => sessionRef.current, setSession,
+      (cursor, signal) => api<SessionTurnPage>(`/api/sessions/${encodeURIComponent(selected)}/turns?cursor=${encodeURIComponent(cursor)}`,
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) }),
+      error => onErrorRef.current(errorMessage(error))) : null;
+    const enqueueHost = (incoming: Session, initialRead = false) => coordinator?.accept(incoming, initialRead);
+    if (coordinator) { enqueueHostHistory.current = enqueueHost; hostCoordinator.current = coordinator; }
     const source = new EventSource(`/api/sessions/${selected}/events`);
     source.onopen = () => { if (alive) setConnected(true); };
     source.onerror = () => { if (alive) setConnected(false); };
@@ -211,7 +293,8 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         }
       } catch { onErrorRef.current('会话事件解析失败，请刷新页面重试。'); }
     };
-    return () => { alive = false; hostRequests.abort(); if (enqueueHostHistory.current === enqueueHost) enqueueHostHistory.current = null; source.close(); };
+    return () => { alive = false; coordinator?.close(); if (hostCoordinator.current === coordinator) hostCoordinator.current = null;
+      if (enqueueHostHistory.current === enqueueHost) enqueueHostHistory.current = null; source.close(); };
   }, [selected, enabled, native, nativeHistoryManaged, hostHistory]);
 
   // Open the conversation immediately through SSE, but defer native history
@@ -238,6 +321,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
+      if (hostHistory && hostCoordinator.current) return await hostCoordinator.current.loadOlder(beforeMerge);
       const page = await api<SessionTurnPage>(
         `/api/sessions/${encodeURIComponent(id)}/turns?cursor=${encodeURIComponent(cursor)}`);
       if (native) page.turns = page.turns.map(turn => turn.nativeTurnId ? { ...turn, id: turn.nativeTurnId } : turn);

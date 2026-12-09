@@ -371,7 +371,7 @@ export default function App() {
   const environmentPending = sandboxNotReady && (waking || resumingProject === project?.id || sandboxView?.state === 'processing' || !entry.error && entry.pending);
   const running = session?.status === 'running';
   const subagentSessionId = page === 'chat' && !watchMode && session?.id === selected
-    && session?.agentKind !== 'claude-code' && session?.threadId ? session.id : null;
+    && session?.threadId ? session.id : null;
   const subagentHistory = useSubagentConversations(subagentSessionId, running, !sandboxNotReady);
   // Native failed turns are execution history rather than user-visible chat.
   // `clientFailure` is injected below only for this browser page's failed POST.

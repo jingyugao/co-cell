@@ -514,7 +514,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'cursor')) throw failure(400, '请求格式无效');
       return nativeConversations(body.cursor);
     }
-    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|import))?$/.exec(url.pathname);
+    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|binding|import))?$/.exec(url.pathname);
     if (!match) throw failure(404, '未找到');
     const [, group, id, action] = match;
     ensureId(id);
@@ -551,9 +551,14 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       }
       return { verified: true };
     }
-    if (req.method === 'GET' && group === 'sessions' && !action) {
+    if (req.method === 'GET' && group === 'sessions' && (!action || action === 'binding')) {
       const state = sessions.get(id);
       if (!state) throw failure(404, '会话不存在');
+      if (action === 'binding') {
+        const threadId = state.threadId ?? null;
+        if (threadId !== null && (typeof threadId !== 'string' || !sessionIdPattern.test(threadId))) throw failure(409, '原生会话标识无效');
+        return { threadId };
+      }
       const etag = versions.get(id);
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
@@ -566,7 +571,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         return publicState(state);
       });
     }
-    if (req.method !== 'POST') throw failure(404, '未找到');
+    if (req.method !== 'POST' || action === 'binding') throw failure(404, '未找到');
     const body = await requestBody(req, group === 'sessions' && action === 'stop');
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure(400, '请求格式无效');
     if (local && group === 'sessions' && action === 'import') {

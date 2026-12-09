@@ -222,12 +222,13 @@ test('an idle Claude session can change its selected channel', async ({ page, ui
   await expect.poll(() => patch?.settings).toEqual({ model: 'claude-sonnet', modelEntryId: 'claude-a', claudeEffort: 'default' });
 });
 
-test('Claude Code session does not request Codex subagent history', async ({ page, ui }) => {
+test('Claude Code session requests Codex subagent history and shows a zero count for an empty result', async ({ page, ui }) => {
   await ui.complete('paused');
   ui.sessions.get('old-session').agentKind = 'claude-code';
   await page.goto('/sessions/old-session');
   await expect(page.getByText('历史任务内容', { exact: true })).toBeVisible();
-  expect(ui.count('GET', '/api/sessions/old-session/subagents')).toBe(0);
+  await expect(page.getByRole('button', { name: /^子代理\s*0$/ })).toBeVisible();
+  expect(ui.count('GET', '/api/sessions/old-session/subagents')).toBe(1);
 });
 
 for (const agentKind of ['codex', 'claude-code']) {

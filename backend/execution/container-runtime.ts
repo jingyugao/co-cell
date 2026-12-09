@@ -17,6 +17,7 @@ import type { AgentEvent } from '../../protocol/types.js';
 import type { CompactionContent, CompactionSelector, Session, SubagentConversation, Turn } from '../../protocol/types.js';
 import type { NativeSessionConnection } from '../../protocol/native-app-server.js';
 import { parseNativeCompaction, type NativeHistory } from './native-history.mjs';
+import { readCodexExecLinks } from './codex-exec-links.js';
 import { AppServerReader, type AppServerEndpoint } from './app-server-reader.js';
 import { INITIALIZE_PROJECT_FOLLOWUP, PROJECT_FOLLOWUP_FILE, projectFollowupDocument, type FollowupProject } from '../projects/followup.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
@@ -92,6 +93,8 @@ export interface SandboxRuntime {
   hasActiveThreads?(sandbox: SandboxState, signal?: AbortSignal): Promise<boolean>;
   history(session: Session, options?: { cursor?: string; limit?: number; signal?: AbortSignal }): Promise<NativeHistory>;
   subagents?(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]>;
+  /** Reads external Codex links for a Claude session whose threadId was resolved by the ACP host. */
+  externalSubagents?(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]>;
   delete(session: WorkspaceTarget): Promise<void>;
   rebuild(target: WorkspaceTarget, onSandbox: (value: SandboxState) => Promise<void>): Promise<void>;
   rebuildPersistent?(target: WorkspaceTarget, key: string, onSandbox: (value: SandboxState) => Promise<void>): Promise<void>;
@@ -781,6 +784,13 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     await this.reader.read(session.sandbox.id, client =>
       client.turnInterrupt({ threadId: session.threadId!, turnId: turn.nativeTurnId! }));
   }
+  async externalSubagents(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]> {
+    const { threadId, sandbox } = session;
+    if (session.agentKind !== 'claude-code' || !threadId || !sandbox) return [];
+    return this.reader.read(sandbox.id, client => readCodexExecLinks(client, session.settings.workingDirectory, threadId, signal),
+      signal).catch(error => { throw this.safeError(error); });
+  }
+
   async subagents(session: Session, signal?: AbortSignal): Promise<SubagentConversation[]> {
     if (!session.threadId) return [];
     if (!session.sandbox) return [];

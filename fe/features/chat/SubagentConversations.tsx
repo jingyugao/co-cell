@@ -21,15 +21,16 @@ export function useSubagentConversations(sessionId: string | null, running: bool
     let timer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     const refresh = async () => {
-      let retry = running;
+      let shouldPoll = running;
       try {
         const agents = await api<SubagentConversation[]>(`/api/sessions/${sessionId}/subagents`, { signal: controller.signal });
+        shouldPoll ||= agents.some(agent => agent.turns.some(turn => turn.status === 'running'));
         if (active) setHistory({ sessionId, data: { agents, loaded: true, error: false } });
       } catch {
-        retry = true;
+        shouldPoll = true;
         if (active) setHistory(current => ({ sessionId, data: { ...(current?.sessionId === sessionId ? current.data : initialHistory), error: true } }));
       }
-      if (active && retry) timer = setTimeout(() => { void refresh(); }, 5000);
+      if (active && shouldPoll) timer = setTimeout(() => { void refresh(); }, 5000);
     };
     void refresh();
     return () => { active = false; controller.abort(); if (timer) clearTimeout(timer); };

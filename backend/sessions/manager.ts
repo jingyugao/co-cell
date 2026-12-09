@@ -1490,13 +1490,22 @@ export class SessionManager {
 
   async subagents(id: string): Promise<SubagentConversation[]> {
     const session = await this.refreshSessionSandbox(await this.readMetadata(id));
-    if (this.registeredHostSession(session) || session.agentKind === 'claude-code' || !session.threadId) return [];
+    if (this.registeredHostSession(session) || !session.threadId) return [];
     if (session.settings.executionMode === 'sandbox') {
-      if (!session.sandbox) return [];
-      if (!this.sandbox?.subagents) return [];
+      const method = session.agentKind === 'claude-code' ? 'externalSubagents' : 'subagents';
+      const runtime = this.sandbox;
+      if (!session.sandbox || !runtime?.[method]) return [];
       const read = this.projects.beginRead(session.projectId);
       try {
-        const result = await this.sandbox.subagents(structuredClone(session), read.signal);
+        const target = structuredClone(session);
+        if (session.agentKind === 'claude-code') {
+          // startTurn reserves the CoCell session ID. The ACP host binds it to
+          // the native UUID recorded by the Codex hook when session/new succeeds.
+          const binding = await this.claude?.binding(session.sandbox.id, session.id, read.signal);
+          if (!binding?.threadId) return [];
+          target.threadId = binding.threadId;
+        }
+        const result = await runtime[method](target, read.signal);
         read.signal.throwIfAborted();
         return result;
       }
@@ -1509,6 +1518,7 @@ export class SessionManager {
       }
       finally { read.release(); }
     }
+    if (session.agentKind === 'claude-code') return [];
     return readSubagentConversations(session.threadId, process.env.CODEX_HOME || join(homedir(), '.codex'));
   }
 

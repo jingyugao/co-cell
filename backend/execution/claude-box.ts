@@ -9,6 +9,7 @@ export const CLAUDE_HOST_PORT = 4501;
 export const sandboxClaudeDefault = { model: 'Claude 默认', modelEntryId: 'claude-runtime-default' };
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
 interface Snapshot { threadId: string | null; turns: Turn[] }
+const bindingSchema = z.object({ threadId: z.guid().nullable() });
 export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
 
 export function claudeModelRequest(selected: ModelSelection) {
@@ -67,6 +68,17 @@ export class ClaudeBoxClient {
     const snapshot = await response.json();
     if (!Array.isArray(snapshot.turns)) throw new HttpError(502, 'Claude 会话快照无效');
     return { snapshot, etag: response.headers.get('etag') ?? undefined };
+  }
+
+  async binding(box: string, session: string, signal?: AbortSignal) {
+    const response = await this.request(box, '/sessions/' + encodeURIComponent(session) + '/binding', { signal });
+    const data = await response.json().catch(error => {
+      if (error instanceof SyntaxError) return undefined;
+      throw error;
+    });
+    const binding = bindingSchema.safeParse(data);
+    if (!binding.success) throw new HttpError(502, 'Claude 会话绑定无效');
+    return binding.data;
   }
 
   async verify(box: string, session: string) {

@@ -27,11 +27,20 @@ configuration values. Kubernetes access is opt-in through
 
 ## Architecture
 
+CoCell is the Agent orchestration and management layer. Cellbox is the
+deployment layer for Sandboxes and immutable Agent packages, with built-in
+Codex and Claude Code drivers. Business instructions, Skills, Plugins and Hooks
+are build-time extensions owned by CoCell, not Cellbox driver concerns.
+
 The Hono backend owns projects, sessions, persistent metadata, and HTTP/SSE
-routes. `packages/agentcore` connects to a persistent Codex App Server in a
-project Sandbox. The React frontend renders sessions, events, project files,
-and previews. Projects own Sandboxes; multiple sessions in one project share a
-workspace while keeping independent conversation threads.
+routes. `backend/agent-builder` turns Agentfile declarations and frozen sources
+into immutable Agent Releases; `backend/host-runtimes` handles actively
+registered Host Runtimes. `packages/agentcore` connects to a persistent Codex
+App Server in a project Sandbox, while the Claude ACP adapter preserves its own
+session semantics. The React frontend renders Agent configuration and builds,
+sessions, events, project files, and previews. Projects own Sandboxes; multiple
+sessions in one project share a workspace while keeping independent conversation
+threads.
 
 Keep route handling, business state, runtime integration, and UI concerns in
 their respective modules. Update the `protocol/` contract with any API change,

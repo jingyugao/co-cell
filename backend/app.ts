@@ -43,9 +43,12 @@ import { MAX_TOOL_PACKAGE_BASE64 } from './tools/packages.js';
 import type { FileFavoriteRepository } from './file-favorites/repository.js';
 import type { SkillCatalog } from './skills/catalog.js';
 import type { SkillImports } from './skills/imports.js';
+import type { AgentBuilder } from './agent-builder/service.js';
+import { installAgentBuilderRoutes } from './agent-builder/routes.js';
 import { installSkillRoutes, skillZipUploadBodyLimit, skillZipUploadPath } from './skills/routes.js';
 
-export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports) {
+export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
+  agentBuilder?: AgentBuilder) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
   app.all('/internal/hindsight/*', c => c.body(null, 403));
@@ -58,6 +61,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   });
   if (manager.sharedStateEnabled) app.use('/api/*', async (c, next) => {
     const pathname = new URL(c.req.url).pathname;
+    if (pathname.startsWith('/api/agent-builder/')) return next();
     // These project-scoped routes refresh their own project from durable state.
     // Session reads and controls also load their own durable record.
     const projectScoped = c.req.method === 'GET' && /^\/api\/projects\/[^/]+$/.test(pathname)
@@ -147,6 +151,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installImageRoutes(app, images);
   installSharedFilesRoutes(app, agents ? profileFiles(agents,'default') : sharedFiles);
   if (agents) installAgentRoutes(app,agents);
+  if (agentBuilder) installAgentBuilderRoutes(app, agentBuilder);
   if (skills) {
     // Keep the Agent usage scan and Skill deletion in the same lock as binding publication.
     if (agents) app.on('DELETE', '/api/skills/:id', async (_c, next) => agents.lockSkillBindings(next));

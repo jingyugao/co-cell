@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AgentProfile } from '../../../protocol/agent-profile-types';
 import type { AgentKind, ProjectSummary } from '../../../protocol/types';
 import { api, errorMessage } from '../../lib/api';
 import FileEditor, { type FileContent, type SharedFile } from './SharedFilesPage';
 import AgentHarnessFields, { harnessDraft, harnessInput, harnessLabels } from './AgentHarnessFields';
 import AgentSkills from './AgentSkills';
+import AgentBuilder from './AgentBuilder';
 
 const agentsPath = '/api/agents';
 const bindingNotice = 'Agent 已更新；项目重建 Sandbox 后生效';
@@ -25,17 +26,22 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [filesDirty, setFilesDirty] = useState(false);
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [builderDirty, setBuilderDirty] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
   const agent = agents.find(entry => entry.id === id);
   const formOpen = mode !== 'overview' && mode !== 'files';
-  const dirty = filesDirty || formOpen;
+  const dirty = filesDirty || formOpen || builderDirty;
 
-  async function refreshAgents(signal?: AbortSignal) {
+  const refreshAgents = useCallback(async (signal?: AbortSignal) => {
     const next = await api<AgentProfile[]>(agentsPath, { signal: signal ?? AbortSignal.timeout(20_000) });
     if (!signal?.aborted) setAgents(next);
-  }
+  }, []);
+  const releasePublished = useCallback(() => {
+    void refreshAgents().catch(reason => setError(errorMessage(reason)));
+  }, [refreshAgents]);
   useEffect(() => {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
@@ -45,7 +51,7 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, []);
+  }, [refreshAgents]);
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   useEffect(() => { scroll.current?.scrollTo({ top: 0 }); }, [mode, id]);
@@ -115,9 +121,11 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
       <div className="breadcrumbs"><span>系统管理</span><span>/</span><strong>Agent 管理</strong></div>
     </header>
     <div className="shared-files-scroll" ref={scroll}>
+      {builderOpen ? <AgentBuilder onBack={() => setBuilderOpen(false)} onDirtyChange={setBuilderDirty} onReleased={releasePublished} /> : <>
       <div className="shared-files-heading">
         <h1>Agent 管理</h1>
-        <button className="primary-button" disabled={busy || loading} onClick={() => open('create')}>新建 Agent</button>
+        <div className="agent-actions"><button className="secondary-button" disabled={busy || loading} onClick={() => { if (discard()) { setMode('overview'); setFilesDirty(false); setBuilderOpen(true); } }}>构建 Agent</button>
+        <button className="primary-button" disabled={busy || loading} onClick={() => open('create')}>新建 Agent</button></div>
       </div>
       {(error || notice) && <div className="agent-feedback">
         {error && <div className="shared-files-error" role="alert">
@@ -151,7 +159,11 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
             </div>
             <FileEditor key={id} profileId={id} initialPath={filePath} onDirtyChange={setFilesDirty}
               onSaved={refreshAgents} onSyncChange={setBusy} />
-          </> : <AgentOverview key={id} agent={agent} projects={projects} busy={busy} onEdit={open}
+          </> : agent.release ? <section className="agent-panel agent-config-form" aria-label="Agent Release">
+            <h2>{agent.name}</h2><p>{agent.description}</p><h3>Agent Release</h3>
+            <p>Digest <code>{agent.release.digest}</code></p><p>Harness <code>{agent.release.harnessRevision}</code></p>
+            <a href={`${agentPath(agent.id)}/release`} target="_blank" rel="noreferrer">查看 Release 清单</a>
+          </section> : <AgentOverview key={id} agent={agent} projects={projects} busy={busy} onEdit={open}
             onOpenFiles={path => { if (open('files')) setFilePath(path); }}>
             <AgentSkills agent={agent} busy={busy}
               onBind={skillId => changeBinding('POST', skillId)}
@@ -165,6 +177,7 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
           </AgentOverview>)}
         </div>
       </div>
+      </>}
     </div>
   </main>;
 }

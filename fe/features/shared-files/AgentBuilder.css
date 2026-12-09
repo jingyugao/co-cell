@@ -1,0 +1,21 @@
+.agent-builder { max-width: 1240px; margin: 0 auto; }
+.agent-builder-layout { display: grid; grid-template-columns: minmax(160px, 21%) minmax(0, 1fr); gap: 18px; align-items: start; }
+.agent-builder-drafts ul { list-style: none; margin: 12px 0 0; padding: 0; }
+.agent-builder-drafts li button { width: 100%; text-align: left; padding: 9px; border-radius: 6px; overflow-wrap: anywhere; }
+.agent-builder-drafts li button[aria-current=true] { background: #e8efde; font-weight: 600; }
+.agent-builder-form { max-width: none; gap: 18px; }
+.agent-builder-form fieldset { border: 1px solid #dfe5d5; border-radius: 8px; padding: 14px; }
+.agent-builder-form fieldset.agent-builder-editable { display: grid; min-width: 0; gap: 18px; margin: 0; padding: 0; border: 0; }
+.agent-builder-form legend { font-size: 14px; font-weight: 600; padding: 0 6px; }
+.agent-builder-engine { display: flex; flex-wrap: wrap; align-items: end; gap: 16px; margin: 8px 0; }
+.agent-builder-engine label:first-child, .agent-builder-form .agent-builder-check { display: flex; align-items: center; gap: 8px; }
+.agent-builder-steps, .agent-builder-files, .agent-builder-builds { display: grid; gap: 10px; }
+.agent-builder-step { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 2fr); gap: 10px; border: 1px solid #e4e9dc; border-radius: 8px; padding: 12px; background: #fafbf7; }
+.agent-builder-step .agent-actions { grid-column: 1 / -1; }
+.agent-builder-form textarea { min-width: 0; width: 100%; resize: vertical; padding: 10px; border: 1px solid #cbd3c1; border-radius: 6px; font: 13px/1.6 ui-monospace, monospace; color: inherit; background: white; }
+.agent-builder-form details summary { cursor: pointer; font-weight: 600; font-size: 14px; margin-bottom: 10px; }
+.agent-builder-builds article { border: 1px solid #e4e9dc; border-radius: 8px; padding: 12px; }
+.agent-builder-builds pre { padding: 12px; max-height: 250px; overflow: auto; background: #243026; color: #ecf2e9; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, monospace; }
+.agent-builder-release p { font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 900px) { .agent-builder-layout { grid-template-columns: 1fr; } .agent-builder-drafts ul { display: flex; flex-wrap: wrap; gap: 4px; } }
+@media (max-width: 600px) { .agent-builder-step { grid-template-columns: 1fr; } .agent-builder-step .agent-actions { grid-column: auto; } }

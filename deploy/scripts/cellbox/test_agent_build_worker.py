@@ -1,0 +1,316 @@
+import unittest
+from unittest.mock import patch
+from contextlib import ExitStack, contextmanager
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import tempfile
+import time
+import uuid
+
+import agent_build_worker as worker
+
+
+@contextmanager
+def build_fixture():
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
+        previous_umask = os.umask(0o022)  # Matches the worker CLI before it opens the queue.
+        resources.callback(os.umask, previous_umask)
+        root = Path(temp)
+        shared = root / 'shared'
+        versions = shared / 'harness/versions'
+        versions.mkdir(parents=True)
+        for directory in (shared, shared / 'harness', versions):
+            directory.chmod(0o755)
+        base = root / 'base'
+        (base / 'codex/bin').mkdir(parents=True)
+        (base / 'protected').mkdir()
+        for path in ('launch', 'protected/setup', 'codex/bin/codex'):
+            worker.release.script(base / path, 'exit 0')
+        (base / 'agent.yaml').write_text('{}')
+        bundle = root / 'base.tar.gz'
+        worker.release.pack_tree(base, bundle)
+        digest = worker.release.file_hash(bundle).hexdigest()
+        spool = root / 'spool'
+        job = spool / str(uuid.uuid4())
+        job.mkdir(parents=True)
+        directory = os.open(spool, os.O_RDONLY | os.O_DIRECTORY)
+        resources.callback(os.close, directory)
+        request = job / 'request.json'
+        pin = {'digest': 'sha256:' + hashlib.sha256(b'rules').hexdigest()}
+        steps = [{'kind': 'instructions', 'source': name, 'content': 'cnVsZXM=', 'pin': pin} for name in ('first', 'second')]
+        request.write_text(json.dumps({'base': 'base', 'baseDigest': digest, 'multiAgent': False, 'steps': steps}))
+        config = {'bases': {'base': {'bundle': str(bundle), 'sha256': digest}}, 'shared': str(shared)}
+        # Only host ownership and YAML execution are substituted. Packing, unpacking and queue I/O use real files.
+        if os.geteuid() != 0 or worker.in_initial_root_namespace():
+            resources.enter_context(patch.object(worker, 'require_protected_storage'))
+            resources.enter_context(patch.object(worker.release, 'prepare_protected_release'))
+        resources.enter_context(patch.object(worker, 'yaml_to_json', return_value={}))
+        yield job, directory, versions, config
+
+
+class AgentBuildWorkerTest(unittest.TestCase):
+    def test_source_identifiers_and_paths(self):
+        self.assertEqual(worker.plugin_id('demo@fixture'), ('demo', 'fixture'))
+        for value in ('../demo@fixture', 'demo@../../etc', 'demo@fixture;id',
+                      'constructor@fixture', 'demo@builtin', 'demo@claudeai-market',
+                      'demo@team-claude-official', 'demo@team-official-anthropic'):
+            with self.assertRaises(ValueError):
+                worker.plugin_id(value)
+        for value in ('../escape', '/absolute', 'a/../../b'):
+            with self.assertRaises(ValueError):
+                worker.relative_path(value)
+
+    def test_existing_plugin_catalog_and_conflicts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            plugin = root / 'plugins/fixture/group/old'
+            (plugin / '.claude-plugin').mkdir(parents=True)
+            (plugin / '.claude-plugin/plugin.json').write_text('{"name":"old"}')
+            with worker.open_directory(plugin) as fd:
+                digest = worker.plugin_tree(fd)
+            existing = {'id': 'old', 'marketplace': 'fixture', 'path': 'plugins/fixture/group/old',
+                        'digest': digest, 'enabled': True}
+            catalog, names, paths = worker.existing_plugins(root, [existing])
+            self.assertEqual(catalog, {'fixture': [{'name': 'old', 'source': './group/old'}]})
+            self.assertEqual(names, {'old'})
+            self.assertEqual(paths, {'plugins/fixture/group/old'})
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                worker.existing_plugins(root, [existing, existing])
+            with self.assertRaisesRegex(ValueError, 'overlapping'):
+                worker.existing_plugins(root, [existing, {**existing, 'id': 'nested',
+                    'path': 'plugins/fixture/group/old/nested'}])
+            bad = {**existing, 'digest': 'sha256:' + '0' * 64}
+            with self.assertRaisesRegex(ValueError, 'digest'):
+                worker.existing_plugins(root, [bad])
+
+    def test_plugin_offline_compatibility(self):
+        worker.validate_plugin({'name': 'demo'}, 'demo')
+        for manifest in ({'name': 'other'}, {'name': 'demo', 'dependencies': ['x@y']},
+                         {'name': 'demo', 'engines': {'claude-code': '>=2.0'}},
+                         {'name': 'demo', 'skills': '../outside'}, {'name': 'demo', 'skills': {}}):
+            with self.assertRaises(ValueError):
+                worker.validate_plugin(manifest, 'demo')
+
+    def test_input_digests_are_verified(self):
+        content = b'fixture'
+        digest = 'sha256:' + hashlib.sha256(content).hexdigest()
+        step = {'kind': 'instructions', 'source': 'AGENTS.md', 'content': base64.b64encode(content).decode(),
+                'pin': {'digest': digest}}
+        worker.verify_input_digest(step)
+        step['content'] = base64.b64encode(b'changed').decode()
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            worker.verify_input_digest(step)
+
+    def test_queue_waits_for_request_and_recovers_running(self):
+        with tempfile.TemporaryDirectory() as temp:
+            spool = Path(temp)
+            job = spool / str(uuid.uuid4())
+            job.mkdir()
+            directory = os.open(spool, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                worker.process_job(directory, job.name, {})
+                self.assertFalse((job / 'status.json').exists())
+                (job / 'status.json').write_text(json.dumps({'state': 'running', 'logs': []}))
+                (job / 'request.json').write_text('{}')
+                worker.process_job(directory, job.name, {'bases': {}})
+                self.assertEqual(json.loads((job / 'status.json').read_text())['state'], 'failed')
+            finally:
+                os.close(directory)
+
+    def test_no_follow_on_sandbox_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'link').symlink_to('/etc/passwd')
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(OSError):
+                    worker.read_regular_at(directory, 'link', 1024**2)
+            finally:
+                os.close(directory)
+
+    def test_remaining_deadline_limits_each_subprocess_and_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
+            root = Path(temp)
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            resources.callback(os.close, directory)
+            request = resources.enter_context((root / 'request.json').open('w+'))
+            now = time.time()
+            os.utime(request.fileno(), (now - 2680, now - 2680))
+            mono = resources.enter_context(patch.object(worker.time, 'monotonic', return_value=100.0))
+            wall = resources.enter_context(patch.object(worker.time, 'time', return_value=now))
+            budget = worker.BuildDeadline(directory, os.fstat(request.fileno()))
+            with patch.object(worker.subprocess, 'run') as run:
+                run.return_value.returncode = 0
+                mono.return_value = 115
+                wall.return_value = now - 3600
+                worker.sandbox(root, root, [], ['/test'], budget=budget)
+                self.assertAlmostEqual(run.call_args.kwargs['timeout'], 5, places=3)
+                mono.return_value = 121
+                with self.assertRaisesRegex(TimeoutError, 'deadline'):
+                    worker.sandbox(root, root, [], ['/test'], budget=budget)
+                self.assertEqual(run.call_count, 1)
+                wall.return_value = now + 21
+                restarted = worker.BuildDeadline(directory, os.fstat(request.fileno()))
+                with self.assertRaisesRegex(TimeoutError, 'deadline'):
+                    restarted.remaining()
+                wall.return_value = now - 2680
+                fresh = worker.BuildDeadline(directory, os.fstat(request.fileno()))
+                worker.sandbox(root, root, [], ['/test'], budget=fresh)
+                self.assertEqual(run.call_args.kwargs['timeout'], 180)
+
+    def test_overall_timer_interrupts_in_process_work(self):
+        with build_fixture() as (job, directory, versions, config):
+            def slow_pack(*args):
+                time.sleep(1)
+                self.fail('in-process packing outlived the total deadline')
+            with patch.object(worker, 'BUILD_SECONDS', 0.5), patch.object(worker.release, 'pack_tree', side_effect=slow_pack) as pack:
+                worker.process_job(directory, job.name, config)
+            pack.assert_called_once()
+            result = json.loads((job / 'status.json').read_text())
+            self.assertEqual(result['state'], 'failed')
+            self.assertIn('deadline', result['error'])
+            self.assertFalse(list(versions.iterdir()))
+
+    def test_restart_after_install_recovers_the_verified_tree_without_rebuilding(self):
+        with build_fixture() as (job, directory, versions, config):
+            write = worker.write_atomic
+            def lose_acknowledgement(fd, name, value):
+                if name == 'status.json' and value['state'] == 'succeeded':
+                    raise OSError('interrupted after rename')
+                write(fd, name, value)
+            with patch.object(worker, 'write_atomic', side_effect=lose_acknowledgement):
+                with self.assertRaisesRegex(OSError, 'interrupted after rename'):
+                    worker.process_job(directory, job.name, config)
+            receipt = json.loads((job / 'status.json').read_text())
+            self.assertEqual(receipt['state'], 'publishing')
+            self.assertEqual(receipt['publicationInode'], str((versions / receipt['harnessRevision']).stat().st_ino))
+            old = time.time() - 3600
+            os.utime(job / 'request.json', (old, old))
+            with patch.object(worker, 'build') as rebuild:
+                worker.process_job(directory, job.name, config)
+                worker.process_job(directory, job.name, config)
+                rebuild.assert_not_called()
+            self.assertEqual(json.loads((job / 'status.json').read_text()), dict(receipt, state='succeeded'))
+
+    def test_restart_before_rename_cannot_silently_publish_different_verified_inputs(self):
+        with build_fixture() as (job, directory, versions, config):
+            # The private candidate was lost. Rebuilding it now yields different contents.
+            (job / 'status.json').write_text(json.dumps({'state': 'publishing', 'logs': [], 'harnessRevision': 'f' * 64,
+                                                       'publicationInode': '123', 'pins': []}))
+            worker.process_job(directory, job.name, config)
+            result = json.loads((job / 'status.json').read_text())
+            self.assertEqual(result['state'], 'failed', result)
+            self.assertIn('verified', result['error'])
+            self.assertFalse(list(versions.iterdir()))
+
+    def test_restart_before_rename_can_rebuild_the_same_candidate(self):
+        with build_fixture() as (job, directory, versions, config):
+            write = worker.write_atomic
+            def interrupt_before_install(fd, name, value):
+                write(fd, name, value)
+                if name == 'status.json' and value['state'] == 'publishing':
+                    raise KeyboardInterrupt()
+            with patch.object(worker, 'write_atomic', side_effect=interrupt_before_install), self.assertRaises(KeyboardInterrupt):
+                worker.process_job(directory, job.name, config)
+            self.assertFalse(list(versions.iterdir()))
+            receipt = json.loads((job / 'status.json').read_text())
+            worker.process_job(directory, job.name, config)
+            result = json.loads((job / 'status.json').read_text())
+            self.assertEqual(result['state'], 'succeeded', result)
+            self.assertEqual(result['harnessRevision'], receipt['harnessRevision'])
+            self.assertEqual(result['pins'], receipt['pins'])
+
+    def test_expired_worker_yields_when_api_holds_the_cancellation_lock(self):
+        with build_fixture() as (job, directory, versions, config), (job / 'request.json').open('r+') as api:
+            old = time.time() - 3600
+            os.utime(api.fileno(), (old, old))
+            worker.fcntl.flock(api.fileno(), worker.fcntl.LOCK_EX)
+            def blocked(signum, frame):
+                self.fail('expired worker blocked the queue on the API lock')
+            previous = signal.signal(signal.SIGALRM, blocked)
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 1)
+                worker.process_job(directory, job.name, config)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+                worker.fcntl.flock(api.fileno(), worker.fcntl.LOCK_UN)
+            self.assertFalse((job / 'status.json').exists())
+            worker.process_job(directory, job.name, config)
+            self.assertEqual(json.loads((job / 'status.json').read_text())['state'], 'failed')
+            self.assertFalse(list(versions.iterdir()))
+
+    def test_concurrent_publication_verifies_the_actual_winning_directory(self):
+        with build_fixture() as (job, directory, versions, config):
+            write = worker.write_atomic
+            def another_directory_wins(fd, name, value):
+                write(fd, name, value)
+                if name == 'status.json' and value['state'] == 'publishing':
+                    winner = versions / value['harnessRevision']
+                    winner.mkdir()
+                    (winner / 'existing').write_text('fixture with different contents')
+            with patch.object(worker, 'write_atomic', side_effect=another_directory_wins):
+                worker.process_job(directory, job.name, config)
+            result = json.loads((job / 'status.json').read_text())
+            self.assertEqual(result['state'], 'failed')
+            self.assertIn('does not match its digest', result['error'])
+            self.assertEqual(len(list(versions.glob('*/existing'))), 1)
+
+    def test_cancellation_and_deadline_leave_no_published_or_partial_harness(self):
+        for stop_at in ('step cancellation', 'step timeout', 'verification timeout', 'verification cancellation'):
+            with self.subTest(stop_at=stop_at), build_fixture() as (job, directory, versions, config), ExitStack() as resources:
+                request = job / 'request.json'
+                clock = resources.enter_context(patch.object(worker.time, 'monotonic', return_value=100.0))
+                pack = worker.release.pack_tree
+                write = worker.write_atomic
+                def on_pack(source, target):
+                    pack(source, target)
+                    if target.name == 'verified.tar.gz':
+                        if stop_at == 'verification timeout':
+                            clock.return_value += 2701
+                        elif stop_at == 'verification cancellation':
+                            request.unlink()
+                def on_status(fd, name, value):
+                    write(fd, name, value)
+                    if name == 'status.json' and value['state'] == 'running' and value['logs'][-1:] == ['Added instructions first']:
+                        if stop_at == 'step cancellation':
+                            request.unlink()
+                        elif stop_at == 'step timeout':
+                            clock.return_value += 2701
+                resources.enter_context(patch.object(worker.release, 'pack_tree', side_effect=on_pack))
+                resources.enter_context(patch.object(worker, 'write_atomic', side_effect=on_status))
+                worker.process_job(directory, job.name, config)
+                result = json.loads((job / 'status.json').read_text())
+                self.assertEqual(result['state'], 'failed', result)
+                self.assertRegex(result['error'], 'deadline' if stop_at.endswith('timeout') else 'cancel')
+                if stop_at.startswith('step'):
+                    self.assertNotIn('Added instructions second', result['logs'])
+                self.assertFalse(list(versions.iterdir()))
+                self.assertFalse(list(versions.parent.glob('.publish-*')))
+
+    def test_skill_output_must_match_the_input_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / 'SKILL.md'
+            path.write_bytes(b'fixture')
+            files = [{'path': 'SKILL.md', 'content': base64.b64encode(b'fixture').decode(), 'executable': False}]
+            worker.verify_skill_output(root, files)
+            path.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                worker.verify_skill_output(root, files)
+            path.write_bytes(b'fixture')
+            (root / 'extra').write_bytes(b'extra')
+            with self.assertRaisesRegex(ValueError, 'unexpected'):
+                worker.verify_skill_output(root, files)
+            (root / 'extra').unlink()
+            path.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                worker.verify_skill_output(root, files)
+
+
+if __name__ == '__main__':
+    unittest.main()

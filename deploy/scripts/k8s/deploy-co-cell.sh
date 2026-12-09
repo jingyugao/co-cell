@@ -178,7 +178,12 @@ done
 echo "Building ${image} for linux/amd64 with the local Docker cache"
 docker build --platform linux/amd64 "${build_args[@]}" --file "$dockerfile" --tag "$image" .
 echo "Publishing ${image} to ${registry_endpoint}"
-docker push "$image"
+digest="$(docker push "$image" | awk -v tag="${image_tag}:" '$1 == tag && $2 == "digest:" {print $3}')"
+if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+  echo "Docker push did not confirm the published image digest" >&2
+  exit 1
+fi
+echo "Published ${image_repository}@${digest}"
 
 echo "Upgrading Helm release ${release} in ${namespace}"
 helm upgrade "$release" "$chart" \
@@ -193,10 +198,10 @@ helm upgrade "$release" "$chart" \
   "${hindsight_args[@]}" \
   --set-string "image.repository=${image_repository}" \
   --set-string "image.tag=${image_tag}" \
-  --set-string image.digest= \
+  --set-string "image.digest=${digest}" \
   --atomic \
   --wait \
   --timeout 5m
 
 kubectl --context "$kube_context" --namespace "$namespace" rollout status "deployment/${release}" --timeout=5m
-echo "Deployed ${image}"
+echo "Deployed ${image_repository}@${digest}"

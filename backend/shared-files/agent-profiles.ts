@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
 import type { AgentHarnesses, AgentHarnessInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
@@ -11,6 +12,8 @@ import { maxBytes, maxFiles, skillName, type AssetFile } from './github-skill.js
 import { skillDescription, type SkillCatalog } from '../skills/catalog.js';
 import { HttpError } from '../../util/errors.js';
 import { anthropicBaseUrl } from '../models/service.js';
+import { requireHarnessRelease } from './harness.js';
+import type { AgentReleaseManifest } from '../../protocol/agent-builder.js';
 
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
 const exists = async (path: string) =>
@@ -22,8 +25,14 @@ const exists = async (path: string) =>
     },
   );
 const digest = (b: Buffer | string) => createHash('sha256').update(b).digest('hex');
+function releaseId(revision: string) {
+  const variant = (8 | (parseInt(revision[16], 16) & 3)).toString(16);
+  return [revision.slice(0, 8), revision.slice(8, 12), '8' + revision.slice(13, 16),
+    variant + revision.slice(17, 20), revision.slice(20, 32)].join('-');
+}
 const validId = /^(?:default|[a-f0-9-]{36})$/;
 const disabledSkillMarker = 'cocell-skill-disabled';
+const deploymentManifest = new URL('../../deploy/box-wrap/agent.yaml', import.meta.url);
 type SkillBinding = { skillId: string; revision: string };
 type AgentRecord = Omit<AgentProfile, 'coCellSkillEnabled' | 'harnesses' | 'skills'> & { skillBindings: SkillBinding[] };
 type AgentDraft = AgentRecord & Pick<AgentProfile, 'coCellSkillEnabled'>;
@@ -69,6 +78,7 @@ export class AgentProfiles {
     private publish?: (revision: string, files: AssetFile[]) => Promise<void>,
     private credentials?: AgentHarnessCredentials,
     private skills?: Pick<SkillCatalog, 'get' | 'snapshot' | 'registerPackage'>,
+    private records?: string,
   ) {
     this.root = join(shared, 'agents');
   }
@@ -84,6 +94,12 @@ export class AgentProfiles {
     return join(this.root, 'profiles', id + '.json');
   }
   private async readRecord(id: string): Promise<AgentRecord> {
+    const sealed = await this.sealedRecord(id);
+    if (sealed) {
+      const { name, description, harnessRevision } = sealed.manifest;
+      return { id, name, description, revision: sealed.revision, release: { digest: 'sha256:' + sealed.revision, harnessRevision },
+        remoteSkills: [], skillBindings: [] };
+    }
     let profile: AgentRecord;
     try {
       profile = JSON.parse(await readFile(this.record(id), 'utf8'));
@@ -95,7 +111,66 @@ export class AgentProfiles {
   }
   private async draft(id: string): Promise<AgentDraft> {
     const profile = await this.readRecord(id);
-    return { ...profile, coCellSkillEnabled: await this.coCellSkillEnabled(profile.revision) };
+    return { ...profile, coCellSkillEnabled: !(await exists(join(this.profileAssets(profile), disabledSkillMarker))) };
+  }
+  private profileAssets(profile: Pick<AgentProfile, 'revision' | 'release'>) {
+    if (!profile.release) return this.assets(profile.revision);
+    if (!/^[a-f0-9]{64}$/.test(profile.release.harnessRevision)) throw new Error('Invalid Harness revision');
+    return join(this.shared, 'harness/versions', profile.release.harnessRevision, 'assets');
+  }
+  private async sealedRecord(id: string) {
+    if (!this.records || id === 'default') return;
+    if (!validId.test(id)) throw new HttpError(404, 'Agent 不存在');
+    const bytes = await readFile(join(this.records, id, 'release.json'), 'utf8').catch(error => {
+      if (!missing(error)) throw error;
+    });
+    if (bytes === undefined) return;
+    const revision = digest(bytes);
+    const manifest = JSON.parse(bytes) as AgentReleaseManifest;
+    if (releaseId(revision) !== id || !/^[a-f0-9]{64}$/.test(manifest.harnessRevision))
+      throw new Error('受保护的 Agent Release 与内容 ID 不符');
+    return { bytes, revision, manifest };
+  }
+  async hasSealedRelease(revision?: string) {
+    if (!this.records) return false;
+    return Boolean(revision && (await this.sealedRecord(releaseId(revision)))?.revision === revision);
+  }
+  async releaseManifest(id: string) {
+    const sealed = await this.sealedRecord(id);
+    if (sealed) return sealed.bytes;
+    const { release, revision } = await this.readRecord(id);
+    if (!release) throw new HttpError(404, '此 Agent 没有构建 Release');
+    const manifest = await readFile(join(dirname(this.assets(revision)), 'release.json'), 'utf8');
+    if ('sha256:' + digest(manifest) !== release.digest) throw new HttpError(409, 'Release 清单与已发布的摘要不符');
+    return manifest;
+  }
+  async hasPublishedHarness(revision: string, inode: string, jobId: string, releaseDigest?: string) {
+    if (!/^[0-9a-f]{64}$/.test(revision)) throw new Error('Invalid Harness revision');
+    try {
+      if (this.records) {
+        const receipt = JSON.parse(await readFile(join(this.records, '.receipts', jobId), 'utf8'));
+        if (!releaseDigest || receipt.harnessRevision !== revision || receipt.publicationInode !== inode || receipt.releaseDigest !== releaseDigest)
+          return false;
+      }
+      const entry = await lstat(join(this.shared, 'harness', 'versions', revision), { bigint: true });
+      return entry.isDirectory() && String(entry.ino) === inode;
+    }
+    catch (error) { if (missing(error)) return false; throw error; }
+  }
+  /** Publish an independently selectable version, after the trusted worker has installed its Harness. */
+  async publishRelease(name: string, description: string, runtime: StoredAgentHarnesses,
+    contents: Omit<AgentReleaseManifest, 'format' | 'name' | 'description' | 'runtimeDigest'>): Promise<AgentProfile> {
+    const harnessRevision = await requireHarnessRelease(this.shared, contents.harnessRevision, true);
+    const releaseRoot = join(this.shared, 'harness', 'versions', harnessRevision);
+    for (const path of ['agent.yaml', 'assets/AGENTS.md']) {
+      if (!(await lstat(join(releaseRoot, path))).isFile()) throw new HttpError(409, 'Agent Release 缺少配置文件');
+    }
+    const manifest: AgentReleaseManifest = { format: 1, name, description, ...contents, runtimeDigest: digest(JSON.stringify(runtime)) };
+    const revision = digest(JSON.stringify(manifest));
+    // Keep project storage compatible with the existing CHAR(36) Agent identifier.
+    const id = releaseId(revision);
+    if (!await this.hasSealedRelease(revision)) throw new HttpError(409, '发布者未确认固定的 Agent Release');
+    return this.get(id);
   }
   private skillCatalog() {
     if (!this.skills) throw new HttpError(503, 'Skill 库尚未初始化');
@@ -130,6 +205,13 @@ export class AgentProfiles {
     return readRuntime(join(dirname(this.assets(revision)), 'runtime.json'));
   }
   async runtime(revision: string): Promise<StoredAgentHarnesses | undefined> {
+    if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error('Invalid Agent revision');
+    const sealed = await this.sealedRecord(releaseId(revision));
+    if (sealed) {
+      const bytes = await readFile(join(this.records!, releaseId(revision), 'runtime.json'));
+      if (sealed.revision !== revision || digest(bytes) !== sealed.manifest.runtimeDigest) throw new Error('Agent Release 运行配置摘要不符');
+      return JSON.parse(bytes.toString('utf8')) as StoredAgentHarnesses;
+    }
     if (!await exists(this.assets(revision))) throw new HttpError(409, 'Agent revision 文件缺失');
     const runtime = await this.ownRuntime(revision);
     const claude = runtime?.harnesses['claude-code'];
@@ -179,7 +261,9 @@ export class AgentProfiles {
   }
   private async profileIds() {
     const names = await readdir(join(this.root, 'profiles'));
-    return names.filter(name => name.endsWith('.json') && validId.test(name.slice(0, -5))).sort().map(name => name.slice(0, -5));
+    const ids = names.filter(name => name.endsWith('.json') && validId.test(name.slice(0, -5))).map(name => name.slice(0, -5));
+    if (this.records) ids.push(...(await readdir(this.records)).filter(id => validId.test(id)));
+    return [...new Set(ids)].sort();
   }
   async list(): Promise<AgentProfile[]> {
     return Promise.all((await this.profileIds()).map(id => this.get(id)));
@@ -212,7 +296,13 @@ export class AgentProfiles {
           for (const name of ['AGENTS.md', 'docs', 'skills']) {
             const source =
               bundled && (await exists(join(bundled, name))) ? join(bundled, name) : join(this.shared, name);
-            if (await exists(source)) await cp(source, join(assets, name), { recursive: true });
+            if (await exists(source)) {
+              // Legacy skills share their root with the catalog's metadata directories.
+              const catalogDirs = source === join(this.shared, 'skills')
+                ? ['profiles', 'versions', 'imports'].map(dir => join(source, dir)) : [];
+              await cp(source, join(assets, name), { recursive: true,
+                filter: path => !catalogDirs.includes(path) || exists(join(path, 'SKILL.md')) });
+            }
           }
         },
       );
@@ -224,6 +314,7 @@ export class AgentProfiles {
   private registerLegacySkills(id: string, catalog: Pick<SkillCatalog, 'registerPackage'>) {
     return this.lock(id, async () => {
       const profile = await this.draft(id);
+      if (profile.release) return;
       if (profile.skillBindings.length) return;
       const directory = join(this.assets(profile.revision), 'skills');
       const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
@@ -251,6 +342,7 @@ export class AgentProfiles {
   create(name: string, description: string, source?: string, coCellSkillEnabled?: boolean, harnesses?: AgentHarnesses<AgentHarnessInput>) {
     return this.lock('create', async () => {
       const previous = source ? await this.draft(source) : undefined;
+      if (previous?.release) throw new HttpError(409, '请在构建器中编辑草稿并生成新 Release');
       const runtime = harnesses && this.configureHarnesses(harnesses);
       const profile: AgentDraft = {
         id: randomUUID(), name, description,
@@ -262,8 +354,8 @@ export class AgentProfiles {
       return this.save(profile, async () => {}, runtime, { addedBindings: profile.skillBindings });
     });
   }
-  files(profile: Pick<AgentProfile, 'revision'>) {
-    return new SharedFiles(this.assets(profile.revision), true);
+  files(profile: Pick<AgentProfile, 'revision' | 'release'>) {
+    return new SharedFiles(this.profileAssets(profile), true);
   }
   edit(id: string, action: Mutation) {
     return this.lock(id, async () => {
@@ -355,6 +447,7 @@ export class AgentProfiles {
   }
   private async save(profile: AgentDraft, action: Mutation, runtime?: StoredAgentHarnesses,
     { rebuildSkills = profile.skillBindings.length > 0, addedBindings = [] }: { rebuildSkills?: boolean; addedBindings?: SkillBinding[] } = {}) {
+    if (profile.release) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
     const temp = await mkdtemp(join(this.root, '.edit-')),
       assets = join(temp, 'assets');
     try {
@@ -365,6 +458,10 @@ export class AgentProfiles {
         await cp(previous, assets, { recursive: true, filter: path => !rebuildSkills || path !== previousSkills });
       }
       await action(assets);
+      const agentYaml = join(assets, 'agent.yaml');
+      // Replace the staged entry so user-supplied links and mode bits cannot affect the release.
+      await rm(agentYaml, { recursive: true, force: true });
+      await writeFile(agentYaml, stringifyYaml(parseYaml(await readFile(deploymentManifest, 'utf8'))), { flag: 'wx', mode: 0o644 });
       const skillBindings = [...profile.skillBindings].sort(compareBindings);
       const skills = await this.composeSkills(assets, skillBindings);
       for (const name of ['docs', 'skills']) await mkdir(join(assets, name), { recursive: true });

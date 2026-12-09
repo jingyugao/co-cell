@@ -77,13 +77,21 @@
 
 估算费用与实际账单分别标注。具体计费规则、共享资源分摊及是否提供收费结算，在后续产品设计中明确。
 
-## CoCell 与 Codex 的分工
+## CoCell、Cellbox 与 Agent 的分工
 
-CoCell 是建立在 Agent 执行能力之上的项目应用与工作流。当前使用 Codex App Server 执行 Agent 任务。
+CoCell 是 **Agent 编排与管理平台**，Cellbox 是 **通用 Agent 部署平台**，Codex 和 Claude Code 是 Cellbox 内置的两类原生 Agent 驱动。
 
-在这个分工中，Agent 负责分析需求、阅读代码、执行命令和生成成果；CoCell 负责项目归属、工作流安排、环境管理、报告记录和费用归集。
+| 层 | 主要职责 |
+| --- | --- |
+| Cellbox | Sandbox、卷、不可变运行时包、`agent.yaml` 部署契约、原生配置物化，以及 Codex / Claude Code 的部署和进程启动 |
+| CoCell | Agentfile 与 Profile、Agent 构建和 Release、模型与来源配置、项目与 Session、任务编排、父子委派、历史和 UI |
+| 扩展内容 | Skill、Plugin、AGENTS.md、业务 Hook 和 Marketplace 配置，由 CoCell 在构建阶段注入，不进入 Cellbox 驱动层 |
+
+Cellbox 不管理业务任务、对话、Skill 或项目语义；CoCell 不重新实现 Codex / Claude 的原生多 Agent 工具。新增业务 Skill 或 Plugin 应当只增加构建声明，不需要修改 Cellbox 驱动。
 
 例如，Agent 可以根据指令生成一份周报；CoCell 负责收集项目记录、按周期发起生成、关联成果与费用，并保存每一期报告。项目结束后，CoCell 继续管理归档、备份和账目，直到需要重新启用。
+
+统一 Agent 构建、多 Binding 和热替换能力仍在持续演进；当前交付状态以实际实现和测试记录为准。
 
 ## 一个项目如何使用 CoCell
 

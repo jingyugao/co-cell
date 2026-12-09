@@ -27,6 +27,8 @@ export interface AgentProfile {
   skills: AgentSkill[];
   coCellSkillEnabled: boolean;
   harnesses?: AgentHarnesses<AgentHarnessConfig>;
+  /** Built releases are immutable project choices. */
+  release?: { digest: string; harnessRevision: string };
 }
 export interface AgentHarnessConfig {
   endpoint: string;

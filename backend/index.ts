@@ -2,6 +2,7 @@ import { ProjectDefects } from './projects/defects.js';
 import { readMeegleDefects } from './projects/meegle-defects.js';
 import { HttpError } from '../util/errors.js';
 import { AgentProfiles } from './shared-files/agent-profiles.js';
+import { AgentBuilder } from './agent-builder/service.js';
 import { AgentRuntime } from './shared-files/agent-runtime.js';
 import { agentOssPublisher } from './shared-files/agent-oss.js';
 import { ClaudeBoxClient } from './execution/claude-box.js';
@@ -129,8 +130,16 @@ const publish = () => publishSharedDirectory(sharedDataRoot, resolve('data'),
 if (coordinator) await coordinator.run('cocell-shared-startup-config', publish);
 else await publish();
 const agentCredentials = new AgentHarnessCredentials(secretCrypto);
-const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills);
+if (process.env.COCELL_AGENT_BUILD_SPOOL && !process.env.COCELL_AGENT_RELEASE_RECORDS)
+  throw new Error('Agent Builder requires the read-only Publisher records mount');
+const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills, process.env.COCELL_AGENT_RELEASE_RECORDS);
 await agents.init();
+const agentOss = skillImportOssConfig();
+const agentBuilder = new AgentBuilder(agents, {
+  catalog: skills, oss: agentOss && { ...agentOss, prefix: process.env.COCELL_AGENT_BUILD_OSS_PREFIX },
+  gitlabOrigin: process.env.COCELL_AGENT_BUILD_GITLAB_ORIGIN,
+}, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator);
+await agentBuilder.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);
   if (!project || project.removedAt) throw new HttpError(404,'项目不存在');
@@ -296,7 +305,8 @@ const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
   inventory, new SharedFiles(sharedDataRoot, true, coordinator), notifications,
   { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, apiResources, agents, projectDefects, agentModels,
-  skills, skillImports);
+  skills, skillImports, agentBuilder);
+agentBuilder.start(error => { void runtimeLog.write({ event: 'agent.build_worker_error', error }); });
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);
 else { const { createServer: createViteServer } = await import('vite'); vite = await createViteServer({ server: { middlewareMode: true, ws:false, hmr:false }, appType: 'spa' }); }
@@ -355,6 +365,7 @@ const archiveInterval = setInterval(() => { void manager.scheduledArchive().catc
 archiveInterval.unref();
 async function shutdown() { if (shuttingDown) return; shuttingDown = true; server.close(); await nativeRelay.close(); await previewProxy?.close(); await reports.close(); await knowledge.close(); await memory.close(); await manager.close(); await cellboxRuntime.close();
   clearInterval(archiveInterval);
+  await agentBuilder.close();
   if (taskCoordinator !== coordinator) await taskCoordinator.close();
   await coordinator?.close();
   await runtimeLog.write({ event: 'service.stopped' }); await runtimeLog.flush(); await vite?.close(); server.closeAllConnections(); await shutdownTracing?.(); }

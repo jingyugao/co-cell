@@ -189,8 +189,10 @@ export class CellboxRuntimeIntegration {
         const box = await provider.client.getBox(boxId);
         if (!sharedDataRoot || !box.capabilities.workloadReleases) throw new HttpError(422, '此 Box 未配置挂载的 Harness');
         if (box.phase !== 'running') throw new HttpError(409, 'Sandbox 未运行');
-        if (await agentRuntime?.hasInstalledRuntime(boxId))
-            requested = await requireHarnessRelease(sharedDataRoot, requested, true);
+        const selection = await agentRuntime?.upgradeSelection(boxId, requested);
+        requested = selection?.revision ?? requested ?? box.harnessRevision;
+        if (box.harnessRevision && requested !== box.harnessRevision) throw new HttpError(409, '镜像模板已固定其他 Harness');
+        if (selection?.modelRuntime) requested = await requireHarnessRelease(sharedDataRoot, requested, true);
         const revision = await selectHarness(sharedDataRoot, boxId, requested);
         await provider.client.updateWorkload(boxId, revision);
         return revision;

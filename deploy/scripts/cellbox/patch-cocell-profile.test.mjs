@@ -44,5 +44,14 @@ test('CoCell profile mounts the Guest and admits only Harness entrypoints for so
     assert.deepEqual(profile.guest.tools.map(tool => tool.id), ['cocell_archive_restore', 'cocell_tool']);
     assert.equal(profile.guest.env.CELLBOX_RELEASE_TOOLS, 'cocell_tool,cocell_archive_restore');
     assert.deepEqual(update({ api: { ...values.api, config: patched.api.config } }), {}, 'An identical profile must not trigger another rollout');
+    const layout = publisherHostPath => JSON.stringify({ sharedDirectory: { enabled: true,
+      hostPath: '/operator/shared', nodeName: 'test-node', publisherHostPath } });
+    await writeFile(mounts, layout('/operator/published'));
+    const split = update(values);
+    assert.equal(split.api.config.profiles[0].harnessHostPath, '/operator/published/harness');
+    await writeFile(mounts, layout(''));
+    assert.equal(update({ api: { ...values.api, config: split.api.config } }).api.config.profiles[0].harnessHostPath, undefined);
+    await writeFile(mounts, layout('/operator/shared/published'));
+    assert.throws(() => update(values), /publisherHostPath/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

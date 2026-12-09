@@ -247,6 +247,8 @@ export interface ArchiveVersionSummary {
   label: string;
 }
 
+export type AgentInstallationSummary = { agentId: string; revision: string };
+
 /** Project Sandbox mutation requests wait for durable completion. Creation returns
  * 201, other operations return 200 with a terminal result, or a request error.
  * Running operations may still be observed through read-only queries after a disconnect. */

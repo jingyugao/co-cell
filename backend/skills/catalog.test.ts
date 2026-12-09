@@ -234,6 +234,9 @@ test('reads only release-owned built-ins and rejects their mutations and custom 
   await release('2'.repeat(64), '# New built-in\n');
   assert.equal((await catalog.get(builtin)).revision, '2'.repeat(64));
   assert.equal((await catalog.read(builtin, 'SKILL.md', revision)).content, content);
+  const pinned = await catalog.snapshotForBuild(builtin, revision);
+  assert.deepEqual(pinned.source, { kind: 'builtin' });
+  assert.equal(pinned.files.find(file => file.path === 'SKILL.md')?.bytes.toString(), content);
 });
 
 test('serves the Skill API and checks injected usage before removing a custom Skill', async t => {

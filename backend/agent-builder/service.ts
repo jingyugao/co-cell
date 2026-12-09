@@ -1,0 +1,312 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { constants } from 'node:fs';
+import { mkdir, open, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { z } from 'zod';
+import type { AgentBuild, AgentBuildDraft, AgentBuilderOptions, AgentDraftInput } from '../../protocol/agent-builder.js';
+import { parseAgentfile } from '../../util/agentfile.js';
+import { HttpError, redactCredentials } from '../../util/errors.js';
+import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
+import { harnessKinds, harnessModels, type StoredAgentHarnesses } from '../shared-files/agent-harnesses.js';
+import type { AgentProfiles } from '../shared-files/agent-profiles.js';
+import { resolveBuildSteps, type BuildSourceOptions, type PreparedStep } from './sources.js';
+
+const model = z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/);
+const modelSelection = z.object({ codex: model.optional(), 'claude-code': model.optional() }).strict();
+export const draftInput = z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().max(500),
+  agentfile: z.string().max(64 * 1024), models: modelSelection, multiAgent: z.boolean(),
+  files: z.record(z.string().min(1).max(256), z.string()).refine(files => Object.keys(files).length <= 32 &&
+    Object.values(files).reduce((size, value) => size + Buffer.byteLength(value), 0) <= 1024 * 1024, '指令文件总量限制为 1 MiB') }).strict();
+const uuid = z.uuid();
+const revision = z.string().regex(/^[0-9a-f]{64}$/);
+const pin = z.object({ kind: z.enum(['plugin', 'instructions', 'skill']), source: z.string().min(1).max(2048),
+  digest: z.string().regex(/^sha256:[0-9a-f]{64}$/), version: z.string().max(256).optional() });
+const workerInfo = z.object({ seenAt: z.iso.datetime({ offset: true }),
+  bases: z.array(z.object({ name: z.string().max(128), digest: revision })).max(256), marketplaces: z.array(z.string().max(64)).max(256) });
+const workerStatus = z.object({ state: z.enum(['running', 'publishing', 'failed', 'succeeded']), logs: z.array(z.string().max(4096)).max(1024),
+  harnessRevision: revision.optional(), releaseDigest: revision.optional(), publicationInode: z.string().regex(/^\d{1,20}$/).optional(),
+  pins: z.array(pin).max(64).optional(), error: z.string().max(4096).optional() });
+const heartbeatWindow = 15 * 60_000;
+const jobTimeout = 45 * 60_000;
+const timeoutError = '隔离构建超时（45 分钟），请检查 worker 日志';
+const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+async function read<T>(path: string): Promise<T | undefined> {
+  try { return JSON.parse(await readFile(path, 'utf8')) as T; }
+  catch (error) { if (!missing(error)) throw error; }
+}
+async function save(path: string, value: unknown) {
+  const temp = path + '.' + randomUUID();
+  try {
+    await writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+    await rename(temp, path);
+  } finally { await rm(temp, { force: true }); }
+}
+// Linux flock locks the inherited open file description. Closing the Node handle releases it even on process death.
+async function tryPublicationLock(fd: number) {
+  const child = spawn('/usr/bin/flock', ['-n', '-E', '75', '3'], {
+    stdio: ['ignore', 'ignore', 'ignore', fd], timeout: 3000, killSignal: 'SIGKILL',
+  });
+  const [code] = await once(child, 'exit');
+  if (code === 75) return false;
+  if (code !== 0) throw new Error('无法检查隔离构建发布锁');
+  return true;
+}
+const files = async (dir: string) => (await readdir(dir)).filter(name => name.endsWith('.json') && uuid.safeParse(name.slice(0, -5)).success);
+const failure = (e: unknown) => redactCredentials(e instanceof Error ? e.message : '构建失败').slice(0, 2048);
+interface Job {
+  build: AgentBuild; draft: AgentBuildDraft; base: string; baseDigest: string; runtime: StoredAgentHarnesses;
+  prepared?: boolean;
+}
+
+/** The API freezes inputs and publishes profile metadata. Only the independent worker can publish a Harness. */
+export class AgentBuilder {
+  private root: string;
+  private timer?: ReturnType<typeof setInterval>;
+  private active?: Promise<void>;
+  constructor(private profiles: AgentProfiles, private sources: BuildSourceOptions, private spool?: string,
+    private coordinator: SharedCoordinator = new MemoryCoordinator()) {
+    this.root = join(profiles.root, 'builder');
+  }
+  async init() {
+    for (const dir of ['drafts', 'pending', 'finished', 'history']) await mkdir(join(this.root, dir), { recursive: true, mode: 0o700 });
+  }
+  start(onError: (error: unknown) => void) {
+    if (!this.spool || this.timer) return;
+    const tick = () => { void this.reconcile().catch(onError); };
+    this.timer = setInterval(tick, 1500);
+    this.timer.unref();
+    tick();
+  }
+  async close() { clearInterval(this.timer); await this.active; }
+  private path(dir: string, id: string) { return join(this.root, dir, uuid.parse(id) + '.json'); }
+  async options(): Promise<AgentBuilderOptions> {
+    const info = this.spool && await read(join(this.spool, 'worker.json'));
+    const worker = info ? workerInfo.parse(info) : undefined;
+    const runtime = await this.profiles.profileRuntime('default');
+    const models: AgentBuilderOptions['models'] = {};
+    for (const kind of harnessKinds) {
+      const entry = runtime?.harnesses[kind];
+      if (entry) models[kind] = harnessModels(entry);
+    }
+    return { models, bases: worker?.bases ?? [], marketplaces: worker?.marketplaces ?? [],
+      configured: Boolean(worker && Math.abs(Date.now() - Date.parse(worker.seenAt)) < heartbeatWindow) };
+  }
+  private async draft(id: string) {
+    const draft = await read<AgentBuildDraft>(this.path('drafts', id));
+    if (!draft) throw new HttpError(404, 'Agent 草稿不存在');
+    return draft;
+  }
+  async drafts() {
+    return Promise.all((await files(join(this.root, 'drafts'))).map(name => this.draft(name.slice(0, -5))));
+  }
+  private async checkVersion(id: string, version?: string) {
+    const draft = await this.draft(id);
+    if (draft.version !== version) throw new HttpError(409, '草稿已修改，请刷新后重试');
+    return draft;
+  }
+  async save(input: AgentDraftInput, existing?: string, expected?: string) {
+    const fields = draftInput.parse(input);
+    const id = existing ?? randomUUID();
+    return this.coordinator.run('builder-draft:' + uuid.parse(id), async () => {
+      if (existing) await this.checkVersion(id, expected);
+      const draft: AgentBuildDraft = { ...fields, id, version: randomUUID() };
+      await save(this.path('drafts', id), draft);
+      return draft;
+    });
+  }
+  async build(draftId: string, version: string, requestId?: string): Promise<AgentBuild> {
+    const id = uuid.parse(requestId ?? randomUUID());
+    return this.coordinator.run('builder-submit:' + id, async () => {
+      const existing = await this.findBuild(id);
+      if (existing) {
+        if (existing.draftId !== draftId || existing.draftVersion !== version) throw new HttpError(409, '该构建请求 ID 已用于其他草稿版本');
+        return existing;
+      }
+      return this.enqueue(id, draftId, version);
+    });
+  }
+  private async enqueue(id: string, draftId: string, version: string): Promise<AgentBuild> {
+    const draft = await this.checkVersion(draftId, version);
+    let spec: ReturnType<typeof parseAgentfile>;
+    try { spec = parseAgentfile(draft.agentfile); } catch (error) { throw new HttpError(422, failure(error)); }
+    const options = await this.options();
+    if (!options.configured) throw new HttpError(503, '隔离构建 worker 未连接');
+    const base = options.bases.find(b => b.name === spec.base);
+    if (!base) throw new HttpError(422, '基础 Harness 尚未登记');
+    for (const step of spec.steps) {
+      if (step.kind === 'plugin' && (!draft.models['claude-code'] || !options.marketplaces.includes(step.source.split('@')[1])))
+        throw new HttpError(422, '插件需要已启用的 Claude Code 和已登记的 Marketplace');
+    }
+    if (!Object.keys(draft.models).length || (draft.multiAgent && !draft.models.codex)) throw new HttpError(422, '至少启用一个引擎，多 Agent 需要 Codex');
+    const channels = await this.profiles.profileRuntime('default');
+    const runtime: StoredAgentHarnesses = { harnesses: {} };
+    for (const kind of harnessKinds) {
+      const selected = draft.models[kind];
+      if (!selected) continue;
+      const channel = channels?.harnesses[kind];
+      if (!channel || !harnessModels(channel).includes(selected)) throw new HttpError(422, '所选模型不在当前 Agent 通道中');
+      runtime.harnesses[kind] = { ...channel, model: selected, models: [selected] };
+    }
+    const build: AgentBuild = { id, draftId, draftVersion: version, createdAt: new Date().toISOString(), status: 'queued', logs: ['已固定草稿、基础 Harness 和模型配置'] };
+    const job: Job = { build, draft, base: base.name, baseDigest: base.digest, runtime };
+    const history = join(this.root, 'history', draftId);
+    await mkdir(history, { recursive: true, mode: 0o700 });
+    await writeFile(join(history, id + '.json'), '{}', { mode: 0o600 });
+    await save(this.path('pending', build.id), job);
+    return build;
+  }
+  private async findBuild(id: string) {
+    const result = await read<AgentBuild>(this.path('finished', id));
+    if (result) return result;
+    const job = await read<Job>(this.path('pending', id));
+    if (job) return job.build;
+    return read<AgentBuild>(this.path('finished', id));
+  }
+  async getBuild(id: string): Promise<AgentBuild> {
+    const build = await this.findBuild(id);
+    if (!build) throw new HttpError(404, 'Agent 构建不存在');
+    return build;
+  }
+  async builds(draftId: string) {
+    await this.draft(draftId);
+    const names = await files(join(this.root, 'history', draftId)).catch(error => { if (missing(error)) return []; throw error; });
+    const builds: AgentBuild[] = [];
+    for (const name of names) {
+      const build = await this.findBuild(name.slice(0, -5));
+      // Enqueuing publishes the pending record after the history entry.
+      if (build?.draftId === draftId) builds.push(build);
+    }
+    return builds.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  reconcile(): Promise<void> {
+    this.active ??= this.scan().finally(() => { this.active = undefined; });
+    return this.active;
+  }
+  private async scan() {
+    if (!this.spool) return;
+    let firstError: unknown;
+    for (const file of await files(join(this.root, 'pending'))) {
+      const id = file.slice(0, -5);
+      try { await this.coordinator.tryRun('agent-build:' + id, () => this.advance(id, this.spool!)); }
+      catch (error) { firstError ??= error; }
+    }
+    if (firstError) throw firstError;
+  }
+  private async workerState(dir: string): Promise<z.infer<typeof workerStatus> | undefined> {
+    const requestPath = join(dir, 'request.json');
+    const cancelledPath = join(dir, 'cancelled.json');
+    const readStatus = async () => {
+      const raw = await read(join(dir, 'status.json')).catch(error => {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      });
+      if (raw === undefined) return;
+      const parsed = workerStatus.safeParse(raw);
+      return parsed.success ? parsed.data : { state: 'running' as const, logs: ['隔离构建状态格式无效，等待 worker 恢复'] };
+    };
+    const status = await readStatus();
+    if (status?.state === 'succeeded' || status?.state === 'failed') return status;
+    const input = await stat(requestPath).catch(error => { if (!missing(error)) throw error; });
+    if (!input) {
+      const latest = await readStatus();
+      if (latest?.state === 'succeeded' || latest?.state === 'failed') return latest;
+      const cancelled = await stat(cancelledPath).catch(error => { if (!missing(error)) throw error; });
+      return { state: 'failed', logs: latest?.logs ?? [], error: cancelled ? timeoutError : '隔离构建请求已取消' };
+    }
+    const expired = Date.now() - input.mtimeMs >= jobTimeout;
+    if (!expired && status?.state !== 'publishing') return status;
+    const handle = await open(requestPath, constants.O_RDWR | constants.O_NOFOLLOW);
+    try {
+      if (!await tryPublicationLock(handle.fd)) return status;
+      // Re-read inside the same lock as the publisher's final rename and terminal acknowledgement.
+      const latest = await readStatus();
+      if (latest?.state === 'succeeded' || latest?.state === 'failed') return latest;
+      if (latest?.state === 'publishing' && latest.harnessRevision && latest.publicationInode
+          && await this.profiles.hasPublishedHarness(latest.harnessRevision, latest.publicationInode, basename(dir), latest.releaseDigest)) {
+        // Rename won the cancellation lock. Let the publisher finish sealing a missing record, even after expiry.
+        if (await this.profiles.hasSealedRelease(latest.releaseDigest)) return { ...latest, state: 'succeeded' };
+        return latest;
+      }
+      if (!expired) return latest;
+      await rename(requestPath, cancelledPath);
+      return { state: 'failed', logs: latest?.logs ?? [], error: timeoutError };
+    } finally { await handle.close(); }
+  }
+  private async advance(id: string, spool: string) {
+    const pending = this.path('pending', id);
+    const dir = join(spool, id);
+    const clearInput = async () => {
+      // Remove input before the terminal status, so a polling worker cannot claim this job again.
+      await rm(join(dir, 'request.json'), { force: true });
+      await rm(join(dir, 'publication.json'), { force: true });
+      await rm(join(dir, 'status.json'), { force: true });
+      await rm(join(dir, 'cancelled.json'), { force: true });
+      await rmdir(dir).catch(error => { if (!missing(error) && error.code !== 'ENOTEMPTY') throw error; });
+      await rm(pending, { force: true });
+    };
+    if (await read(this.path('finished', id))) { await clearInput(); return; }
+    const job = await read<Job>(pending);
+    if (!job) return;
+    const headline = ['已固定草稿、基础 Harness 和模型配置', '输入已就绪，等待隔离 worker'];
+    const { draft, build } = job;
+    const finish = async () => {
+      await save(this.path('finished', id), build);
+      await clearInput();
+    };
+    const fail = (error: unknown) => {
+      build.status = 'failed'; build.error = failure(error); build.logs.push(build.error);
+      return finish();
+    };
+    if (!job.prepared) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const path = join(dir, 'request.json');
+      if (!await read(path)) {
+        let steps: PreparedStep[];
+        try { steps = await resolveBuildSteps(parseAgentfile(draft.agentfile).steps, draft.files, this.sources); }
+        catch (error) { return fail(error); }
+        const publication = { name: draft.name, description: draft.description, agentfile: draft.agentfile,
+          runtime: JSON.stringify(job.runtime) };
+        await save(join(dir, 'publication.json'), publication);
+        const publicationDigest = createHash('sha256').update(JSON.stringify(publication)).digest('hex');
+        await save(path, { base: job.base, baseDigest: job.baseDigest, steps, models: draft.models, multiAgent: draft.multiAgent, publicationDigest });
+      }
+      job.prepared = true;
+      build.logs = headline;
+      await save(pending, job);
+    }
+    // Coordination and storage faults leave the request pending for reconciliation.
+    const status = await this.workerState(dir);
+    if (!status) return;
+    const logs = [...headline, ...status.logs.map(line => redactCredentials(line))];
+    if (status.state === 'running' || status.state === 'publishing') {
+      if (build.status !== 'running' || JSON.stringify(build.logs) !== JSON.stringify(logs)) {
+        build.status = 'running'; build.logs = logs;
+        await save(pending, job);
+      }
+      return;
+    }
+    build.logs = logs;
+    if (status.state === 'failed') return fail(new Error(status.error || '隔离构建失败'));
+    if (!status.harnessRevision || !status.pins) return fail(new Error('构建器没有返回完整的 Release'));
+    const input = await read<{ steps: PreparedStep[] }>(join(dir, 'request.json'));
+    if (!input || input.steps.length !== status.pins.length || input.steps.some((s, i) => {
+      const result = status.pins![i];
+      return s.kind !== result.kind || s.source !== result.source
+        || (s.kind === 'plugin' ? !result.version : s.pin.digest !== result.digest || s.pin.version !== result.version);
+    })) return fail(new Error('构建器返回的依赖锁与 Agentfile 不一致'));
+    try {
+      const profile = await this.profiles.publishRelease(draft.name, draft.description, job.runtime, {
+        harnessRevision: status.harnessRevision, base: job.base, baseDigest: job.baseDigest,
+        agentfile: draft.agentfile, multiAgent: draft.multiAgent, models: draft.models, pins: status.pins });
+      build.release = { id: profile.id, ...profile.release!, pins: status.pins };
+      build.status = 'succeeded';
+      build.logs.push('Release 已生成，可在项目中选择');
+    } catch (error) {
+      if ((error instanceof HttpError && error.status < 500) || missing(error) || (error instanceof Error && error.cause && missing(error.cause))) return fail(error);
+      throw error;
+    }
+    await finish();
+  }
+}

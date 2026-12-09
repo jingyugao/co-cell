@@ -83,6 +83,7 @@ export interface CompactionContent { itemId?: string; segment: number; timestamp
 export interface Turn {
   /** Kind of the submission that started this native execution. */
   type?: InputRequestType;
+  turnOrigin?: 'task_notification';
   segment?: number;
   compactions?: Array<{ segment: number; timestamp: string; beforeItemIndex: number; itemId?: string; summary?: string | null }>;
   nativeTurnId?: string;

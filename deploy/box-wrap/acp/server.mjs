@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { readClaudeModelSettings } from './model-settings.mjs';
-import { readClaudeNativeHistory } from './native-history.mjs';
+import { createClaudeNotificationReader, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -26,6 +26,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   if (!directory || !isAbsolute(directory)) throw new Error('An absolute ACP state directory is required');
   const local = localToken !== undefined;
   const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
+  const readNotifications = local ? undefined : createClaudeNotificationReader(configDirectory);
   const authorization = local ? Buffer.from('Bearer ' + localToken) : undefined;
   if (local && (!/^[!-~]{32,}$/.test(localToken) || !workspace || await realpath(workspace) !== workspace))
     throw new Error('A capability token and canonical local workspace are required');
@@ -109,8 +110,19 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     sessions.set(state.id, state);
     if (!versions.has(state.id)) versions.set(state.id, '"' + epoch + '-' + ++revision + '"');
   }
-  function publicState(state) {
-    return structuredClone({ threadId: state.threadId ?? null, turns: state.turns });
+  function publicState(state, notifications = []) {
+    let turns = state.turns;
+    if (notifications.length) {
+      let next = 0;
+      turns = [];
+      for (const turn of state.turns) {
+        while (next < notifications.length && Date.parse(notifications[next].startedAt) < Date.parse(turn.startedAt))
+          turns.push(notifications[next++]);
+        turns.push(turn);
+      }
+      while (next < notifications.length) turns.push(notifications[next++]);
+    }
+    return structuredClone({ threadId: state.threadId ?? null, turns });
   }
   function validateQuestions(value) {
     if (!Array.isArray(value) || !value.length || value.length > 3) throw failure(400, '问题数量无效');
@@ -559,10 +571,16 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         if (threadId !== null && (typeof threadId !== 'string' || !sessionIdPattern.test(threadId))) throw failure(409, '原生会话标识无效');
         return { threadId };
       }
-      const etag = versions.get(id);
+      const native = readNotifications && state.threadId && typeof state.cwd === 'string' && isAbsolute(state.cwd)
+        ? await readNotifications(state.cwd, state.threadId).catch(() => []) : [];
+      const notifications = unmappedClaudeNotifications(state.turns, native);
+      const version = versions.get(id);
+      const etag = notifications.length
+        ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify(notifications)).digest('hex') + '"'
+        : version;
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
-      return publicState(state);
+      return publicState(state, notifications);
     }
     if (req.method === 'PUT' && group === 'sessions' && !action) {
       return locked(id, async () => {

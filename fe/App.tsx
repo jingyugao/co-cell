@@ -750,10 +750,14 @@ export default function App() {
   async function stop() { if (!session || (projectReadOnly && !projectDeleting)) return; setBusy(true); try { if (nativeEnabled && !projectDeleting) await native.stop(); else await api(`/api/sessions/${session.id}/stop`, { method: 'POST' }); } catch (err) { setError(message(err)); } finally { setBusy(false); } }
   async function changeClaudeWriter(mode: NonNullable<Session['claudeWriter']>['mode']) {
     if (!session || !claudeWriter || busy || running || archivedSession || projectReadOnly) return;
+    const unanchored = mode === 'cocell' && claudeWriter.mode === 'terminal' && !claudeWriter.headUuid;
+    if (unanchored && !window.confirm('此会话缺少先前的交接锚点。请先在终端核对原生历史并退出 Claude。确认以当前原生历史为起点接回网页？')) return;
     const id = session.id;
     setBusy(true); setError('');
     try {
-      const result = await api<Pick<Session, 'claudeWriter'>>(`/api/sessions/${id}/claude-writer`, { method: 'POST', body: JSON.stringify({ mode }) });
+      const result = await api<Pick<Session, 'claudeWriter'>>(`/api/sessions/${id}/claude-writer`, {
+        method: 'POST', body: JSON.stringify({ mode, ...(unanchored && { confirmUnanchored: true }) }),
+      });
       if (selectionCurrent(id)) setSession(current => current?.id === id ? { ...current, ...result } : current);
     } catch (err) { if (selectionCurrent(id)) setError(message(err)); }
     finally { setBusy(false); }

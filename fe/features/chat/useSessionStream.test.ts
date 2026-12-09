@@ -38,6 +38,47 @@ test('manual older request cannot advance past a newer unresolved gap', async ()
 const pendingQuestion = { id: 'question', questions: [{ title: 'Continue?' }], createdAt: now,
   blocking: true, status: 'pending' as const };
 
+test('a Claude revision refreshes loaded older turns even when the first page overlaps', async t => {
+  const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+  const source = { ...turn('question-owner', now), userInputRequests: [{ ...pendingQuestion, blocking: false, status: 'queued' as const }] };
+  const latest = turn('latest', '2026-09-25T00:00:00.000Z');
+  const notification = { ...turn('notification', '2026-09-24T01:00:00.000Z'), turnOrigin: 'task_notification' as const };
+  const first: Session & { historyRevision: string } = { ...local, historyRevision: 'old', turns: [latest], historyNextCursor: 'before:latest' };
+  let current: Session = first;
+  const stale = deferred<SessionTurnPage>();
+  let phase: 'initial' | 'refreshing' | 'revised' = 'initial';
+  let cancelled: AbortSignal | undefined;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, async (cursor, signal) => {
+    assert.equal(cursor, 'before:latest');
+    if (phase === 'refreshing') { cancelled = signal; return stale.promise; }
+    return { turns: phase === 'revised'
+      ? [{ ...source, userInputRequests: [{ ...source.userInputRequests[0], status: 'answered', answer: 'yes' }] }, notification]
+      : [source], nextCursor: null };
+  }, error => assert.fail(String(error)), 0);
+  t.after(() => coordinator.close());
+  coordinator.accept(first);
+  assert.equal(await coordinator.loadOlder(), true);
+  phase = 'refreshing';
+  coordinator.accept({ ...first, historyRevision: 'superseded' });
+  assert.ok(cancelled);
+  phase = 'revised';
+  coordinator.accept({ ...first, historyRevision: 'new' });
+  assert.ok(cancelled.aborted);
+  stale.resolve({ turns: [source], nextCursor: null });
+  await tick();
+  assert.equal(current.turns.find(turn => turn.id === source.id)?.userInputRequests?.[0]?.status, 'answered');
+  assert.ok(current.turns.some(turn => turn.id === notification.id));
+  assert.equal(current.historyNextCursor, null);
+});
+
+test('a verified Claude native ID collapses both previously displayed copies of a web turn', () => {
+  const web = { ...turn('web', now), status: 'running' as const };
+  const native = turn('native', now);
+  const current = { ...base, agentKind: 'claude-code' as const, turns: [native, web] };
+  const merged = mergeSession(current, { ...current, turns: [{ ...web, status: 'completed', nativeTurnId: native.id }] }, true);
+  assert.deepEqual(merged.turns.map(value => [value.id, value.nativeTurnId, value.status]), [[web.id, native.id, 'completed']]);
+});
+
 for (const firstResponse of ['manual', 'automatic'] as const) {
   test(`overlapping Claude pages keep the fuller turn and confirmed answers when the ${firstResponse} page publishes first`, async t => {
     const automatic = deferred<SessionTurnPage>();

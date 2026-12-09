@@ -203,6 +203,7 @@ test('Claude history crosses the connector limit in bounded fragments without lo
     const client = new RegisteredHostExecution(gateway);
     const result = await client.history({ id: sessionId, projectId, threadId, agentKind: 'claude-code' } as Session, undefined, 20, signal);
     assert.ok(frames > 1);
+    assert.match(result.historyRevision ?? '', /^[a-f0-9]{64}$/);
     assert.equal(result.turns.length, 1);
     assert.equal(result.turns[0].prompt, prompt);
     assert.equal(result.turns[0].items[0].type, 'agent_message');

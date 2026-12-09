@@ -51,7 +51,7 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.get('/api/sessions/:id', async c => {
     c.header('Cache-Control', 'no-store');
-    return c.json(await manager.read(c.req.param('id')));
+    return c.json(await manager.read(c.req.param('id'), c.req.raw.signal));
   });
   app.get('/api/sessions/:id/subagents', async c => c.json(await manager.subagents(c.req.param('id'))));
   app.get('/api/sessions/:id/compaction', async c => {
@@ -95,9 +95,10 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
     return c.json({ ok: true });
   });
   app.post('/api/sessions/:id/claude-writer', async c => {
-    const { mode } = z.strictObject({ mode: claudeWriterMode }).parse(await c.req.json());
+    const { mode, confirmUnanchored } = z.strictObject({ mode: claudeWriterMode, confirmUnanchored: z.literal(true).optional() })
+      .refine(value => !value.confirmUnanchored || value.mode === 'cocell').parse(await c.req.json());
     await requireSessionExecution(c.req.param('id'));
-    return c.json(await manager.changeClaudeWriter(c.req.param('id'), mode));
+    return c.json(await manager.changeClaudeWriter(c.req.param('id'), mode, confirmUnanchored));
   });
   app.post('/api/sessions/:id/turns/:turnId/user-input/:requestId', async c => {
     const { answer, answers } = z.object({ answer: z.string().trim().min(1).max(20_000), answers: z.array(z.string().trim().min(1).max(20_000)).min(1).max(10).optional() }).strict().parse(await c.req.json());
@@ -124,8 +125,13 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
           if (!closed) await stream.write(': heartbeat\n\n');
         }).catch(() => { closed = true; finish(); });
       }, 15_000);
-      stream.onAbort(() => { closed = true; finish(); });
-      try { await disconnected; } finally { clearInterval(heartbeat); unsubscribe(); }
+      const abort = () => { closed = true; finish(); };
+      const signal = c.req.raw.signal;
+      stream.onAbort(abort);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      try { await disconnected; }
+      finally { signal.removeEventListener('abort', abort); clearInterval(heartbeat); unsubscribe(); }
     });
   });
   app.post('/api/sessions/:id/images', async c => {

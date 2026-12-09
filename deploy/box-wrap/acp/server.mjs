@@ -163,7 +163,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (state.writer?.mode === 'terminal')
       throw failure(409, '此会话已交给终端。请先退出终端，再在网页接回写入权。', 'SESSION_ACTIVE');
   }
-  async function changeWriter(state, mode) {
+  async function changeWriter(state, mode, confirmUnanchored) {
     if (!state?.threadId) throw failure(404, '原生会话不存在');
     const writer = await writerState(state);
     checkWriter(writer);
@@ -175,8 +175,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (worker) await retireWorker(state, worker);
     checkWriter(await writerState(state));
     if (writer.mode === mode && mode === 'terminal') return { claudeWriter: { ...writer, owner: 'idle' } };
-    if (mode === 'cocell' && writer.mode === 'terminal' && !writer.headUuid)
-      throw failure(409, '无法确认网页最后写入的 Claude 原生会话父链，无法接回。', 'ACTIVITY_UNKNOWN');
+    if (mode === 'cocell' && writer.mode === 'terminal' && !writer.headUuid && !confirmUnanchored)
+      throw failure(409, '缺少网页最后写入的 Claude 历史锚点，请先核对原生历史并确认接回。', 'ACTIVITY_UNKNOWN');
     let head;
     try {
       head = await readClaudeConversationHead(configDirectory, state.cwd, state.threadId,
@@ -184,6 +184,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     } catch { throw failure(409, '无法确认 Claude 原生会话父链，写入方保持不变。', 'ACTIVITY_UNKNOWN'); }
     if (!head.follows)
       throw failure(409, '终端历史已切换到另一条父链。请在终端恢复交接时的分支，再接回网页。', 'BRANCH_DIVERGED');
+    checkWriter(await writerState(state));
     const previous = state.writer;
     state.writer = { mode, headUuid: head.headUuid, headConfirmed: true };
     try { await save(state); } catch (error) { state.writer = previous; throw error; }
@@ -475,6 +476,12 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     })();
     return worker.ready;
   }
+  async function cancelUnsentPrompt(state, turn) {
+    turn.status = 'cancelled';
+    turn.completedAt = timestamp();
+    if (turn.answerRequestId) findRequest(state, turn.answerRequestId).request.deliveryStatus = 'unknown';
+    await save(state);
+  }
   async function startPrompt(state, turn, env, model, effort) {
     let worker;
     let promptDispatched = false;
@@ -483,7 +490,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       worker = await ensureWorker(state, env, model, effort);
       worker.active = true;
       if (turn.cancelRequested) {
-        await locked(state.id, async () => { turn.status = 'cancelled'; turn.completedAt = timestamp(); await save(state); });
+        await locked(state.id, () => cancelUnsentPrompt(state, turn));
         return;
       }
       const prompt = inputText(turn.prompt);
@@ -496,28 +503,27 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         prompt.push({ type: 'image', mimeType, data: data.toString('base64') });
       }
       if (turn.cancelRequested) {
-        await locked(state.id, async () => { turn.status = 'cancelled'; turn.completedAt = timestamp(); await save(state); });
+        await locked(state.id, () => cancelUnsentPrompt(state, turn));
         return;
       }
       await locked(state.id, () => requireWebWriter(state));
-      if (local && state.threadId) {
-        beforeHead = await readClaudeConversationHead(configDirectory, state.cwd, state.threadId, state.writer?.headUuid).catch(() => undefined);
-        if (state.writer?.headUuid && !beforeHead?.follows) {
-          await locked(state.id, async () => {
-            state.writer = { ...state.writer, mode: 'terminal' };
-            await save(state);
-          });
-          throw failure(409, '无法确认网页最后写入的 Claude 原生会话父链', 'BRANCH_DIVERGED');
-        }
-      }
+      if (local && state.threadId) beforeHead = await readClaudeConversationHead(configDirectory, state.cwd,
+        state.threadId, state.writer?.headUuid, { capture: true }).catch(error => error.code === 'ENOENT' ? null : undefined);
       let pendingPrompt;
       await locked(state.id, async () => {
-        // Serialize the final ownership check and dispatch with observation so
-        // a conflict already recorded during head inspection cannot be missed.
+        // Stop and writer observation share the lock with the final dispatch.
+        if (turn.cancelRequested) return cancelUnsentPrompt(state, turn);
         await requireWebWriter(state);
+        if (state.writer?.headUuid && !beforeHead?.follows) {
+          state.writer = { ...state.writer, mode: 'terminal' };
+          await save(state);
+          throw failure(409, '无法确认网页最后写入的 Claude 原生会话父链', 'BRANCH_DIVERGED');
+        }
         promptDispatched = true;
+        worker.promptTurn = turn;
         pendingPrompt = worker.rpc('session/prompt', { sessionId: worker.sessionId, prompt }, 24 * 60 * 60 * 1000);
       });
+      if (!pendingPrompt) return;
       const result = await pendingPrompt;
       await locked(state.id, async () => {
         if (result?.stopReason === 'cancelled' && !turn.cancelRequested) {
@@ -527,7 +533,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         if (local && state.threadId) {
           const observed = await writerState(state);
           const head = observed.owner === 'cocell' && state.writer?.mode !== 'terminal'
-            ? await readClaudeConversationHead(configDirectory, state.cwd, state.threadId, beforeHead?.headUuid).catch(() => undefined) : undefined;
+            ? await readClaudeConversationHead(configDirectory, state.cwd, state.threadId, beforeHead?.headUuid,
+              { baseline: beforeHead === null ? null : beforeHead?.checkpoint }).catch(() => undefined) : undefined;
+          if (head?.nativeTurnId) turn.nativeTurnId = head.nativeTurnId;
           // A successful RPC alone does not prove that the transcript contains its write.
           state.writer = head?.follows && head.headUuid !== beforeHead?.headUuid
             ? { mode: 'cocell', headUuid: head.headUuid, headConfirmed: true } : { mode: 'terminal' };
@@ -543,6 +551,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       });
     } catch (error) {
       await locked(state.id, async () => {
+        if (!promptDispatched && turn.cancelRequested) return cancelUnsentPrompt(state, turn);
         turn.status = 'failed'; turn.error = worker ? worker.onError(error) : redactWorkerError(error, env);
         if (promptDispatched) {
           turn.error += '，执行结果未知，请检查工作区后重试';
@@ -554,6 +563,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       });
     } finally {
       if (worker) {
+        if (worker.promptTurn === turn) worker.promptTurn = undefined;
         worker.active = false;
         clearTimeout(worker.idleTimer);
         worker.idleTimer = setTimeout(() => {
@@ -726,7 +736,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         const limit = Number(pageLimit);
         if (!Number.isInteger(limit) || limit < 1 || limit > 20 || (cursor && !cursor.startsWith('before:')))
           throw failure(400, '历史分页参数无效');
-        const end = cursor ? snapshot.turns.findIndex(turn => turn.id === cursor.slice(7)) : snapshot.turns.length;
+        const beforeId = cursor?.slice(7);
+        const end = cursor ? snapshot.turns.findIndex(turn => turn.id === beforeId || turn.nativeTurnId === beforeId)
+          : snapshot.turns.length;
         if (end < 0) throw failure(409, '历史分页位置已变化，请重新加载');
         let start = end, size = 0;
         while (start > 0 && end - start < limit) {
@@ -740,6 +752,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         // An observed terminal can append many records while a web turn is
         // still running. Keep its live state and pending questions visible.
         if (!cursor) {
+          snapshot.historyRevision = createHash('sha256').update(JSON.stringify(allTurns.slice(0, start))).digest('hex');
           const ids = new Set(snapshot.turns.map(turn => turn.id));
           for (const turn of allTurns) if (turn.status === 'running' && !ids.has(turn.id)) snapshot.turns.push(turn);
           snapshot.turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
@@ -770,11 +783,12 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure(400, '请求格式无效');
     if (group === 'sessions' && action === 'writer') {
       if (!local) throw failure(404, '未找到');
-      if (!['terminal', 'cocell'].includes(body.mode) || Object.keys(body).length !== 1) throw failure(400, '写入方无效');
+      if (!['terminal', 'cocell'].includes(body.mode) || Object.keys(body).some(key => !['mode', 'confirmUnanchored'].includes(key))
+        || (body.confirmUnanchored !== undefined && (body.mode !== 'cocell' || body.confirmUnanchored !== true))) throw failure(400, '写入方无效');
       return locked(id, async () => {
         const state = sessions.get(id);
         if (state) await reconcileObservedWriter(state);
-        return changeWriter(state, body.mode);
+        return changeWriter(state, body.mode, body.confirmUnanchored);
       });
     }
     if (local && group === 'sessions' && action === 'import') {
@@ -905,7 +919,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
             throw error;
           }
         }
-        if (worker?.active && worker.sessionId) worker.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: worker.sessionId } });
+        if (turn && worker?.promptTurn === turn) worker.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: worker.sessionId } });
         return { ok: true };
       }
       if (action === 'answers') {

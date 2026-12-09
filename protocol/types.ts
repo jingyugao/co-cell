@@ -308,6 +308,8 @@ export interface Session {
   turns: Turn[];
   /** Cursor for older App Server turns in a session-detail response. Never persisted. */
   historyNextCursor?: string | null;
+  /** Fingerprint of the projected WSL Claude turns before the first page. Never persisted. */
+  historyRevision?: string;
   /** Total accepted turns when only a page of conversation is loaded. */
   turnCount?: number;
   /** Most recently observed model context length. */

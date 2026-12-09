@@ -237,7 +237,8 @@ export class ConnectorExecution {
           await this.bind(directory, { projectId: workspace.projectId, sessionId: operation.sessionId, kind, nativeId: snapshot.threadId });
         }
         if (snapshot.fragment !== undefined) return { nativeId: snapshot.threadId, fragment: snapshot.fragment, nextFragment: snapshot.nextFragment };
-        return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: snapshot.nextCursor ?? null, claudeWriter: snapshot.claudeWriter, title: snapshot.title };
+        return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: snapshot.nextCursor ?? null,
+          claudeWriter: snapshot.claudeWriter, title: snapshot.title, historyRevision: snapshot.historyRevision };
       } catch (error) {
         if (!binding && error instanceof HostOperationError && error.code === 'NATIVE_NOT_FOUND') return { nativeId: null, turns: [], nextCursor: null };
         throw error;
@@ -252,7 +253,7 @@ export class ConnectorExecution {
       signal.throwIfAborted();
       if (operation.action === 'claude-writer') {
         if (!binding) throw new HostOperationError(404, 'NATIVE_NOT_FOUND', 'Claude 原生会话尚未绑定');
-        return this.claudeCall(workspace, path + '/writer', signal, { mode: operation.mode });
+        return this.claudeCall(workspace, path + '/writer', signal, { mode: operation.mode, confirmUnanchored: operation.confirmUnanchored });
       }
       if (operation.action === 'import') {
         const { sourceNativeId, sessionId, requestId } = operation;

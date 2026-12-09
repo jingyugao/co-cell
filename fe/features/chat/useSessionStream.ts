@@ -42,8 +42,8 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
   for (const turn of incoming.turns) {
     // Acceptance adds a native ID to an existing CoCell turn. Match either
     // identity and remove the old key before reindexing the merged turn.
-    const previousKey = turns.has(key(turn)) ? key(turn) : turnIds.get(turn.id);
-    const previous = previousKey === undefined ? undefined : turns.get(previousKey);
+    const previousKey = turnIds.get(turn.id) ?? key(turn);
+    const previous = turns.get(previousKey) ?? turns.get(key(turn));
     const previousInputs = previous?.additionalUserInputs;
     const incomingInputs = turn.additionalUserInputs;
     const additionalUserInputs = !previousInputs ? incomingInputs : !incomingInputs ? previousInputs
@@ -55,13 +55,15 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
       additionalUserInputPositions: additionalUserInputs === incomingInputs
         ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
       items: turn.items.length ? turn.items : previous.items } : turn;
-    if (previousKey !== undefined) turns.delete(previousKey);
+    turns.delete(previousKey);
+    turns.delete(key(turn));
     turns.set(key(merged), merged);
     turnIds.set(merged.id, key(merged));
   }
   const merged: Session = { ...incoming, turns: [...turns.values()].sort((left, right) => left.startedAt.localeCompare(right.startedAt)),
     ...(incoming.threadId === current.threadId && !incoming.contextUsage && current.contextUsage
       ? { contextUsage: current.contextUsage } : {}),
+    historyRevision: incoming.historyRevision ?? current.historyRevision,
     historyNextCursor: current.historyNextCursor !== undefined && (current.historyNextCursor !== null || current.turns.length > 0)
       ? current.historyNextCursor : incoming.historyNextCursor };
   const answers: NativeUserInputAnswers = new Map();
@@ -139,8 +141,9 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
     // An async reply can be delivered by a later turn after this one ends.
     const userInputRequests = advanceClaudeHistoryAnswers(current, turn);
     const items = extendClaudeHistoryItems(current, turn);
-    return items === current.items && userInputRequests === current.userInputRequests
-      ? current : { ...current, items, userInputRequests };
+    const nativeTurnId = current.nativeTurnId ?? (current.id === turn.id ? turn.nativeTurnId : undefined);
+    return items === current.items && userInputRequests === current.userInputRequests && nativeTurnId === current.nativeTurnId
+      ? current : { ...current, items, userInputRequests, nativeTurnId };
   }
   if (!isTerminal(turn.status)) return current;
 
@@ -166,32 +169,44 @@ function reconcileHistoryPageTurns(current: Session, turns: Turn[]): Turn[] {
   return turns.map(turn => {
     const idMatch = turnIndexes.get(turn.id);
     const nativeMatch = turn.nativeTurnId ? turnIndexes.get(turn.nativeTurnId) : undefined;
-    const index = Math.min(idMatch ?? current.turns.length, nativeMatch ?? current.turns.length);
-    return reconcileHistoryTurn(turn, current.turns[index], claude);
+    const index = idMatch ?? nativeMatch;
+    return reconcileHistoryTurn(turn, index === undefined ? undefined : current.turns[index], claude);
   });
 }
 
-export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>): Promise<Session> {
+export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>,
+  displayed = current): Promise<Session> {
   if (current.id !== incoming.id || current.threadId !== incoming.threadId || !current.turns.length
     || incoming.historyNextCursor === undefined || incoming.historyError) return mergeSession(current, incoming, true);
   // The first page can also contain an older running turn outside its cursor
   // boundary. That extra turn does not prove the intervening pages overlap.
   const anchor = incoming.historyNextCursor?.startsWith('before:') ? incoming.historyNextCursor.slice(7) : undefined;
-  const boundary = anchor ? incoming.turns.findIndex(turn => turn.id === anchor) : 0;
+  const boundary = anchor ? incoming.turns.findIndex(turn => turn.id === anchor || turn.nativeTurnId === anchor) : 0;
   const firstPage = boundary < 0 ? [] : incoming.turns.slice(boundary);
   const newest = current.turns.at(-1)!;
   let connected = firstPage.some(turn => sameTurn(turn, newest));
+  // An overlapping first page only proves continuity. Older loaded turns can
+  // still change under that page, including answers and late notifications.
+  const refreshOlder = incoming.agentKind === 'claude-code' && incoming.historyRevision !== undefined
+    && incoming.historyRevision !== current.historyRevision;
+  // Catch-up exposes its new first-page cursor while it runs. The displayed
+  // turns and the last connected anchor still describe the loaded extent.
+  const oldest = displayed.turns[0];
+  const hasOlder = current.historyNextCursor !== null && displayed.historyNextCursor !== null;
+  const reachesDisplayed = (turns: Turn[]) => hasOlder && !!oldest && turns.some(turn => sameTurn(turn, oldest));
+  let refreshing = refreshOlder && !reachesDisplayed(firstPage);
   const pending = current.turns.filter(turn => turn.status === 'running'
     && !incoming.turns.some(next => sameTurn(turn, next)));
   let cursor = incoming.historyNextCursor;
   const visited = new Set<string>();
   const pages: SessionTurnPage[] = [];
-  while (cursor && (!connected || pending.length)) {
+  while (cursor && (!connected || pending.length || refreshing)) {
     if (visited.has(cursor)) throw new Error('历史分页位置重复，请刷新页面重试');
     visited.add(cursor);
     const page = await fetchPage(cursor);
     pages.push(page);
     if (page.turns.some(turn => sameTurn(turn, newest))) connected = true;
+    if (refreshing && reachesDisplayed(page.turns)) refreshing = false;
     for (let index = pending.length - 1; index >= 0; index--) {
       if (page.turns.some(turn => sameTurn(turn, pending[index]))) pending.splice(index, 1);
     }
@@ -202,7 +217,8 @@ export async function reconcileHostHistory(current: Session, incoming: Session, 
     const turns = incoming.agentKind === 'claude-code' ? reconcileHistoryPageTurns(result, page.turns) : page.turns;
     result = mergeSession(result, { ...incoming, turns }, true);
   }
-  return mergeSession(result, incoming, true);
+  const merged = mergeSession(result, incoming, true);
+  return refreshOlder ? { ...merged, historyNextCursor: cursor } : merged;
 }
 
 /** Coordinates a single contiguous history anchor with manual and automatic reads. */
@@ -234,7 +250,7 @@ export class HostHistoryCoordinator {
 
   accept(incoming: Session) {
     if (this.closed) return;
-    const key = JSON.stringify([incoming.id, incoming.threadId, incoming.historyNextCursor, incoming.historyError, incoming.turns]);
+    const key = JSON.stringify([incoming.id, incoming.threadId, incoming.historyNextCursor, incoming.historyRevision, incoming.historyError, incoming.turns]);
     this.latest = incoming;
     if (key === this.historyKey) {
       this.publish(mergeSession(this.get(), incoming, true));
@@ -257,6 +273,10 @@ export class HostHistoryCoordinator {
       return;
     }
     const current = this.get();
+    if (incoming.historyRevision !== undefined && incoming.historyRevision !== anchor.historyRevision) {
+      this.manual?.abort();
+      this.manual = null;
+    }
     const merged = mergeSession(current, incoming, true);
     // This boundary stays reachable until the new page is connected to the
     // anchor. A manual request started against an older boundary cannot move it.
@@ -265,7 +285,7 @@ export class HostHistoryCoordinator {
       const controller = new AbortController();
       this.active = controller;
       try {
-        const next = await reconcileHostHistory(anchor, incoming, cursor => this.fetchPage(cursor, controller.signal));
+        const next = await reconcileHostHistory(anchor, incoming, cursor => this.fetchPage(cursor, controller.signal), current ?? anchor);
         if (this.closed || controller.signal.aborted || revision !== this.revision) return;
         this.active = null;
         const newest = this.latest ?? incoming;
@@ -363,6 +383,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     if (native) return;
     let alive = true;
     let revision = 0;
+    const historyRead = new AbortController();
     let historyKey: string | null = null;
     let workspaceKey: string | null = null;
     const coordinator = hostHistory ? new HostHistoryCoordinator(() => sessionRef.current, setSession,
@@ -404,7 +425,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         if (refreshHistory) {
           // Native history now includes the completed call and its block costs.
           // Keep a failed local submission visible until a real page reload.
-          void api<Session>(`/api/sessions/${selected}`).then(value => {
+          void api<Session>(`/api/sessions/${selected}`, { signal: historyRead.signal }).then(value => {
             if (!alive || revision !== eventRevision || !historyReadyRef.current) return;
             canonicalHistory.current = selected;
             setSession(current => alive && revision === eventRevision ? mergeSession(current, value) : current);
@@ -412,7 +433,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         }
       } catch { onErrorRef.current('会话事件解析失败，请刷新页面重试。'); }
     };
-    return () => { alive = false; coordinator?.close(); if (hostCoordinator.current === coordinator) hostCoordinator.current = null; source.close(); };
+    return () => { alive = false; historyRead.abort(); coordinator?.close(); if (hostCoordinator.current === coordinator) hostCoordinator.current = null; source.close(); };
   }, [selected, enabled, native, nativeHistoryManaged, hostHistory]);
 
   // Open the conversation immediately through SSE, but defer native history
@@ -420,9 +441,10 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   useEffect(() => {
     if (!enabled || !selected || !historyReady || nativeHistoryManaged) return;
     let alive = true;
+    const controller = new AbortController();
     const acceptInitial = hostHistory ? hostCoordinator.current?.beginInitialRead() : undefined;
     setLoadingHistory(true);
-    api<Session>(`/api/sessions/${selected}`)
+    api<Session>(`/api/sessions/${selected}`, { signal: controller.signal })
       .then(value => { if (alive) {
         markPageLoad('historyReadyMs', selected); canonicalHistory.current = selected;
         if (acceptInitial) acceptInitial(value);
@@ -430,7 +452,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       } })
       .catch(error => { if (alive) { pageLoadFailure('history', 'failed', selected); onErrorRef.current(errorMessage(error)); } })
       .finally(() => { if (alive) setLoadingHistory(false); });
-    return () => { alive = false; };
+    return () => { alive = false; controller.abort(); };
   }, [selected, enabled, historyReady, nativeHistoryManaged, hostHistory]);
 
   const loadOlder = async (beforeMerge?: () => void) => {

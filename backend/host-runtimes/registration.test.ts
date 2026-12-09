@@ -158,12 +158,22 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   let writer = { mode: 'cocell', owner: 'idle' };
   let claudeNextCursor: string | null = 'before:first';
   let holdHistory = false;
+  let historyRevision = '1'.repeat(64);
+  let holdFragment = false;
+  let requestedFragment = false;
+  const fragmentCursor = 'fragment:00000000-0000-4000-8000-000000000001:524288';
   const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
   const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
     if (holdHistory && operation.action === 'history') return;
     const nativeId = ids[operation.agentKind as keyof typeof ids];
+    if (holdFragment && operation.action === 'history') {
+      if (operation.cursor.endsWith(fragmentCursor)) { requestedFragment = true; return; }
+      ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true,
+        result: { nativeId, fragment: 'eA==', nextFragment: fragmentCursor } }));
+      return;
+    }
     if (operation.action === 'submit') submitted.push(operation);
     if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
@@ -172,7 +182,8 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       : operation.action === 'claude-writer' ? { claudeWriter: writer }
       : { nativeId, turns: operation.agentKind === 'claude-code' ? operation.cursor?.endsWith('before:first') ? [olderTurn] : claudeTurns : [],
         nextCursor: operation.agentKind === 'claude-code' && !operation.cursor?.endsWith('before:first') ? claudeNextCursor : null,
-        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined };
+        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined,
+        historyRevision: operation.agentKind === 'claude-code' ? historyRevision : undefined };
     ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
   });
   const response = await f.request('/api/config?projectId=' + workspace.projectId, 'GET', operator);
@@ -220,6 +231,17 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           }
         };
         await Promise.race([cursorUpdate(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE cursor update timed out')), 4000))]);
+        await t.test('SSE emits a Claude revision without any first-page change', async () => {
+          historyRevision = '2'.repeat(64);
+          const revisionUpdate = async () => {
+            for (;;) {
+              const event = await reader.read();
+              if (event.done) throw new Error('SSE ended before the history revision update');
+              if (new TextDecoder().decode(event.value).includes(historyRevision)) return;
+            }
+          };
+          await Promise.race([revisionUpdate(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE history revision timed out')), 3500))]);
+        });
       } finally { controller.abort(); await reader.cancel().catch(() => {}); }
       claudeNextCursor = 'before:first';
       const paged = await (await f.request(path, 'GET', operator)).json();
@@ -246,6 +268,21 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
         await Promise.all(requests);
         await waitFor(() => pendingCount() === 0);
       } finally { controllers.forEach(controller => controller.abort()); holdHistory = false; }
+      for (const endpoint of [path, path + '/events']) {
+        await t.test(`disconnecting ${endpoint.endsWith('/events') ? 'SSE' : 'initial history'} releases the held Gateway fragment`, async () => {
+          holdFragment = true;
+          requestedFragment = false;
+          const controller = new AbortController();
+          const response = fetch(f.url + endpoint, { headers: { authorization: 'Bearer ' + operator }, signal: controller.signal })
+            .then(value => endpoint.endsWith('/events') ? value.text() : undefined).catch(() => undefined);
+          try {
+            await waitFor(() => requestedFragment && pendingCount() > 0);
+            controller.abort();
+            await response;
+            await waitFor(() => pendingCount() === 0);
+          } finally { controller.abort(); holdFragment = false; }
+        });
+      }
       assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');

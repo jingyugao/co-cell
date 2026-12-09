@@ -271,8 +271,8 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
   const requests = [];
   await page.route('**/api/sessions/old-session/claude-writer', route => {
-    const { mode } = route.request().postDataJSON();
-    requests.push(mode);
+    const { mode, confirmUnanchored } = route.request().postDataJSON();
+    requests.push({ mode, confirmUnanchored });
     session.claudeWriter = { mode, owner: 'idle' };
     return route.fulfill({ json: { claudeWriter: session.claudeWriter } });
   });
@@ -287,13 +287,17 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
   await expect(page.getByText('claude --resume ' + session.threadId)).toBeVisible();
   await expect(button(page, '发送任务')).toBeDisabled();
   await expect(ui.editor).toHaveValue('保留草稿');
+  page.once('dialog', dialog => dialog.dismiss());
+  await button(page, '退出终端后接回网页').click();
+  await expect(button(page, '发送任务')).toBeDisabled();
+  page.once('dialog', dialog => dialog.accept());
   await button(page, '退出终端后接回网页').click();
   await expect(button(page, '发送任务')).toBeEnabled();
-  expect(requests).toEqual(['terminal', 'cocell']);
+  expect(requests).toEqual([{ mode: 'terminal', confirmUnanchored: undefined }, { mode: 'cocell', confirmUnanchored: true }]);
   expect(ui.count('POST', '/api/sessions/old-session/turns')).toBe(0);
 });
 
-test('WSL Claude pagination loads older history after an empty SSE snapshot', async ({ page, ui }) => {
+test('WSL Claude pagination loads older history after empty SSE and refreshes it on revision changes', async ({ page, ui }) => {
   const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
     runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
     hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
@@ -302,19 +306,39 @@ test('WSL Claude pagination loads older history after an empty SSE snapshot', as
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
     threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'idle' },
-    turns: [turn('recent', '最近消息', '2026-01-02T00:00:00Z')], historyNextCursor: 'before:recent' };
+    turns: [turn('recent', '最近消息', '2026-01-02T00:00:00Z')], historyNextCursor: 'before:recent', historyRevision: '1'.repeat(64) };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
-  await page.route('**/api/sessions/old-session/events', route => route.fulfill({ contentType: 'text/event-stream',
-    body: `data: ${JSON.stringify({ type: 'snapshot', session: { ...session, turns: [], historyNextCursor: null } })}\n\n` }));
-  await page.route('**/api/sessions/old-session/turns?cursor=*', route => route.fulfill({ json: {
-    turns: [turn('older', '更早消息', '2026-01-01T00:00:00Z')], nextCursor: null,
-  } }));
+  await page.addInitScript(empty => {
+    window.EventSource = class {
+      constructor() {
+        window.emitTestSession = message => this.onmessage?.({ data: JSON.stringify(message) });
+        queueMicrotask(() => window.emitTestSession({ type: 'snapshot', session: empty }));
+      }
+      close() {}
+    };
+  }, { ...session, turns: [], historyNextCursor: null, historyRevision: undefined });
+  let revised = false;
+  const request = { id: 'older-question', questions: [{ title: '选择环境' }], status: 'queued', deliveryStatus: 'queued',
+    answers: ['测试环境'], createdAt: '2026-01-01T00:00:00Z' };
+  await page.route('**/api/sessions/old-session/turns?cursor=*', route => {
+    const older = { ...turn('older', '更早消息', '2026-01-01T00:00:00Z'),
+      userInputRequests: [revised ? { ...request, status: 'answered', deliveryStatus: 'accepted' } : request] };
+    return route.fulfill({ json: { nextCursor: null, turns: revised ? [older, {
+      ...turn('notice', '迟到的后台任务通知', '2026-01-01T12:00:00Z'), turnOrigin: 'task_notification',
+    }] : [older] } });
+  });
   await page.goto('/sessions/old-session');
   await expect(page.getByText('最近消息')).toBeVisible();
   await button(page, '加载更早消息').click();
   await expect(page.getByText('更早消息')).toBeVisible();
   await expect(page.getByText('最近消息')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('回答已收到');
+  revised = true;
+  await page.evaluate(value => window.emitTestSession({ type: 'state', session: value }),
+    { ...session, historyRevision: '2'.repeat(64) });
+  await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('已回答');
+  await expect(page.getByText('迟到的后台任务通知')).toBeVisible();
   await expect(button(page, '加载更早消息')).toHaveCount(0);
 });
 

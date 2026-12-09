@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { startClaudeAcpHost } from './server.mjs';
 import { mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 
@@ -13,6 +14,46 @@ test('same content and time cannot prove web and terminal turns are identical', 
   const native = [turn('cli', '2026-01-01T00:00:00Z'), turn('web-native', '2026-01-01T00:00:10Z')];
   const web = turn('web', '2026-01-01T00:00:09Z');
   assert.deepEqual(mergeClaudeHistory([web], native).map(t => t.id), ['cli', 'web', 'web-native']);
+});
+
+test('interleaved notification replies stay on their native parent branches', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-parent-'));
+  try {
+    const cwd = join(root, 'workspace'), sessionId = randomUUID();
+    const project = join(root, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+    await mkdir(project, { recursive: true });
+    const row = (type, content, parentUuid, extra = {}) => ({ type, cwd, sessionId, uuid: randomUUID(), parentUuid,
+      timestamp: '2026-01-01T00:00:00Z', message: { content }, ...extra });
+    const question = row('user', 'ordinary question');
+    const notice = row('user', '<task-notification>task finished</task-notification>', question.uuid, { turnOrigin: 'task_notification' });
+    const answer = row('assistant', 'ordinary answer', question.uuid);
+    const next = row('user', 'next question', answer.uuid);
+    const noticeReply = row('assistant', 'notification reply', notice.uuid);
+    const nextReply = row('assistant', 'next answer', next.uuid);
+    await writeFile(join(project, sessionId + '.jsonl'), [question, notice, answer, next, noticeReply, nextReply].map(x => JSON.stringify(x) + '\n').join(''));
+    const { turns } = await readClaudeNativeHistory(root, cwd, sessionId);
+    assert.deepEqual(turns.map(turn => [turn.prompt, turn.items.map(item => item.text)]),
+      [['ordinary question', ['ordinary answer']], ['next question', ['next answer']]]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('proven local command stderr is excluded from the title while user quotes survive', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-stderr-'));
+  try {
+    const cwd = join(root, 'workspace'), sessionId = randomUUID();
+    const project = join(root, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+    await mkdir(project, { recursive: true });
+    const user = (content, parentUuid, isMeta) => ({ type: 'user', cwd, sessionId, uuid: randomUUID(), parentUuid, isMeta, message: { content } });
+    const caveat = user('<local-command-caveat>local only</local-command-caveat>', null, true);
+    const command = user('<command-name>/clear</command-name><command-message>clear</command-message>', caveat.uuid);
+    const stderr = user('<local-command-stderr>failed</local-command-stderr>', command.uuid);
+    const question = user('first ordinary question', stderr.uuid);
+    const quote = user('<local-command-stderr>user quote</local-command-stderr>', question.uuid);
+    await writeFile(join(project, sessionId + '.jsonl'), [caveat, command, stderr, question, quote].map(x => JSON.stringify(x) + '\n').join(''));
+    const history = await readClaudeNativeHistory(root, cwd, sessionId);
+    assert.equal(history.title, question.message.content);
+    assert.deepEqual(history.turns.map(turn => turn.prompt), [question.message.content, quote.message.content]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('active native import skips local commands and follows terminal turns through handoff', async () => {
@@ -109,7 +150,7 @@ test('completed notifications deduplicate UUIDs and native message IDs while kee
   ]);
 });
 
-test('local Claude direct import merges notifications read-only and hands off a single native parent chain', async () => {
+test('local Claude direct import merges notifications read-only and hands off a single native parent chain', async t => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-claude-native-'));
   const workspace = join(root, 'workspace'), config = join(root, 'config'), state = join(root, 'state');
   const project = join(config, 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'));
@@ -118,6 +159,7 @@ test('local Claude direct import merges notifications read-only and hands off a 
   const calls = join(root, 'adapter-calls'), registry = join(config, 'sessions');
   const token = 'x'.repeat(40), previousConfig = process.env.CLAUDE_CONFIG_DIR;
   let host;
+  const fsPromises = createRequire(import.meta.url)('node:fs/promises');
   try {
     await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(registry);
     const rows = [
@@ -125,6 +167,8 @@ test('local Claude direct import merges notifications read-only and hands off a 
       { type: 'assistant', uuid: randomUUID(), cwd: workspace, sessionId: nativeId, timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', content: [{ type: 'text', text: 'old answer' }, { type: 'tool_use', id: 'tool', name: 'Bash', input: { command: 'pwd' } }] } },
       { type: 'user', uuid: randomUUID(), cwd: workspace, sessionId: nativeId, timestamp: '2026-01-01T00:00:02Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool', content: '/workspace' }] } },
     ];
+    rows[1].parentUuid = rows[0].uuid;
+    rows[2].parentUuid = rows[1].uuid;
     const notification = (task, second, parentUuid) => {
       const row = { cwd: workspace, sessionId: nativeId };
       const input = { ...row, type: 'user', uuid: randomUUID(), parentUuid, turnOrigin: 'task_notification',
@@ -222,7 +266,48 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(web.claudeWriter.owner, 'cocell');
     const webHead = JSON.parse((await readFile(transcript, 'utf8')).trim().split('\n').at(-1));
     assert.equal(webHead.parentUuid, later.at(-1).uuid);
-    const writer = mode => request(`/sessions/${webId}/writer`, { mode });
+    await t.test('a dispatched web input has one native-linked turn', () => {
+      const matches = web.turns.filter(turn => turn.prompt === prompt.prompt);
+      assert.deepEqual(matches.map(turn => [turn.id, turn.nativeTurnId]), [[prompt.id, webHead.uuid]]);
+    });
+    await t.test('stop before native head inspection finishes never dispatches the prompt', async () => {
+      const beforeStop = await readFile(transcript);
+      const callsBeforeStop = await readFile(calls, 'utf8');
+      const open = fsPromises.open;
+      const { promise: inspecting, resolve: entered } = Promise.withResolvers();
+      const { promise: resumed, resolve: resume } = Promise.withResolvers();
+      fsPromises.open = async (path, ...args) => {
+        if (path === transcript) {
+          fsPromises.open = open;
+          syncBuiltinESMExports();
+          entered();
+          await resumed;
+        }
+        return open(path, ...args);
+      };
+      syncBuiltinESMExports();
+      const id = randomUUID();
+      try {
+        assert.equal((await request(`/sessions/${webId}/turns`, { id, cwd: workspace, prompt: 'stop before dispatch' })).status, 200);
+        await Promise.race([inspecting, delay(3000, undefined, { ref: false }).then(() => assert.fail('head inspection did not start'))]);
+        assert.equal((await request(`/sessions/${webId}/stop`, {})).status, 200);
+        resume();
+        let stopped;
+        for (let i = 0; i < 100; i++) {
+          stopped = (await read()).turns.find(turn => turn.id === id);
+          if (stopped?.status !== 'running') break;
+          await delay(15);
+        }
+        assert.equal(stopped?.status, 'cancelled');
+        assert.equal((await readFile(calls, 'utf8')).split('session/prompt').length, callsBeforeStop.split('session/prompt').length);
+        assert.deepEqual(await readFile(transcript), beforeStop);
+      } finally {
+        fsPromises.open = open;
+        syncBuiltinESMExports();
+        resume();
+      }
+    });
+    const writer = (mode, confirmUnanchored) => request(`/sessions/${webId}/writer`, { mode, confirmUnanchored });
     const pidFile = join(registry, process.pid + '.json');
     const stat = await readFile('/proc/self/stat', 'utf8');
     const procStart = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
@@ -256,21 +341,26 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(blocked.status, 409);
     assert.equal((await blocked.json()).code, 'SESSION_ACTIVE');
     assert.equal((await writer('cocell')).status, 409);
-    const cli = { ...webHead, uuid: randomUUID(), parentUuid: webHead.uuid, message: { content: 'cli continuation' } };
+    const cli = { ...webHead, uuid: randomUUID(), parentUuid: webHead.uuid, message: { content: 'resumed on web' } };
     await appendFile(transcript, encode([cli]));
     await unlink(pidFile);
     assert.equal((await writer('cocell')).status, 200);
-    const next = await request(`/sessions/${webId}/turns`, { ...prompt, id: randomUUID(), prompt: 'resumed on web' });
+    const nextId = randomUUID();
+    const next = await request(`/sessions/${webId}/turns`, { ...prompt, id: nextId, prompt: 'resumed on web' });
     assert.equal(next.status, 200);
     for (let i = 0; i < 100 && (await read()).turns.at(-1).status === 'running'; i++) await delay(15);
     assert.equal((await read()).turns.at(-1).status, 'completed');
     const resumed = (await read()).turns;
-    assert.equal(resumed.filter(value => value.prompt === 'cli continuation').length, 1);
-    assert.equal(resumed.filter(value => value.prompt === 'resumed on web').length, 2); // No provable ACP/native identity.
-    assert.equal(JSON.parse((await readFile(transcript, 'utf8')).trim().split('\n').at(-1)).parentUuid, cli.uuid);
+    const nextNative = JSON.parse((await readFile(transcript, 'utf8')).trim().split('\n').at(-1));
+    assert.equal(nextNative.parentUuid, cli.uuid);
+    assert.deepEqual(new Set(resumed.filter(value => value.prompt === 'resumed on web').map(value => value.id)), new Set([cli.uuid, nextId]));
+    assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).turns.find(value => value.id === nextId).nativeTurnId, nextNative.uuid);
+    const olderPage = await fetch(`http://127.0.0.1:${host.port}/sessions/${webId}?limit=20&cursor=before:${nextNative.uuid}`,
+      { headers: { authorization: 'Bearer ' + token } }).then(response => response.json());
+    assert.ok(olderPage.turns.some(turn => turn.id === cli.uuid), 'an earlier cursor can still name the native UUID');
     assert.equal((await writer('terminal')).status, 200);
     await appendFile(transcript, encode([{ ...cli, uuid: randomUUID(), parentUuid: rows[0].uuid }]));
-    const diverged = await writer('cocell');
+    const diverged = await writer('cocell', true);
     assert.equal(diverged.status, 409);
     assert.equal((await diverged.json()).code, 'BRANCH_DIVERGED');
     assert.equal((await read()).claudeWriter.mode, 'terminal');
@@ -304,6 +394,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfig;
     await rm(root, { recursive: true, force: true });
   }
+
 });
 
 test('a paged local history remains readable above the connector response threshold', async () => {
@@ -338,6 +429,18 @@ test('a paged local history remains readable above the connector response thresh
     assert.equal(turns.length, 30);
     assert.equal(turns[0].prompt, 'question 0');
     assert.equal(turns.at(-1).items[0].text.length, 300003);
+    const current = () => req(`/sessions/${webId}?limit=5`).then(response => response.json());
+    const before = await current();
+    const input = { ...rows[0], uuid: randomUUID(), parentUuid: rows[0].uuid, turnOrigin: 'task_notification',
+      message: { content: '<task-notification><task-id>late</task-id><status>completed</status></task-notification>' } };
+    const reply = { ...rows[1], uuid: randomUUID(), parentUuid: input.uuid,
+      message: { id: 'msg-late', stop_reason: 'end_turn', content: [{ type: 'text', text: 'late notification' }] } };
+    await appendFile(join(project, nativeId + '.jsonl'), [input, reply].map(row => JSON.stringify(row) + '\n').join(''));
+    const after = await current();
+    assert.deepEqual(after.turns, before.turns);
+    assert.equal(after.nextCursor, before.nextCursor);
+    assert.match(after.historyRevision, /^[a-f0-9]{64}$/);
+    assert.notEqual(after.historyRevision, before.historyRevision);
   } finally {
     await host?.close();
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
@@ -394,7 +497,7 @@ test('legacy writer with an unconfirmed web turn cannot reattach using an old he
   }
 });
 
-test('legacy web history without a writer has an unknown anchor and cannot silently resume', async () => {
+test('legacy web history can reattach only after explicitly confirming its unanchored history', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-claude-no-writer-'));
   const workspace = join(root, 'workspace'), config = join(root, 'config'), state = join(root, 'state');
   const project = join(config, 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'));
@@ -403,7 +506,8 @@ test('legacy web history without a writer has an unknown anchor and cannot silen
   try {
     await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(join(config, 'sessions')); await mkdir(state);
     const now = new Date().toISOString();
-    await writeFile(join(project, nativeId + '.jsonl'), JSON.stringify({ type: 'user', uuid: randomUUID(), cwd: workspace,
+    const head = randomUUID();
+    await writeFile(join(project, nativeId + '.jsonl'), JSON.stringify({ type: 'user', uuid: head, cwd: workspace,
       sessionId: nativeId, timestamp: now, message: { content: 'terminal branch' } }) + '\n');
     await writeFile(join(state, webId + '.json'), JSON.stringify({ id: webId, cwd: workspace, threadId: nativeId,
       turns: [{ id: randomUUID(), prompt: 'old web turn', images: [], status: 'completed', items: [], startedAt: now }] }));
@@ -413,10 +517,15 @@ test('legacy web history without a writer has an unknown anchor and cannot silen
     host = await startClaudeAcpHost({ directory: state, workspace, localToken: token, port: 0 });
     const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' };
     for (const id of [webId, importedWebId]) {
-      const response = await fetch(`http://127.0.0.1:${host.port}/sessions/${id}/writer`, { method: 'POST', headers, body: JSON.stringify({ mode: 'cocell' }) });
+      const writer = (body) => fetch(`http://127.0.0.1:${host.port}/sessions/${id}/writer`, { method: 'POST', headers, body: JSON.stringify(body) });
+      const response = await writer({ mode: 'cocell' });
       assert.equal(response.status, 409);
       assert.equal((await response.json()).code, 'ACTIVITY_UNKNOWN');
       assert.deepEqual(JSON.parse(await readFile(join(state, id + '.json'), 'utf8')).writer, { mode: 'terminal' });
+      const recovered = await writer({ mode: 'cocell', confirmUnanchored: true });
+      assert.equal(recovered.status, 200);
+      assert.deepEqual(JSON.parse(await readFile(join(state, id + '.json'), 'utf8')).writer,
+        { mode: 'cocell', headUuid: head, headConfirmed: true });
     }
   } finally {
     await host?.close();

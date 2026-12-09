@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -64,23 +65,41 @@ export async function readClaudeNativeHistory(configDirectory, cwd, sessionId) {
 }
 
 /** Inspect the latest conversational record and its ancestry for a writer handoff. */
-export async function readClaudeConversationHead(configDirectory, cwd, sessionId, ancestor) {
+export async function readClaudeConversationHead(configDirectory, cwd, sessionId, ancestor, { capture = false, baseline } = {}) {
   const { value } = await readTranscript(transcriptPath(configDirectory, cwd, sessionId), bytes => {
     const parents = new Map();
-    let headUuid;
-    for (const record of transcriptRecords(bytes, cwd, sessionId)) {
+    const candidates = new Set();
+    const digest = value => createHash('sha256').update(value).digest('hex');
+    // A null baseline means the transcript did not exist before dispatch.
+    const appended = baseline === null || (baseline && bytes.length > baseline.size
+      && (!baseline.size || bytes[baseline.size - 1] === 10) && digest(bytes.subarray(0, baseline.size)) === baseline.digest);
+    let headUuid, recordCount = 0;
+    const records = !bytes.length && capture ? [] : transcriptRecords(bytes, cwd, sessionId);
+    for (const record of records) {
+      const index = recordCount++;
       if (record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
+      if (appended && index >= (baseline?.recordCount ?? 0) && record.type === 'user' && !record.isMeta
+        && record.turnOrigin !== 'task_notification'
+        && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())) {
+        if (!parents.has(record.uuid)) candidates.add(record.uuid);
+        else candidates.add(undefined);
+      }
       parents.set(record.uuid, record.parentUuid ?? record.logicalParentUuid);
       if (record.type === 'user' || record.type === 'assistant') headUuid = record.uuid;
     }
-    if (!headUuid) throw new Error('无法确认 Claude 会话父链');
-    if (!ancestor) return { headUuid, follows: true };
+    if (!headUuid && !capture) throw new Error('无法确认 Claude 会话父链');
+    const checkpoint = capture ? { size: bytes.length, digest: digest(bytes), recordCount } : undefined;
+    if (!ancestor && !appended) return { headUuid, follows: true, checkpoint };
     const seen = new Set();
-    for (let node = headUuid; node && !seen.has(node); node = parents.get(node)) {
-      if (node === ancestor) return { headUuid, follows: true };
+    let node = headUuid;
+    while (node && parents.has(node) && !seen.has(node) && node !== ancestor) {
       seen.add(node);
+      node = parents.get(node);
     }
-    return { headUuid, follows: false };
+    const follows = ancestor ? node === ancestor : !node;
+    const [candidate] = candidates;
+    const nativeTurnId = follows && candidates.size === 1 && seen.has(candidate) ? candidate : undefined;
+    return { headUuid, follows, checkpoint, nativeTurnId };
   });
   return value;
 }
@@ -89,18 +108,21 @@ function importHistory(records, modifiedAt) {
   const turns = [];
   const tools = new Map();
   const localCommands = new Set(), metaRecords = new Set();
-  let current, incomplete = false, recordIndex = 0;
+  const owners = new Map();
+  let incomplete = false, recordIndex = 0;
   for (const record of records) {
     const recordId = record.uuid || `native-record-${recordIndex++}`;
     if (record.isSidechain || record.type === 'attachment' || (record.type === 'system' && record.subtype === 'compact_boundary')) incomplete = true;
     if (record.isMeta && record.uuid && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string'
       && /^<local-command-caveat>[\s\S]*<\/local-command-caveat>$/i.test(part.text.trim()))) metaRecords.add(record.uuid);
-    if (record.isSidechain || record.isMeta || !['user', 'assistant'].includes(record.type)) continue;
+    if (record.isSidechain) continue;
+    const owner = owners.get(record.parentUuid ?? record.logicalParentUuid);
     if (record.type === 'user' && record.turnOrigin === 'task_notification') {
       // Project completed notification branches separately using the Box reader.
-      current = undefined;
       continue;
     }
+    if (owner) owners.set(recordId, owner);
+    if (record.isMeta || !['user', 'assistant'].includes(record.type)) continue;
     const content = contentParts(record);
     if (!content) continue;
     const stamp = validTimestamp(record.timestamp) ? record.timestamp : new Date(0).toISOString();
@@ -112,12 +134,13 @@ function importHistory(records, modifiedAt) {
         // command pair linked to a metadata record; output must link to it.
         const command = /^<command-name>\/([^<]+)<\/command-name>\s*<command-message>([^<]+)<\/command-message>(?:\s*<command-args>[^<]*<\/command-args>)?$/i.exec(trimmed);
         if (command && command[1] === command[2] && metaRecords.has(record.parentUuid)) { localCommands.add(recordId); continue; }
-        if (localCommands.has(record.parentUuid) && /^<local-command-stdout>[\s\S]*<\/local-command-stdout>$/i.test(trimmed)) continue;
+        if (localCommands.has(record.parentUuid) && /^<local-command-(stdout|stderr)>[\s\S]*<\/local-command-\1>$/i.test(trimmed)) continue;
         if (!trimmed) continue;
         if (input) input.prompt += '\n' + text;
         else {
-          current = input = { id: recordId, prompt: text, images: [], status: 'completed', items: [], startedAt: stamp, completedAt: stamp };
-          turns.push(current);
+          input = { id: recordId, prompt: text, images: [], status: 'completed', items: [], startedAt: stamp, completedAt: stamp };
+          owners.set(recordId, input);
+          turns.push(input);
         }
       } else if (record.type === 'user' && part.type === 'tool_result') {
         const item = tools.get(part.tool_use_id);
@@ -129,19 +152,19 @@ function importHistory(records, modifiedAt) {
         }
       } else if (record.type === 'user') {
         incomplete = true;
-      } else if (record.type === 'assistant' && current) {
+      } else if (record.type === 'assistant' && owner) {
         if ((part.type === 'text' || part.type === 'thinking') && typeof (part.text ?? part.thinking) === 'string') {
-          current.items.push({ id: recordId + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking });
+          owner.items.push({ id: recordId + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking });
         } else if (part.type === 'tool_use') {
           const id = typeof part.id === 'string' ? part.id : recordId + '-' + index;
           const item = part.name === 'Bash'
             ? { id, type: 'command_execution', command: part.input?.command ?? '', aggregated_output: '', status: 'in_progress' }
             : { id, type: 'mcp_tool_call', server: 'claude', tool: part.name ?? 'tool', arguments: part.input ?? {}, status: 'in_progress' };
-          tools.set(id, item); current.items.push(item);
+          tools.set(id, item); owner.items.push(item);
         } else if (!['text', 'thinking'].includes(part.type)) {
-          current.items.push({ id: recordId + '-' + index, type: 'agent_message', text: '[此历史内容暂不支持显示]' });
+          owner.items.push({ id: recordId + '-' + index, type: 'agent_message', text: '[此历史内容暂不支持显示]' });
         }
-        current.completedAt = stamp;
+        owner.completedAt = stamp;
       }
     }
   }
@@ -256,8 +279,12 @@ export function createClaudeHistoryReader(configDirectory) {
 /** Preserve ACP turns and their control state, while inserting native terminal turns. */
 export function mergeClaudeHistory(saved, native, userRecordIds = new Set()) {
   const nativeIds = new Set(native.map(turn => turn.id));
-  const turns = [...native];
-  for (const turn of saved) if (!nativeIds.has(turn.id) && !userRecordIds.has(turn.id)) turns.push(turn);
+  const linked = new Map(saved.filter(turn => turn.nativeTurnId).map(turn => [turn.nativeTurnId, turn]));
+  const turns = native.map(turn => {
+    const web = linked.get(turn.id);
+    return web ? { ...web, items: web.items.length ? web.items : turn.items } : turn;
+  });
+  for (const turn of saved) if (!nativeIds.has(turn.id) && !nativeIds.has(turn.nativeTurnId) && !userRecordIds.has(turn.id)) turns.push(turn);
   return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 }
 

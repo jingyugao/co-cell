@@ -3,7 +3,6 @@ import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const maxBytes = 64 * 1024 * 1024;
 
 function transcriptPath(configDirectory, cwd, sessionId) {
   if (!idPattern.test(sessionId)) throw new Error('原生会话 ID 无效');
@@ -15,7 +14,7 @@ async function readTranscript(path, project, cached) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat({ bigint: true });
-    if (!info.isFile() || info.size > BigInt(maxBytes)) throw new Error('原生会话历史不可读取或过大');
+    if (!info.isFile() || info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('原生会话历史不可读取或过大');
     const version = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
     if (cached?.version === version) return cached;
     // Read only the size observed at open, even if Claude keeps appending.
@@ -89,10 +88,13 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
 function importHistory(records, modifiedAt) {
   const turns = [];
   const tools = new Map();
+  const localCommands = new Set(), metaRecords = new Set();
   let current, incomplete = false, recordIndex = 0;
   for (const record of records) {
     const recordId = record.uuid || `native-record-${recordIndex++}`;
     if (record.isSidechain || record.type === 'attachment' || (record.type === 'system' && record.subtype === 'compact_boundary')) incomplete = true;
+    if (record.isMeta && record.uuid && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string'
+      && /^<local-command-caveat>[\s\S]*<\/local-command-caveat>$/i.test(part.text.trim()))) metaRecords.add(record.uuid);
     if (record.isSidechain || record.isMeta || !['user', 'assistant'].includes(record.type)) continue;
     if (record.type === 'user' && record.turnOrigin === 'task_notification') {
       // Project completed notification branches separately using the Box reader.
@@ -105,8 +107,13 @@ function importHistory(records, modifiedAt) {
     let input;
     for (const [index, part] of content.entries()) {
       if (record.type === 'user' && part.type === 'text' && typeof part.text === 'string') {
-        const text = part.text.replace(/<(local-command-caveat|local-command-stdout|command-name|command-message|command-args|system-reminder|ide_opened_file|ide_selection)\b[^>]*>[\s\S]*?<\/\1>/gi, '').trim();
-        if (!text || /^<task-notification\b/i.test(text)) continue;
+        const text = part.text, trimmed = text.trim();
+        // A command-shaped quote alone proves nothing. Require a complete
+        // command pair linked to a metadata record; output must link to it.
+        const command = /^<command-name>\/([^<]+)<\/command-name>\s*<command-message>([^<]+)<\/command-message>(?:\s*<command-args>[^<]*<\/command-args>)?$/i.exec(trimmed);
+        if (command && command[1] === command[2] && metaRecords.has(record.parentUuid)) { localCommands.add(recordId); continue; }
+        if (localCommands.has(record.parentUuid) && /^<local-command-stdout>[\s\S]*<\/local-command-stdout>$/i.test(trimmed)) continue;
+        if (!trimmed) continue;
         if (input) input.prompt += '\n' + text;
         else {
           current = input = { id: recordId, prompt: text, images: [], status: 'completed', items: [], startedAt: stamp, completedAt: stamp };
@@ -248,30 +255,9 @@ export function createClaudeHistoryReader(configDirectory) {
 
 /** Preserve ACP turns and their control state, while inserting native terminal turns. */
 export function mergeClaudeHistory(saved, native, userRecordIds = new Set()) {
-  const used = new Set(), matches = new Map();
-  const nativeIds = new Map(native.map((turn, index) => [turn.id, index]));
-  for (const [index, turn] of saved.entries()) {
-    const nativeIndex = nativeIds.get(turn.id);
-    if (nativeIndex !== undefined && !matches.has(nativeIndex)) { matches.set(nativeIndex, index); used.add(index); }
-  }
-  for (const [index, turn] of saved.entries()) {
-    if (used.has(index) || userRecordIds.has(turn.id)) continue;
-    const candidates = native.flatMap((item, i) => {
-      const distance = Math.abs(Date.parse(item.startedAt) - Date.parse(turn.startedAt));
-      return !matches.has(i) && item.prompt === turn.prompt && distance < 60000 ? [{ i, distance }] : [];
-    }).sort((a, b) => a.distance - b.distance);
-    // A tie cannot establish which native message belongs to the ACP turn.
-    if (candidates.length && candidates[0].distance !== candidates[1]?.distance) {
-      matches.set(candidates[0].i, index); used.add(index);
-    }
-  }
-  const turns = native.map((turn, index) => {
-    const match = matches.get(index);
-    // Imported turns are native projections and must reflect subsequent replies.
-    return match === undefined || saved[match].id === turn.id ? turn : saved[match];
-  });
-  for (const [index, turn] of saved.entries()) if (!used.has(index) && !userRecordIds.has(turn.id)
-    && !/^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(turn.prompt)) turns.push(turn);
+  const nativeIds = new Set(native.map(turn => turn.id));
+  const turns = [...native];
+  for (const turn of saved) if (!nativeIds.has(turn.id) && !userRecordIds.has(turn.id)) turns.push(turn);
   return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 }
 

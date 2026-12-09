@@ -1301,7 +1301,7 @@ export class SessionManager {
       // preserves titles edited by the user while the native history was loading.
       if (session.agentKind === 'claude-code' && page.nativeId && this.state.replaceSessionTitle
         && /^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(session.title)) {
-        const prompt = page.turns.find(turn => turn.turnOrigin !== 'task_notification' && turn.prompt.trim())?.prompt;
+        const prompt = page.title ?? (!page.nextCursor ? page.turns.find(turn => turn.turnOrigin !== 'task_notification' && turn.prompt.trim())?.prompt : undefined);
         const title = prompt?.trim().slice(0, 100);
         if (title && !/^<(?:local-command-|command-name|command-message|command-args)\b/i.test(title)) {
           try {
@@ -1314,7 +1314,7 @@ export class SessionManager {
       }
       const view = session.agentKind === 'claude-code'
         ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeWriter: page.claudeWriter,
-          status: sessionStatusFromTurns(page.turns), historyNextCursor: null }
+          status: sessionStatusFromTurns(page.turns), historyNextCursor: page.nextCursor ?? null }
         : this.nativeSessionView(metadata, page);
       if (page.status === 'active') view.status = 'running';
       if (watch) watch.snapshot = view;
@@ -1454,7 +1454,7 @@ export class SessionManager {
 
   async olderTurns(id: string, cursor: string): Promise<SessionTurnPage> {
     const session = await this.readMetadata(id);
-    if (this.registeredHostSession(session) && session.agentKind !== 'claude-code') {
+    if (this.registeredHostSession(session)) {
       const page = await this.requireRegisteredHost().history(session, cursor, 20);
       return { turns: this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
     }
@@ -2466,7 +2466,7 @@ export class SessionManager {
     if (registered || stored.agentKind === 'claude-code') {
       const view = registered ? await this.readRegisteredHostSession(stored, watch)
         : await this.readClaudeSession(stored, watch);
-      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter,
+      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter, view.historyNextCursor,
         !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
       if (this.subscriptionPolls.get(id) === watch && watch.last !== key) {
         watch.last = key;

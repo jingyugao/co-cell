@@ -391,7 +391,7 @@ export default function App() {
   const nativeHistoryManaged = nativeConnectEnabled && historyReady;
   const { session, setSession, connected: streamConnected, loadOlder, loadingOlder, loadingHistory } = useSessionStream({
     selected, enabled: !loading, historyReady, native: nativeEnabled, nativeHistoryManaged,
-    hostCodex: Boolean(hostProject && agentKind === 'codex'),
+    hostHistory: Boolean(hostProject),
     onState: async () => { await refreshWorkspace(); }, onError: setError,
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;

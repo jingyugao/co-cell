@@ -60,3 +60,21 @@ test('repeated additional user inputs stay ordered when histories and live state
   const advanced = mergeSession({ ...base, turns: [running] }, { ...base, turns: [newer] });
   assert.deepEqual(advanced.turns[0].additionalUserInputs, ['补充', '补充', '再次补充']);
 });
+
+
+test('registered Claude keeps loaded older pages through SSE updates', () => {
+  const local = { ...base, agentKind: 'claude-code' as const, settings: { ...base.settings, executionMode: 'local' as const } };
+  const older = turn('older', '2026-09-23T00:00:00.000Z'), latest = turn('latest', now);
+  const merged = mergeSession({ ...local, turns: [older, latest], historyNextCursor: 'before:older' },
+    { ...local, turns: [{ ...latest, prompt: 'updated' }], historyNextCursor: 'before:latest' }, true);
+  assert.deepEqual(merged.turns.map(item => item.id), ['older', 'latest']);
+  assert.equal(merged.turns[1].prompt, 'updated');
+  assert.equal(merged.historyNextCursor, 'before:older');
+});
+
+test('the first Host history page replaces an empty metadata cursor', () => {
+  const local = { ...base, agentKind: 'claude-code' as const, settings: { ...base.settings, executionMode: 'local' as const } };
+  const merged = mergeSession({ ...local, turns: [], historyNextCursor: null },
+    { ...local, turns: [turn('latest', now)], historyNextCursor: 'before:latest' }, true);
+  assert.equal(merged.historyNextCursor, 'before:latest');
+});

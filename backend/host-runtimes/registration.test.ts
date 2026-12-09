@@ -156,6 +156,8 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
   let writer = { mode: 'cocell', owner: 'idle' };
+  let claudeNextCursor: string | null = 'before:first';
+  const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
   const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
@@ -166,7 +168,9 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
       : operation.action === 'import' ? { nativeId, ...(operation.agentKind === 'claude-code' && { title: '<local-command-caveat>bad title' }) } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
       : operation.action === 'claude-writer' ? { claudeWriter: writer }
-      : { nativeId, turns: operation.agentKind === 'claude-code' ? claudeTurns : [], status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined };
+      : { nativeId, turns: operation.agentKind === 'claude-code' ? operation.cursor?.endsWith('before:first') ? [olderTurn] : claudeTurns : [],
+        nextCursor: operation.agentKind === 'claude-code' && !operation.cursor?.endsWith('before:first') ? claudeNextCursor : null,
+        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined };
     ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
   });
   const response = await f.request('/api/config?projectId=' + workspace.projectId, 'GET', operator);
@@ -205,7 +209,22 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           }
         };
         await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
+        claudeNextCursor = 'before:changed';
+        const cursorUpdate = async () => {
+          for (;;) {
+            const event = await reader.read();
+            if (event.done) throw new Error('SSE ended before the cursor update');
+            if (new TextDecoder().decode(event.value).includes('before:changed')) return;
+          }
+        };
+        await Promise.race([cursorUpdate(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE cursor update timed out')), 4000))]);
       } finally { controller.abort(); await reader.cancel().catch(() => {}); }
+      claudeNextCursor = 'before:first';
+      const paged = await (await f.request(path, 'GET', operator)).json();
+      assert.equal(paged.historyNextCursor, 'before:first');
+      const older = await (await f.request(path + '/turns?cursor=before%3Afirst', 'GET', operator)).json();
+      assert.equal(older.turns[0].prompt, 'older page');
+      assert.equal(older.nextCursor, null);
       assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');

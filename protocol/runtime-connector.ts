@@ -91,6 +91,14 @@ export type ClaudeWriterState = z.infer<typeof claudeWriterState>;
 export const nativeConversationDiscovery = operation.extend({ cursor });
 export interface NativeConversationCandidate { nativeId: string; title: string; updatedAt: string }
 export interface NativeConversationPage { conversations: NativeConversationCandidate[]; nextCursor?: string | null }
+
+// Claude pagination is opt-in via this cursor prefix, preserving old v1 peers.
+export const claudeHistoryCursorPrefix = 'cocell-page-v1:';
+
+// Optional v1 history transport for a single page too large for one frame.
+// Each cursor is opaque, short-lived and scoped to the same session.
+export const claudeHistoryFragment = z.object({ nativeId: z.uuid().nullable(), fragment: z.string().max(700_000),
+  nextFragment: z.string().max(4096).nullable() });
 export const executionOperation = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('claude-defaults'), agentKind: z.literal('claude-code') }),
   z.strictObject({ action: z.literal('codex-models'), agentKind: z.literal('codex') }),

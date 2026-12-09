@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
+import { constants as bufferConstants } from 'node:buffer';
 import { z } from 'zod';
 import type { AgentKind, Session, Settings, Turn } from '../../protocol/types.js';
 import type { UserInputRequest } from '../../protocol/user-input-types.js';
-import { claudeWriterState, type ClaudeWriterState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
+import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeWriterState, type ClaudeWriterState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import { mapAppServerTurn } from '../execution/container-runtime.js';
 import { claudeModelDefaults, claudeModelRequest } from '../execution/claude-box.js';
@@ -26,7 +27,7 @@ export function stableHostId(...parts: string[]) {
 }
 
 const history = z.object({ nativeId: z.uuid().nullable(), turns: z.array(z.unknown()), nextCursor: z.string().nullish(), status: z.string().optional(),
-  questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional(), claudeWriter: claudeWriterState.optional() });
+  questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional(), claudeWriter: claudeWriterState.optional(), title: z.string().max(100).optional() });
 const candidatePage = z.object({ conversations: z.array(z.object({ nativeId: z.uuid(), title: z.string(), updatedAt: z.string() })), nextCursor: z.string().nullish() });
 const binding = z.object({ nativeId: z.uuid(), title: z.string().optional() });
 const acceptedTurn = z.object({ nativeId: z.uuid().optional(), turnId: z.string().min(1) });
@@ -60,7 +61,31 @@ export class RegisteredHostExecution {
 
   async history(session: Session, cursor?: string, limit?: number, signal?: AbortSignal) {
     const kind = session.agentKind ?? 'codex';
-    const result = verify(history, await this.request(session, { action: 'history', sessionId: session.id, agentKind: kind, cursor, limit }, signal));
+    const wireCursor = kind === 'claude-code' ? claudeHistoryCursorPrefix + (cursor ?? '') : cursor;
+    let raw = await this.request(session, { action: 'history', sessionId: session.id, agentKind: kind, cursor: wireCursor, limit }, signal);
+    if (kind === 'claude-code' && claudeHistoryFragment.safeParse(raw).success) {
+      const chunks: Buffer[] = [];
+      let total = 0, fragment = verify(claudeHistoryFragment, raw);
+      const nativeId = fragment.nativeId;
+      const seen = new Set<string>();
+      for (;;) {
+        if (fragment.nativeId !== nativeId || !/^[A-Za-z0-9+/]*={0,2}$/.test(fragment.fragment)) throw new HttpError(502, 'Host 历史分片无效');
+        const bytes = Buffer.from(fragment.fragment, 'base64');
+        total += bytes.length;
+        if (total > bufferConstants.MAX_LENGTH) throw new HttpError(502, 'Host 历史分片过大');
+        chunks.push(bytes);
+        if (!fragment.nextFragment) break;
+        if (seen.has(fragment.nextFragment)) throw new HttpError(502, 'Host 历史分片循环');
+        seen.add(fragment.nextFragment);
+        fragment = verify(claudeHistoryFragment, await this.request(session, { action: 'history', sessionId: session.id, agentKind: kind,
+          cursor: claudeHistoryCursorPrefix + fragment.nextFragment, limit }, signal));
+      }
+      let snapshot: any;
+      try { snapshot = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(502, 'Host 历史分片无效'); }
+      if (snapshot.threadId !== nativeId) throw new HttpError(502, 'Host 历史分片绑定不一致');
+      raw = { nativeId, turns: snapshot.turns, nextCursor: snapshot.nextCursor, claudeWriter: snapshot.claudeWriter, title: snapshot.title };
+    }
+    const result = verify(history, raw);
     if (session.threadId && session.threadId !== result.nativeId) throw new HttpError(409, 'Host 原生会话绑定与保存记录不符');
     if (!session.threadId && result.nativeId) await this.store.bindConversation(session, result.nativeId);
     const turns = kind === 'codex' ? result.turns.map(mapAppServerTurn) : result.turns as Turn[];

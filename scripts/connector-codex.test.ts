@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, open, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -9,6 +9,9 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { ConnectorCodex } from './connector-codex.ts';
 import { ConnectorExecution } from './connector-execution.ts';
+import { RegisteredHostExecution } from '../backend/host-runtimes/execution.ts';
+import type { HostGateway } from '../backend/host-runtimes/gateway.ts';
+import type { Session } from '../protocol/types.ts';
 import { AppServerRpcError } from '../packages/agentcore/src/index.mjs';
 
 const nativeId = '01a2591f-8ba4-7000-a296-b0e88851ef4b';
@@ -167,4 +170,78 @@ test('Codex writer conflict lets the same request retry, but a lost turn respons
   client.turnError = undefined;
   await assert.rejects(connector().execute(workspace, uncertain, signal), { status: 502, code: 'RESULT_UNKNOWN' });
   assert.equal(starts(), 3);
+});
+
+
+test('Claude history crosses the connector limit in bounded fragments without losing a large reply', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-connector-'));
+  const workspacePath = join(root, 'workspace'), config = join(root, 'config'), directory = join(root, 'connector');
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  const sessionId = randomUUID(), threadId = randomUUID(), projectId = randomUUID();
+  const workspace = { workspaceId: 'a'.repeat(64), projectId, path: workspacePath };
+  const project = join(config, 'projects', workspacePath.replace(/[^a-zA-Z0-9]/g, '-'));
+  const prompt = '问'.repeat(3 * 1024 * 1024), reply = '超'.repeat(3 * 1024 * 1024);
+  const now = new Date().toISOString(), userId = randomUUID();
+  await mkdir(workspacePath); await mkdir(project, { recursive: true }); await mkdir(join(config, 'sessions')); await mkdir(join(directory, 'bindings'), { recursive: true });
+  await writeFile(join(project, threadId + '.jsonl'), [
+    { type: 'user', uuid: userId, cwd: workspacePath, sessionId: threadId, timestamp: now, message: { content: prompt } },
+    { type: 'assistant', uuid: randomUUID(), parentUuid: userId, cwd: workspacePath, sessionId: threadId, timestamp: now,
+      message: { content: [{ type: 'text', text: reply }] } },
+  ].map(row => JSON.stringify(row) + '\n').join(''));
+  process.env.CLAUDE_CONFIG_DIR = config;
+  const connector = Reflect.construct(ConnectorExecution, [directory, undefined, process.execPath, process.execPath]) as ConnectorExecution;
+  try {
+    const signal = new AbortController().signal;
+    await connector.execute(workspace, { action: 'import', agentKind: 'claude-code', sessionId, sourceNativeId: threadId, requestId: randomUUID() }, signal);
+    let frames = 0;
+    const gateway = { dispatch: async (_projectId: string, operation: any, currentSignal?: AbortSignal) => {
+      const result = await connector.execute(workspace, operation, currentSignal ?? signal);
+      assert.ok(Buffer.byteLength(JSON.stringify(result)) < 8 * 1024 * 1024);
+      frames++;
+      return result;
+    } } as unknown as HostGateway;
+    const client = new RegisteredHostExecution(gateway);
+    const result = await client.history({ id: sessionId, projectId, threadId, agentKind: 'claude-code' } as Session, undefined, 20, signal);
+    assert.ok(frames > 1);
+    assert.equal(result.turns.length, 1);
+    assert.equal(result.turns[0].prompt, prompt);
+    assert.equal(result.turns[0].items[0].type, 'agent_message');
+    assert.equal((result.turns[0].items[0] as { text: string }).text, reply);
+  } finally {
+    await connector.close();
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Claude pagination is opt-in and an old connector response remains readable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-version-'));
+  const connector = Reflect.construct(ConnectorExecution, [root, undefined, process.execPath, process.execPath]) as ConnectorExecution;
+  const sessionId = randomUUID(), projectId = randomUUID(), threadId = randomUUID();
+  const workspace = { workspaceId: 'a'.repeat(64), projectId, path: root };
+  const calls: string[] = [];
+  (connector as any).claudeCall = async (_workspace: unknown, path: string) => {
+    calls.push(path);
+    return { threadId: null, turns: [], nextCursor: null };
+  };
+  try {
+    const signal = new AbortController().signal;
+    await connector.execute(workspace, { action: 'history', agentKind: 'claude-code', sessionId }, signal);
+    assert.equal(calls[0], '/sessions/' + sessionId);
+    await connector.execute(workspace, { action: 'history', agentKind: 'claude-code', sessionId, cursor: 'cocell-page-v1:', limit: 3 }, signal);
+    assert.match(calls[1], /\?limit=3$/);
+    let requestedCursor: string | undefined;
+    const gateway = { dispatch: async (_project: string, operation: { cursor?: string }) => {
+      requestedCursor = operation.cursor;
+      // Older Connectors ignore the Claude cursor and return the old shape.
+      return { nativeId: threadId, turns: [], nextCursor: null };
+    } } as unknown as HostGateway;
+    const page = await new RegisteredHostExecution(gateway).history({ id: sessionId, projectId, threadId, agentKind: 'claude-code' } as Session);
+    assert.equal(requestedCursor, 'cocell-page-v1:');
+    assert.deepEqual(page.turns, []);
+    assert.equal(page.nextCursor, null);
+  } finally {
+    await connector.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });

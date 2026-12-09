@@ -292,3 +292,28 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
   expect(requests).toEqual(['terminal', 'cocell']);
   expect(ui.count('POST', '/api/sessions/old-session/turns')).toBe(0);
 });
+
+test('WSL Claude pagination loads older history after an empty SSE snapshot', async ({ page, ui }) => {
+  const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
+    runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
+  ui.projects.set(project.id, project);
+  const turn = (id, prompt, startedAt) => ({ id, prompt, images: [], items: [], status: 'completed', startedAt });
+  const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
+    settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'idle' },
+    turns: [turn('recent', '最近消息', '2026-01-02T00:00:00Z')], historyNextCursor: 'before:recent' };
+  ui.sessions.set(session.id, session);
+  await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
+  await page.route('**/api/sessions/old-session/events', route => route.fulfill({ contentType: 'text/event-stream',
+    body: `data: ${JSON.stringify({ type: 'snapshot', session: { ...session, turns: [], historyNextCursor: null } })}\n\n` }));
+  await page.route('**/api/sessions/old-session/turns?cursor=*', route => route.fulfill({ json: {
+    turns: [turn('older', '更早消息', '2026-01-01T00:00:00Z')], nextCursor: null,
+  } }));
+  await page.goto('/sessions/old-session');
+  await expect(page.getByText('最近消息')).toBeVisible();
+  await button(page, '加载更早消息').click();
+  await expect(page.getByText('更早消息')).toBeVisible();
+  await expect(page.getByText('最近消息')).toBeVisible();
+  await expect(button(page, '加载更早消息')).toHaveCount(0);
+});

@@ -159,6 +159,19 @@ export class ProjectService {
     }, true);
   }
 
+  async archiveLocal(id: string) {
+    await this.mutateSandboxMetadata(id, project => {
+      if (project.executionMode !== 'local' || project.removedAt || project.status === 'deleting')
+        throw new HttpError(409, '项目当前不可归档');
+      if (project.status === 'archived') return;
+      const at = new Date().toISOString();
+      project.status = 'archived';
+      project.archivedAt = at;
+      project.completedAt = null;
+      project.lifecycleHistory = [...(project.lifecycleHistory ?? []), { id: randomUUID(), action: 'archived', at }];
+    });
+  }
+
   async releaseSandbox(id: string, sandbox: SandboxState): Promise<void> {
     await this.mutateSandboxMetadata(id, project => {
       if (project.sandbox?.id !== sandbox.id) throw new HttpError(409, '项目 Sandbox 引用已变化，请检查已释放的实例。');
@@ -360,8 +373,7 @@ export class ProjectService {
         const now = new Date().toISOString();
         if (input.status !== undefined && input.status !== project.status) {
           const from = project.status, to = input.status;
-          if (!((from === 'active' && to === 'completed') || (from === 'completed' && to === 'active')
-            || (from === 'archived' && to === 'active' && project.executionMode === 'local')))
+          if (!((from === 'active' && to === 'completed') || (from === 'completed' && to === 'active')))
             throw new HttpError(409, '项目只能在“使用中”和“已完成”之间切换；归档项目请使用恢复操作');
           project.status = to;
           project.completedAt = to === 'completed' ? now : null;

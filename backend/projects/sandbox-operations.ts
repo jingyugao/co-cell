@@ -101,8 +101,14 @@ export class ProjectSandboxOperations {
   private async execute(id: string, kind: ProjectSandboxOperation['kind'], options: OperationOptions): Promise<void> {
     // Only operations that can stop or replace the worker need an execution fence.
     // A standalone volume backup keeps Cellbox's existing consistency checks.
-    if (['checkpoint', 'release', 'restore', 'archive', 'delete'].includes(kind))
-      await this.deps.assertClaudeIdle?.(this.deps.projects.get(id));
+    if (this.deps.assertClaudeIdle && ['checkpoint', 'release', 'restore', 'archive', 'delete'].includes(kind)) {
+      const project = this.deps.projects.get(id);
+      // Only a fresh failed phase can bypass the release fence.
+      const observed = kind === 'release' && project.sandbox
+        ? await querySandbox(this.deps.runtime, { ...project.sandbox, phase: undefined }).catch(() => undefined)
+        : undefined;
+      if (observed?.phase !== 'failed') await this.deps.assertClaudeIdle(project);
+    }
     if (kind === 'delete') await this.deps.projects.markDeleting(id);
     else if (!(kind === 'restore' && this.deps.projects.get(id).removedAt)) this.deps.projects.assertAvailable(id);
     const project = this.deps.projects.get(id);

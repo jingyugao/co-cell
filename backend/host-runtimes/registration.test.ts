@@ -541,6 +541,51 @@ async function hostCli(f: Awaited<ReturnType<typeof fixture>>) {
   return { receipts, register, up };
 }
 
+test('WSL completion preserves the binding and archival rejects only that workspace', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { runtimeId, credential } = await (await f.pair(await f.code())).json();
+  const [first, second] = await Promise.all(['/first', '/second'].map(async path =>
+    await (await f.workspace(credential, path)).json() as WorkspaceRegistration));
+  const projectPath = `/api/projects/${first.projectId}`;
+  const ws = f.socket(credential);
+  const connected = JSON.parse(String((await once(ws, 'message'))[0]));
+  const claims = async ({ workspaceId, projectId, path }: WorkspaceRegistration) => {
+    const reply = once(ws, 'message');
+    ws.send(JSON.stringify({ type: 'heartbeat', generation: connected.generation, workspace: { workspaceId, projectId, path } }));
+    return JSON.parse(String((await reply)[0]));
+  };
+
+  const completed = await f.request(projectPath, 'PATCH', operator, { status: 'completed' });
+  assert.equal(completed.status, 200);
+  assert.equal((await completed.json()).workspaceBindingStatus, 'bound');
+  assert.equal((await claims(first)).rejectedWorkspace, undefined);
+  assert.equal((await f.workspace(credential, '/first')).status, 200);
+  assert.equal((await f.request(`${projectPath}/archive`, 'POST', credential)).status, 401);
+  assert.equal((await f.request(`${projectPath}/archive`, 'POST', operator, { useExistingBackup: true })).status, 400);
+
+  const response = await f.request(`${projectPath}/archive`, 'POST', operator);
+  assert.equal(response.status, 200);
+  const archived = await response.json();
+  assert.equal(archived.status, 'archived');
+  assert.equal(archived.workspaceBindingStatus, 'unbound');
+  assert.equal(archived.hostRuntime.status, 'online');
+  assert.equal(archived.sandboxOperation, undefined);
+  assert.deepEqual((await claims(first)).rejectedWorkspace, {
+    workspaceId: first.workspaceId, projectId: first.projectId, code: 'WORKSPACE_UNREGISTERED',
+  });
+  assert.equal((await claims(second)).rejectedWorkspace, undefined);
+  assert.equal((await f.workspace(credential, '/first')).status, 409);
+  assert.equal((await f.request(projectPath, 'PATCH', operator, { status: 'active' })).status, 409);
+  const again = await (await f.request(`${projectPath}/archive`, 'POST', operator)).json();
+  assert.deepEqual(again.lifecycleHistory, archived.lifecycleHistory);
+  const sibling = await (await f.request(`/api/projects/${second.projectId}`, 'GET', operator)).json();
+  assert.equal(sibling.workspaceBindingStatus, 'bound');
+  assert.equal(sibling.hostRuntime.status, 'online');
+  assert.equal(sibling.hostRuntime.id, runtimeId);
+  assert.equal(sibling.hostRuntime.generation, connected.generation);
+});
+
 test('real CLI keeps its Runtime online after Host Project deletion', { concurrency: true }, async t => {
   await Promise.all([2, 1].map(count => t.test(count === 2 ? 'another Workspace stays online' : 'empty inventory keeps heartbeating and discovers a new registration',
     { timeout: 75_000 }, async t => {

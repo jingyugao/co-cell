@@ -264,6 +264,7 @@ export interface ProjectSummary extends Project { sessionCount: number; activeSe
   hostRuntime?: import('./runtime-connector.js').HostRuntimeSummary;
   workspaceBindingStatus?: import('./runtime-connector.js').WorkspaceBindingStatus;
   hostExecution?: 'connector' | 'unavailable';
+  agentInstallation?: AgentInstallationSummary;
   backupPolicy?: import('./remote-archive-types.js').VolumeBackupPolicy;
   backupPolicyError?: string;
   /** Cellbox archive versions, newest first. */

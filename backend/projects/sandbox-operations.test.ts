@@ -10,6 +10,7 @@ import { ProjectService } from './service.js';
 import { ProjectSandboxOperations } from './sandbox-operations.js';
 import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/client.js';
 import { BackupCatalogUnavailable } from '../sandboxes/cellbox-volume-backups.js';
+import { HttpError } from '../../util/errors.js';
 
 const workspace = '/home/agent/workspace';
 const box = (status: SandboxState['status'] = 'ready', id = 'box-old'): SandboxState => ({ id, status, template: 'test', workingDirectory: workspace });
@@ -19,7 +20,8 @@ const volumeArchive: RemoteArchiveRef = { storageType: 'cellbox-volume', id: `vo
   mounts: [{ volumeId: 'volume-one', mountPath: `${workspace}/project-one` }], createdAt: '2026-10-18T00:00:00.000Z',
   sizeBytes: 4096, addedBytes: 512, threadIds: ['thread-one'] };
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
-async function fixture(overrides: Partial<Project> = {}, changes: Partial<SandboxRuntime> = {}, selection?: ProjectImageSelection) {
+async function fixture(overrides: Partial<Project> = {}, changes: Partial<SandboxRuntime> = {}, selection?: ProjectImageSelection,
+  assertClaudeIdle?: (project: Project) => Promise<void>) {
   const store = new MemoryWebStateStore();
   const project: Project = { id: 'project-one', name: 'One', type: 1, status: 'active', requirementUrl: null,
     executionMode: 'sandbox', workingDirectory: workspace, sandbox: box(), createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(), ...overrides };
@@ -50,6 +52,7 @@ async function fixture(overrides: Partial<Project> = {}, changes: Partial<Sandbo
     ...changes,
   } satisfies SandboxRuntime;
   const operations = new ProjectSandboxOperations({ projects, runtime, logger: { async write(record) { logs.push(record); } }, captureHistoryIndex: async () => ({ threadIds: [...threadIds], ...(claudeSessionIds.length ? { claudeSessionIds: [...claudeSessionIds] } : {}) }),
+    assertClaudeIdle,
     ...(selection ? { selectRestoreImage: async () => ({ selection, release() {} }) } : {}),
     async saveSandbox(id, value, restore, image, expectedId) {
       if (!await projects.updateSandbox(id, value, restore, image, expectedId)) throw new Error('Project binding changed');
@@ -294,6 +297,42 @@ test('archive captures a native volume without checkpointing or relying on Sandb
     assert.equal(f.projects.get('project-one').remoteArchives?.[0].id, volumeArchive.id);
     assert.equal(f.calls.includes('checkpoint'), false);
     assert.equal(f.calls.filter(call => call === 'capture').length, 1);
+  } finally { await f.close(); }
+});
+
+test('release skips the Claude idle check for a confirmed failed Box and keeps the project mounts', async () => {
+  const mounts = [{ volumeId: 'volume-one', mountPath: `${workspace}/project-one` }];
+  let checks = 0;
+  let releases = 0;
+  const f = await fixture({ sandbox: box('unknown'), sandboxMounts: mounts }, {
+    async querySandbox(value) { return { ...value, status: 'unavailable', phase: 'failed' }; },
+    async release(target) {
+      releases++;
+      assert.equal(target.sandbox?.id, 'box-old');
+      return { ...box('unavailable'), phase: 'deleted' };
+    },
+  }, undefined, async () => { checks++; throw new HttpError(409, 'Cannot confirm Claude is idle'); });
+  try {
+    await f.operations.run('project-one', 'release');
+    assert.equal(checks, 0);
+    assert.equal(releases, 1);
+    const project = f.projects.get('project-one');
+    assert.equal(project.sandbox, undefined);
+    assert.deepEqual(project.sandboxMounts, mounts);
+  } finally { await f.close(); }
+});
+
+test('release of a ready Box stops when the Claude idle check rejects', async () => {
+  const busy = new HttpError(409, 'Claude is still running');
+  let checks = 0;
+  const f = await fixture({}, {
+    async querySandbox(value) { return { ...value, status: 'ready', phase: 'running' }; },
+    async release() { return assert.fail('release must not reach the runtime'); },
+  }, undefined, async () => { checks++; throw busy; });
+  try {
+    await assert.rejects(f.operations.run('project-one', 'release'), error => error === busy);
+    assert.equal(checks, 1);
+    assert.equal(f.projects.get('project-one').sandbox?.id, 'box-old');
   } finally { await f.close(); }
 });
 

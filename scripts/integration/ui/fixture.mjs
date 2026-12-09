@@ -113,10 +113,17 @@ export const test = base.extend({
           if (method === 'PUT') projectRoles.set(id, request.postDataJSON().roleId);
           data = { roleId: projectRoles.get(id) ?? null, permissions: [] };
         }
+        else if (method === 'GET' && path === `/api/projects/${id}`) {
+          data = { ...data };
+          delete data.backupPolicy;
+          delete data.backupPolicyError;
+        }
         else if (method === 'PATCH' && path === `/api/projects/${id}`) {
           const next = request.postDataJSON();
           if (next.agentProfileId) data.agentProfileId = next.agentProfileId;
           if (next.status !== undefined) { data.status = next.status; data.completedAt = next.status === 'completed' ? now : null; }
+          data = { ...data };
+          delete data.agentInstallation;
         }
         else if (method === 'DELETE' && path === `/api/projects/${id}`) {
           const error = deleteFailures.get(id);
@@ -125,8 +132,10 @@ export const test = base.extend({
         }
         else if (method === 'POST' && path.endsWith('/archive')) {
           data.status = 'archived'; data.archivedAt = now; delete data.sandbox;
+          data.completedAt = null;
           delete data.archiveCleanupSourceId; delete data.pendingSandboxCleanup;
-          data.sandboxOperation = operation('archive', 'succeeded');
+          if (data.workspaceId) data.workspaceBindingStatus = 'unbound';
+          else data.sandboxOperation = operation('archive', 'succeeded');
         } else if (method === 'POST' && path.endsWith('/sandbox/release')) {
           delete data.sandbox;
           data.sandboxReclaimedAt = now;
@@ -166,8 +175,8 @@ export const test = base.extend({
             data.sandboxOperation = operation('checkpoint');
             rememberPending(id, route, 'checkpoint', call); return;
           }
-        } else if (method === 'POST' && (path.endsWith('/sandbox/create') || path.endsWith('/sandbox/restore') || path.endsWith('/rebuild'))) {
-          const kind = path.endsWith('/sandbox/restore') ? 'restore' : path.endsWith('/sandbox/create') ? 'create' : data.sandbox ? 'rebuild' : 'create';
+        } else if (method === 'POST' && (path.endsWith('/sandbox/create') || path.endsWith('/restore') || path.endsWith('/rebuild'))) {
+          const kind = path.endsWith('/restore') ? 'restore' : path.endsWith('/sandbox/create') ? 'create' : data.sandbox ? 'rebuild' : 'create';
           data.sandboxOperation = operation(kind);
           rememberPending(id, route, kind, call); return;
         }
@@ -212,10 +221,13 @@ export const test = base.extend({
       count: (method, path) => calls.filter(call => call.path === path && call.method === method).length,
       async complete(id) {
         const value = projects.get(id);
-        const restoring = value.sandbox?.status === 'unavailable' && Boolean(value.remoteArchives?.length || value.latestBackup);
+        const restoring = value.sandboxOperation?.kind === 'restore';
         value.sandbox = sandbox(id, 'ready');
         delete value.sandboxReclaimedAt;
-        if (restoring) value.sandbox.id = `${id}-restored-box`;
+        if (restoring) {
+          value.sandbox.id = `${id}-restored-box`;
+          value.status = 'active'; value.archivedAt = null;
+        }
         value.sandboxOperation = operation(value.sandboxOperation?.kind ?? 'create', 'succeeded');
         const pendingResume = resumeStreams.get(id);
         if (pendingResume) {
@@ -273,6 +285,15 @@ export async function projectList(page) {
   const menu = page.getByRole('button', { name: '打开导航', exact: true });
   if (await menu.isVisible()) await menu.click();
   await page.locator('.sidebar').getByRole('button', { name: '项目管理', exact: true }).click();
+}
+export async function openProjectDetails(page, name, tab = '概览') {
+  const row = page.getByRole('article', { name, exact: true });
+  const more = row.getByRole('button', { name: '更多', exact: true });
+  if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
+  await row.getByRole('link', { name: '项目详情', exact: true }).click();
+  await expect(page.getByRole('heading', { name, exact: true, level: 1 })).toBeVisible();
+  if (tab !== '概览') await page.getByRole('tab', { name: tab, exact: true }).click();
+  return page.getByRole('main');
 }
 export async function createThroughUI(page, name) {
   await page.getByRole('button', { name: '＋ 创建项目', exact: true }).click();

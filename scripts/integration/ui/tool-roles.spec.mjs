@@ -1,4 +1,4 @@
-import { test, expect } from './fixture.mjs';
+import { test, expect, openProjectDetails } from './fixture.mjs';
 
 const stamp = '2026-01-01T00:00:00Z';
 const defaultRole = { id: '00000000-0000-4000-8000-000000000001', name: '默认角色', permissions: [], createdAt: stamp, updatedAt: stamp };
@@ -66,7 +66,8 @@ test('roles configure generic tool switches and named credentials from the catal
   ] });
   await roleCard.getByRole('button', { name: '设为默认', exact: true }).click();
   await page.goto('/#projects');
-  await page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('button', { name: '工具权限', exact: true }).click();
+  const detail = await openProjectDetails(page, '暂停项目', '配置');
+  await detail.getByRole('button', { name: '工具权限', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '暂停项目 工具权限', exact: true });
   await dialog.getByRole('radio', { name: '数据运维 默认角色', exact: true }).check();
   await expect(dialog.getByText('vault-cli', { exact: true })).toBeVisible();
@@ -147,7 +148,8 @@ test('role and tool catalog failures block saves in both role and project permis
   expect(saveCalls).toBe(0);
 
   await page.goto('/#projects');
-  await page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('button', { name: '工具权限', exact: true }).click();
+  const detail = await openProjectDetails(page, '暂停项目', '配置');
+  await detail.getByRole('button', { name: '工具权限', exact: true }).click();
   let dialog = page.getByRole('dialog', { name: '暂停项目 工具权限', exact: true });
   await expect(dialog.getByRole('alert')).toHaveText('角色读取失败');
   await expect(dialog.getByRole('button', { name: '保存', exact: true })).toBeDisabled();
@@ -155,7 +157,7 @@ test('role and tool catalog failures block saves in both role and project permis
   await dialog.getByRole('button', { name: '关闭', exact: true }).click();
 
   failRoleCatalog = false; failToolCatalog = true;
-  await page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('button', { name: '工具权限', exact: true }).click();
+  await detail.getByRole('button', { name: '工具权限', exact: true }).click();
   dialog = page.getByRole('dialog', { name: '暂停项目 工具权限', exact: true });
   await expect(dialog.getByRole('alert')).toHaveText('工具目录读取失败');
   await expect(dialog.getByRole('button', { name: '保存', exact: true })).toBeDisabled();

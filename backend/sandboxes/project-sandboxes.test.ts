@@ -13,6 +13,7 @@ import { ProjectSandboxes } from './project-sandboxes.js';
 import type { WorkspaceTarget } from './types.js';
 import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/client.js';
 import { CellboxSandboxProvider, type CellboxBox, type CellboxOperation } from '../../packages/sandbox/src/providers/cellbox/index.js';
+import { SandboxLifecycle } from '@co-cell/sandbox';
 const runtimePaths = { root: '/home/agent/workspace/.cocell', runtime: '/home/agent/workspace/.cocell/runtime',
   codexHome: '/home/agent/workspace/.cocell/codex', node: '/usr/local/bin/node' };
 
@@ -308,7 +309,10 @@ test('rebuild preserves the durable ID on transport failure and creates a replac
 });
 
 test('sibling sessions connect through their persisted sandbox IDs without a local project cache', async () => {
-  const { counts, projects, target } = fixture();
+  const { counts, provider, target } = fixture();
+  const bindingTypes: (string | undefined)[] = [];
+  const lifecycle = new SandboxLifecycle([{ name: 'observe-runtime', async pre(context) { bindingTypes.push(context.metadata?.runtimeType); } }]);
+  const projects = new ProjectSandboxes(provider, 'base', undefined, lifecycle);
   const sibling = { ...target, id: randomUUID() };
   const saved: SandboxState[] = [];
   const first = await projects.acquire(target, { create: true, save: async state => { saved.push(state); } });
@@ -318,6 +322,7 @@ test('sibling sessions connect through their persisted sandbox IDs without a loc
   assert.notEqual(first.sandbox, second.sandbox, 'each acquisition obtains a fresh provider handle');
   assert.equal(first.sandbox.sandboxId, second.sandbox.sandboxId);
   assert.equal(counts.connect, 1, 'the sibling connects using its persisted ID');
+  assert.deepEqual(bindingTypes, ['cellbox', 'cellbox']);
   assert.equal(sibling.sandbox?.id, target.sandbox?.id);
   assert.ok(saved.length > 0);
   assert.equal(saved.at(-1)?.workingDirectory, target.settings.workingDirectory);
@@ -383,6 +388,7 @@ test('latest creation re-resolves the revision and reuses retained mounts and ow
   target.sandboxOwnerKey = 'project:restored-owner';
   target.sandboxMounts = [{ volumeId: 'retained-volume', mountPath: '/home/agent' }];
   provider.create = async (_template, options) => {
+    assert.equal(options.metadata?.runtimeType, 'cellbox');
     assert.equal(options.metadata?.cellboxTemplateId, undefined);
     assert.equal(options.metadata?.cellboxRevisionId, 'python-r2', 'the form-time snapshot must not pin a new Box');
     assert.equal(options.metadata?.cellboxOwnerKey, target.sandboxOwnerKey);

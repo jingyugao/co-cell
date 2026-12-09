@@ -19,7 +19,7 @@ export function mountProjects(element: HTMLElement) {
   const result = async () => project;
   createRoot(element).render(<ProjectsPage projects={[]} config={{ sandbox: { enabled: true } } as AppConfig} loading={false}
     onRefresh={result} onCreate={result} onUpdate={result} onDelete={async () => {}} onCreateSandbox={result}
-    onRestoreSandbox={result} onReleaseSandbox={result} onResumeSandbox={result} onCheckpointSandbox={result}
+    onRestoreSandbox={result} onRestoreProject={result} onReleaseSandbox={result} onResumeSandbox={result} onCheckpointSandbox={result}
     onUpgradeHarness={result} onBackupSandbox={result} onArchiveProject={result} onOpenProject={() => {}}
     onMenu={() => {}} onBack={() => {}} />);
 }

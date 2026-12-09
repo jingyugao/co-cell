@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type ProjectSandboxOperation, type ProjectStatus, type ProjectSummary, type ProjectType } from '../../../protocol/types';
 import { projectAwakePath } from '../../../protocol/resume-types';
+import { projectLifecyclePath, type ProjectArchiveRequest, type ProjectRestoreRequest } from '../../../protocol/project-lifecycle';
 import type { ProjectResumeError, ProjectResumeProgress } from '../../../protocol/resume-types';
 import { api, ApiError } from '../../lib/api';
 import { resumeProjectSandbox as requestResumeProjectSandbox, ResumeRequestError } from '../../lib/project-resume';
@@ -34,22 +35,37 @@ export function useProjects() {
     refreshing.current = request;
     return request;
   }, []);
-  const storeProject = useCallback((project: ProjectSummary) => {
+  const storeProject = useCallback((project: ProjectSummary, preserveInstallation = false) => {
     // A detail GET started before this update can still report the old paused Box.
     detailReads.current.delete(project.id);
     sequence.current++;
-    setProjects(current => [project, ...current.filter(item => item.id !== project.id)]
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
+    setProjects(current => {
+      const previous = current.find(item => item.id === project.id);
+      const next = { ...project };
+      // The project index owns the retention policy and its read error.
+      if (previous && project.backupPolicy === undefined && project.backupPolicyError === undefined) {
+        next.backupPolicy = previous.backupPolicy;
+        next.backupPolicyError = previous.backupPolicyError;
+      }
+      // PATCH returns the project without the GET-only installation metadata.
+      if (preserveInstallation && !project.agentInstallation && project.sandbox && project.sandbox.id === previous?.sandbox?.id) {
+        next.agentInstallation = previous?.agentInstallation;
+      }
+      return [next, ...current.filter(item => item.id !== project.id)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    });
     return project;
   }, []);
   const createProject = useCallback(async (values: ProjectValues) => storeProject(
-    await api<ProjectSummary>('/api/projects', { method: 'POST', body: JSON.stringify(values) }),
+    await api<ProjectSummary>('/api/projects', { method: 'POST', body: JSON.stringify({ ...values, runtimeType: 'cellbox' }) }),
   ), [storeProject]);
-  const enterProject = useCallback(async (id: string, signal?: AbortSignal) => {
+  const refreshProject = useCallback(async (id: string, signal?: AbortSignal, options?: ProjectReadOptions) => {
+    const query = options?.waitForOperation ? `?${new URLSearchParams({
+      waitForOperation: options.waitForOperation, waitMs: String(options.waitMs ?? PROJECT_OPERATION_WAIT_MS),
+    })}` : '';
     const token = Symbol();
     detailReads.current.set(id, token);
     try {
-      const project = await api<ProjectSummary>(`/api/projects/${encodeURIComponent(id)}`, { signal });
+      const project = await api<ProjectSummary>(`/api/projects/${encodeURIComponent(id)}${query}`, { signal });
       signal?.throwIfAborted();
       if (detailReads.current.get(id) === token) storeProject(project);
       return project;
@@ -57,14 +73,7 @@ export function useProjects() {
       if (detailReads.current.get(id) === token) detailReads.current.delete(id);
     }
   }, [storeProject]);
-  const refreshProject = useCallback(async (id: string, signal?: AbortSignal, options?: ProjectReadOptions) => {
-    const query = options?.waitForOperation ? `?${new URLSearchParams({
-      waitForOperation: options.waitForOperation, waitMs: String(options.waitMs ?? PROJECT_OPERATION_WAIT_MS),
-    })}` : '';
-    const project = await api<ProjectSummary>(`/api/projects/${encodeURIComponent(id)}${query}`, { signal });
-    signal?.throwIfAborted();
-    return storeProject(project);
-  }, [storeProject]);
+  const enterProject = refreshProject;
   const ensureProjectAwake = useCallback((id: string) => {
     const pending = awakeRequests.current.get(id);
     if (pending) return pending;
@@ -84,6 +93,7 @@ export function useProjects() {
   }, [refreshProject, storeProject]);
   const updateProject = useCallback(async (id: string, values: ProjectUpdate) => storeProject(
     await api<ProjectSummary>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(values) }),
+    true,
   ), [storeProject]);
   const deleteProject = useCallback(async (id: string) => {
     sequence.current++;
@@ -91,6 +101,7 @@ export function useProjects() {
     setProjects(current => current.map(project => project.id === id ? { ...project, status: 'deleting', sandboxOperation: operation } : project));
     try {
       await api<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      detailReads.current.delete(id);
       sequence.current++;
       setProjects(current => current.filter(project => project.id !== id));
     } catch (error) {
@@ -98,6 +109,7 @@ export function useProjects() {
       try { refreshed = await refreshProject(id); }
       catch (refreshError) {
         if (refreshError instanceof ApiError && refreshError.status === 404) {
+          detailReads.current.delete(id);
           sequence.current++;
           setProjects(current => current.filter(project => project.id !== id));
         }
@@ -199,8 +211,16 @@ export function useProjects() {
   const backupSandbox = useCallback((id: string) => runSandboxOperation(id, 'backup', () =>
     api<ProjectSummary>(`/api/projects/${encodeURIComponent(id)}/backup`, { method: 'POST' }),
   ), [runSandboxOperation]);
-  const archiveProject = useCallback((id: string, options: { useExistingBackup?: boolean } = {}) => runSandboxOperation(id, 'archive', () =>
-    api<ProjectSummary>(`/api/projects/${encodeURIComponent(id)}/archive`, { method: 'POST', body: JSON.stringify(options) }),
-  ), [runSandboxOperation]);
-  return { projects, hasProjectIndex, resumeTimelines, wakingProjects, ensureProjectAwake, refreshProjects, refreshProject, enterProject, createProject, updateProject, deleteProject, createSandbox, restoreSandbox, releaseSandbox, resumeSandbox, checkpointSandbox, upgradeHarness, backupSandbox, archiveProject };
+  const runProjectLifecycle = useCallback(async (id: string, action: 'archive' | 'restore', input: ProjectArchiveRequest | ProjectRestoreRequest) => {
+    detailReads.current.delete(id);
+    sequence.current++;
+    try {
+      return storeProject(await api<ProjectSummary>(projectLifecyclePath(id, action), { method: 'POST', body: JSON.stringify(input) }));
+    } finally { await refreshProjects().catch(() => undefined); }
+  }, [refreshProjects, storeProject]);
+  const archiveProject = useCallback((id: string, options: ProjectArchiveRequest = {}) =>
+    runProjectLifecycle(id, 'archive', options), [runProjectLifecycle]);
+  const restoreProject = useCallback((id: string, imageVersionId?: string) =>
+    runProjectLifecycle(id, 'restore', imageVersionId ? { imageVersionId } : {}), [runProjectLifecycle]);
+  return { projects, hasProjectIndex, resumeTimelines, wakingProjects, ensureProjectAwake, refreshProjects, refreshProject, enterProject, createProject, updateProject, deleteProject, createSandbox, restoreSandbox, releaseSandbox, resumeSandbox, checkpointSandbox, upgradeHarness, backupSandbox, archiveProject, restoreProject };
 }

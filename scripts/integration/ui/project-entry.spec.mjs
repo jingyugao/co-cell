@@ -1,4 +1,4 @@
-import { test, expect, createThroughUI, projectList } from './fixture.mjs';
+import { test, expect, createThroughUI, projectList, openProjectDetails } from './fixture.mjs';
 
 async function openSavedWorkspace(page, sessionId) {
   await page.addInitScript(savedSession => {
@@ -7,6 +7,73 @@ async function openSavedWorkspace(page, sessionId) {
   }, sessionId);
   await page.goto('/');
 }
+
+test('manage detail reads status through navigation history and opens a session only on request', async ({ page, ui }) => {
+  await page.goto('/#projects');
+  const detail = await openProjectDetails(page, '暂停项目');
+  await expect(page).toHaveURL(/\/projects\/paused\/manage$/);
+  await expect(ui.editor).toHaveCount(0);
+  expect(ui.calls.some(call => call.method === 'GET' && call.path === '/api/projects/paused' && call.status === 200)).toBe(true);
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+
+  await page.goBack();
+  await expect(page.getByRole('article', { name: '暂停项目', exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(detail.getByRole('heading', { name: '暂停项目', level: 1, exact: true })).toBeVisible();
+  await detail.getByRole('tab', { name: '会话', exact: true }).click();
+  await detail.getByRole('button', { name: '旧会话', exact: true }).click();
+  await expect(page).toHaveURL(/\/sessions\/old-session$/);
+  await expect(ui.editor).toBeEditable();
+  await expect.poll(() => ui.count('POST', '/api/projects/paused/sandbox/ensure-awake')).toBe(1);
+  await ui.complete('paused');
+  expect(ui.calls.filter(call => call.method !== 'GET').map(call => call.path))
+    .toEqual(['/api/projects/paused/sandbox/ensure-awake']);
+});
+
+test('the project disclosure and manage sessions both open the existing defects route', async ({ page, ui }) => {
+  Object.assign(ui.projects.get('other'), { type: 2, requirementUrl: 'https://example.test/requirement/42' });
+  await page.route('**/api/projects/other/defects', route => route.fulfill({ json: [] }));
+  await page.goto('/#projects');
+  const row = page.getByRole('article', { name: '另一个项目', exact: true });
+  await expect(row.getByRole('button', { name: '缺陷列表', exact: true })).toHaveCount(0);
+  await row.getByRole('button', { name: '更多', exact: true }).click();
+  await row.getByRole('group', { name: '更多项目操作' }).getByRole('button', { name: '缺陷列表', exact: true }).click();
+  await expect(page).toHaveURL(/\/projects\/other#defects$/);
+  await expect(page.getByText('此需求暂无关联缺陷。', { exact: true })).toBeVisible();
+
+  await page.goBack();
+  const detail = await openProjectDetails(page, '另一个项目', '会话');
+  await detail.getByRole('button', { name: '缺陷列表', exact: true }).click();
+  await expect(page).toHaveURL(/\/projects\/other#defects$/);
+  await expect(page.getByText('此需求暂无关联缺陷。', { exact: true })).toBeVisible();
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+});
+
+test('direct archived detail is readable and direct workspace entry stays blocked', async ({ page, ui }) => {
+  const project = ui.projects.get('paused');
+  project.archivedAt = '2026-01-01T00:00:00Z';
+  delete project.status;
+  delete project.sandbox;
+  await page.goto('/projects/paused/manage/');
+  await expect(page).toHaveURL(/\/projects\/paused\/manage$/);
+  await expect(page.getByText('已归档', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '进入项目', exact: true })).toHaveCount(0);
+  expect(ui.count('GET', '/api/projects/paused')).toBe(1);
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  await page.goto('/projects/paused');
+  await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
+  await expect(ui.editor).toHaveCount(0);
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+});
+
+test('direct missing detail gives a return-to-list state after a project GET', async ({ page, ui }) => {
+  await page.goto('/projects/gone/manage');
+  await expect(page.getByRole('alert')).toHaveText('项目不存在或已删除。');
+  expect(ui.count('GET', '/api/projects/gone')).toBe(1);
+  await page.getByRole('button', { name: '返回项目列表', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+});
 
 test('opening a running project keeps history visible during an operation and preserves SSE recovery', async ({ page, ui }) => {
   const project = ui.projects.get('paused');
@@ -36,11 +103,15 @@ test('opening a running project keeps history visible during an operation and pr
 
 test('marking a checkpointed project completed keeps it paused for explicit restore or deletion', async ({ page, ui }) => {
   await page.goto('/#projects');
-  await page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('button', { name: '标记已完成', exact: true }).click();
+  const active = page.getByRole('article', { name: '暂停项目', exact: true });
+  await active.getByRole('button', { name: '更多', exact: true }).click();
+  await active.getByRole('group', { name: '更多项目操作' }).getByRole('button', { name: '标记已完成', exact: true }).click();
   await page.getByRole('button', { name: /^已完成 \d+$/ }).click();
   const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await expect(card.getByRole('button', { name: '恢复', exact: true })).toBeVisible();
+  await expect(card.getByRole('button', { name: '恢复使用中', exact: true })).toBeVisible();
+  await card.getByRole('button', { name: '更多', exact: true }).click();
   await expect(card.getByRole('button', { name: '删除', exact: true })).toBeVisible();
+  expect(ui.count('PATCH', '/api/projects/paused')).toBe(1);
   expect(ui.projects.get('paused').status).toBe('completed');
   expect(ui.projects.get('paused').sandbox.status).toBe('paused');
   expect(ui.calls.filter(call => call.method === 'POST')).toEqual([]);
@@ -49,9 +120,9 @@ test('marking a checkpointed project completed keeps it paused for explicit rest
 test('failed paused disk backup offers an explicit backup retry', async ({ page, ui }) => {
   ui.projects.get('paused').sandboxBackup = { id: 'backup', sandboxId: 'paused-box', status: 'failed', phase: '上传', error: '归档失败', updatedAt: '2026-01-01T00:00:00Z' };
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await expect(card.getByRole('button', { name: '重试磁盘备份', exact: true })).toBeVisible();
-  await card.getByRole('button', { name: '重试磁盘备份', exact: true }).click();
+  const detail = await openProjectDetails(page, '暂停项目', '备份与记录');
+  await expect(detail.getByRole('button', { name: '重试磁盘备份', exact: true })).toBeVisible();
+  await detail.getByRole('button', { name: '重试磁盘备份', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/paused/backup')).toBe(1);
   expect(ui.calls.find(call => call.path === '/api/projects/paused/backup')?.status).toBe(200);
 });
@@ -67,19 +138,19 @@ test('an existing disk backup does not block explicit resume; project viewing re
   expect(ui.calls.filter(call => call.waitForOperation)).toEqual([]);
 
   await projectList(page);
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await expect(card.getByText('磁盘备份：上传中', { exact: true })).toBeVisible();
-  await expect(card.getByRole('button', { name: '进入项目', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '标记已完成', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '恢复运行', exact: true })).toBeEnabled();
+  const detail = await openProjectDetails(page, '暂停项目', '备份与记录');
+  await expect(detail.getByText('磁盘备份 · 上传中', { exact: true })).toBeVisible();
+  await detail.getByRole('tab', { name: '概览', exact: true }).click();
+  await expect(detail.getByRole('button', { name: '进入项目', exact: true })).toBeEnabled();
+  await expect(detail.getByRole('button', { name: '标记已完成', exact: true })).toBeEnabled();
+  await expect(detail.getByRole('button', { name: '恢复运行', exact: true })).toBeEnabled();
   expect(ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(0);
 
-  await card.getByRole('button', { name: '恢复运行', exact: true }).click();
+  await detail.getByRole('button', { name: '恢复运行', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
   expect(ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
   await ui.complete('paused');
-  await projectList(page);
-  await card.getByRole('button', { name: '进入项目', exact: true }).click();
+  await detail.getByRole('button', { name: '进入项目', exact: true }).click();
   await expect(ui.editor).toBeEditable();
   expect(ui.count('POST', '/api/projects/paused/open')).toBe(0);
 });
@@ -106,7 +177,7 @@ test('active projects keep creation order after status updates, resume, and refr
 
   await page.getByRole('button', { name: /^已完成 \d+$/ }).click();
   await expect.poll(() => cardOrder('已完成项目列表')).toEqual(['恢复后项目', '另一个已完成项目']);
-  await page.getByRole('article', { name: '恢复后项目', exact: true }).getByRole('button', { name: '恢复', exact: true }).click();
+  await page.getByRole('article', { name: '恢复后项目', exact: true }).getByRole('button', { name: '恢复使用中', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '已恢复为使用中' })).toBeVisible();
   restored.updatedAt = '2030-01-01T00:00:00Z';
   await page.getByRole('button', { name: /^使用中 \d+$/ }).click();
@@ -117,7 +188,9 @@ test('active projects keep creation order after status updates, resume, and refr
   await otherCard.getByRole('button', { name: '恢复运行', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/other/sandbox/resume')).toBe(1);
   await ui.complete('other');
-  await expect(otherCard.getByRole('region', { name: '恢复时间线', exact: true }).locator('summary').getByText('恢复完成', { exact: true })).toBeVisible();
+  const detail = await openProjectDetails(page, '另一个项目', '备份与记录');
+  await expect(detail.getByRole('region', { name: '恢复时间线', exact: true }).locator('summary').getByText('恢复完成', { exact: true })).toBeVisible();
+  await detail.getByRole('button', { name: '返回项目列表', exact: true }).click();
   other.updatedAt = '2040-01-01T00:00:00Z';
   await page.getByRole('button', { name: '刷新', exact: true }).click();
   await expectActiveOrder(['最新项目', '另一个项目', '暂停项目', '恢复后项目']);
@@ -131,10 +204,11 @@ for (const viewport of [{ name: 'desktop', width: 1280 }, { name: 'mobile', widt
     await page.setViewportSize({ width: viewport.width, height: 900 });
     ui.setResumePath('paused', viewport.name === 'desktop' ? 'warm_pool' : 'standard');
     await page.goto('/#projects');
-    const card = page.getByRole('article', { name: '暂停项目', exact: true });
-    await card.getByRole('button', { name: '恢复运行', exact: true }).click();
+    const detail = await openProjectDetails(page, '暂停项目');
+    await detail.getByRole('button', { name: '恢复运行', exact: true }).click();
 
-    const timeline = card.getByRole('region', { name: '恢复时间线', exact: true });
+    await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+    const timeline = detail.getByRole('region', { name: '恢复时间线', exact: true });
     await expect(timeline.getByText('正在恢复', { exact: true })).toBeVisible();
     await expect(timeline.getByText('提交恢复操作', { exact: true })).toBeVisible();
     expect(ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
@@ -148,32 +222,36 @@ for (const viewport of [{ name: 'desktop', width: 1280 }, { name: 'mobile', widt
     expect(ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.reload();
-    await expect(page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('region', { name: '恢复时间线' })).toHaveCount(0);
+    await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+    await expect(detail.getByRole('region', { name: '恢复时间线' })).toHaveCount(0);
     expect(ui.count('POST', '/api/projects/paused/sandbox/resume')).toBe(1);
   });
 }
 
 test('a completed resume without path metadata stays explicitly unknown and clears on reload', async ({ page, ui }) => {
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await card.getByRole('button', { name: '恢复运行', exact: true }).click();
+  const detail = await openProjectDetails(page, '暂停项目');
+  await detail.getByRole('button', { name: '恢复运行', exact: true }).click();
   await ui.complete('paused');
-  const timeline = card.getByRole('region', { name: '恢复时间线', exact: true });
+  await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+  const timeline = detail.getByRole('region', { name: '恢复时间线', exact: true });
   await expect(timeline.locator('summary').getByText('恢复完成', { exact: true })).toBeVisible();
   await timeline.locator('summary').click();
   await expect(timeline.locator('.resume-timeline-metadata')).toContainText('预热信息未上报');
 
   await page.reload();
-  await expect(page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('region', { name: '恢复时间线' })).toHaveCount(0);
+  await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+  await expect(detail.getByRole('region', { name: '恢复时间线' })).toHaveCount(0);
 });
 
 test('a dropped resume progress stream is unknown and is never replayed', async ({ page, ui }) => {
   ui.disconnectResume('paused');
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await card.getByRole('button', { name: '恢复运行', exact: true }).click();
+  const detail = await openProjectDetails(page, '暂停项目');
+  await detail.getByRole('button', { name: '恢复运行', exact: true }).click();
 
-  const timeline = card.getByRole('region', { name: '恢复时间线', exact: true });
+  await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+  const timeline = detail.getByRole('region', { name: '恢复时间线', exact: true });
   await expect(timeline.locator('summary').getByText('结果未知', { exact: true })).toBeVisible();
   await timeline.locator('summary').click();
   await expect(timeline.getByText('请刷新项目状态确认结果；不会自动重试恢复请求。', { exact: true })).toBeVisible();
@@ -183,12 +261,13 @@ test('a dropped resume progress stream is unknown and is never replayed', async 
 
 test('paused project submits disk backup only after the explicit backup action', async ({ page, ui }) => {
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await expect(card.getByRole('button', { name: '恢复运行', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '磁盘备份', exact: true })).toBeEnabled();
+  const detail = await openProjectDetails(page, '暂停项目');
+  await expect(detail.getByRole('button', { name: '恢复运行', exact: true })).toBeEnabled();
+  await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+  await expect(detail.getByRole('button', { name: '磁盘备份', exact: true })).toBeEnabled();
   expect(ui.count('POST', '/api/projects/paused/backup')).toBe(0);
 
-  await card.getByRole('button', { name: '磁盘备份', exact: true }).click();
+  await detail.getByRole('button', { name: '磁盘备份', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/paused/backup')).toBe(1);
   expect(ui.count('POST', '/api/projects/paused/backup')).toBe(1);
   expect(ui.count('POST', '/api/projects/paused/sandbox/checkpoint')).toBe(0);
@@ -215,11 +294,12 @@ test('opening a project with a failed create only rereads status and never creat
   delete project.sandbox;
   project.sandboxOperation = { id: 'failed-create', kind: 'create', status: 'failed', error: 'Box creation failed', updatedAt: '2026-01-01T00:00:00Z' };
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '另一个项目', exact: true });
-  await expect(card.locator('.project-card-statuses .project-status')).toHaveText('尚未创建');
-  await expect(card.getByRole('button', { name: '新建 Sandbox', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '从备份恢复', exact: true })).toHaveCount(0);
-  await card.getByRole('button', { name: '进入项目', exact: true }).click();
+  const detail = await openProjectDetails(page, '另一个项目');
+  await expect(detail.getByRole('region', { name: '运行环境', exact: true }).getByText(/^(尚未创建|已释放|处理中|状态未知)$/)).toHaveText('尚未创建');
+  await detail.getByRole('tab', { name: '配置', exact: true }).click();
+  await expect(detail.getByRole('button', { name: '新建 Sandbox', exact: true })).toBeEnabled();
+  await expect(detail.getByRole('button', { name: '从备份恢复', exact: true })).toHaveCount(0);
+  await detail.getByRole('button', { name: '进入项目', exact: true }).click();
   await expect(page.getByRole('button', { name: '重新读取状态', exact: true })).toBeVisible();
   expect(ui.count('GET', '/api/projects/other')).toBeGreaterThan(0);
   expect(ui.count('POST', '/api/projects/other/sandbox/create')).toBe(0);
@@ -233,13 +313,15 @@ test('a released project backs up retained volume without creating a Sandbox', a
   project.latestBackup = { createdAt: '2025-12-31T00:00:00Z', sizeBytes: 128, checksum: 'a'.repeat(64) };
   project.remoteArchives = [{ id: 'released-archive', createdAt: project.latestBackup.createdAt, sizeBytes: 128, sha256: 'a'.repeat(64), threadIds: [] }];
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '另一个项目', exact: true });
-  await expect(card.locator('.project-card-statuses .project-status')).toHaveText('已释放');
-  await expect(card.getByRole('button', { name: '新建 Sandbox', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '磁盘备份', exact: true })).toBeEnabled();
-  await expect(card.getByText(/可直接备份保留的挂载盘/)).toBeVisible();
-  await expect(card.getByRole('button', { name: '从备份恢复', exact: true })).toBeEnabled();
-  await card.getByRole('button', { name: '磁盘备份', exact: true }).click();
+  const detail = await openProjectDetails(page, '另一个项目');
+  await expect(detail.getByRole('region', { name: '运行环境', exact: true }).getByText(/^(尚未创建|已释放|处理中|状态未知)$/)).toHaveText('已释放');
+  await detail.getByRole('tab', { name: '配置', exact: true }).click();
+  await expect(detail.getByRole('button', { name: '新建 Sandbox', exact: true })).toBeEnabled();
+  await expect(detail.getByText(/可直接备份保留的挂载盘/)).toBeVisible();
+  await expect(detail.getByRole('button', { name: '从备份恢复', exact: true })).toBeEnabled();
+  await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+  await expect(detail.getByRole('button', { name: '磁盘备份', exact: true })).toBeEnabled();
+  await detail.getByRole('button', { name: '磁盘备份', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/other/backup')).toBe(1);
   expect(ui.count('POST', '/api/projects/other/sandbox/create')).toBe(0);
   expect(ui.count('POST', '/api/projects/other/sandbox/restore')).toBe(0);
@@ -251,11 +333,18 @@ test('a processing project refreshes through GET only and exposes no lifecycle m
   project.sandbox = { ...project.sandbox, status: 'ready' };
   project.sandboxOperation = { id: 'checkpoint-running', kind: 'checkpoint', status: 'running', phase: 'Cellbox 正在暂停', updatedAt: '2026-01-01T00:00:00Z' };
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '另一个项目', exact: true });
-  await expect(card.locator('.project-card-statuses .project-status')).toHaveText('处理中');
-  await expect(card.locator('section[aria-label="Sandbox 操作"]').getByRole('button')).toHaveText(['刷新状态']);
+  const detail = await openProjectDetails(page, '另一个项目');
+  await expect(detail.getByRole('region', { name: '运行环境', exact: true }).getByText(/^(尚未创建|已释放|处理中|状态未知)$/)).toHaveText('处理中');
+  const runtimeActions = detail.getByRole('button', { name: /Checkpoint|升级 Harness|恢复运行|释放运行环境|新建 Sandbox|磁盘备份|从备份恢复/ });
+  await expect(runtimeActions).toHaveCount(0);
+  for (const tab of ['配置', '备份与记录']) {
+    await detail.getByRole('tab', { name: tab, exact: true }).click();
+    await expect(detail.getByRole('tabpanel', { name: tab, exact: true })).toBeVisible();
+    for (const action of await runtimeActions.all()) await expect(action).toBeDisabled();
+  }
+  await expect(detail.getByRole('button', { name: '刷新状态', exact: true })).toBeEnabled();
   const before = ui.calls.length;
-  await card.getByRole('button', { name: '刷新状态', exact: true }).click();
+  await detail.getByRole('button', { name: '刷新状态', exact: true }).click();
   await expect.poll(() => ui.calls.length).toBeGreaterThan(before);
   expect(ui.calls.slice(before).every(call => call.method === 'GET')).toBe(true);
   expect(ui.calls.filter(call => call.method === 'POST' && /^\/api\/projects\/other\/(sandbox\/create|sandbox\/restore|sandbox\/resume|sandbox\/checkpoint|sandbox\/release|backup)$/.test(call.path))).toEqual([]);
@@ -266,20 +355,23 @@ test('an unknown Box allows status refresh and release, never create', async ({ 
   project.sandbox.status = 'unknown';
   project.sandboxOperation = { id: 'resume-unknown', kind: 'resume', status: 'unknown', phase: '请求结果未知', error: 'Cellbox response lost', updatedAt: '2026-01-01T00:00:00Z' };
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '另一个项目', exact: true });
-  await expect(card.locator('.project-card-statuses .project-status')).toHaveText('状态未知');
-  await expect(card.getByRole('button', { name: '刷新状态', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '释放运行环境', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: '新建 Sandbox', exact: true })).toHaveCount(0);
+  const detail = await openProjectDetails(page, '另一个项目');
+  await expect(detail.getByRole('region', { name: '运行环境', exact: true }).getByText(/^(尚未创建|已释放|处理中|状态未知)$/)).toHaveText('状态未知');
+  await expect(detail.getByRole('button', { name: '刷新状态', exact: true })).toBeEnabled();
+  await expect(detail.getByRole('button', { name: '释放运行环境', exact: true })).toBeDisabled();
+  // A successful status read resolves the operation, while Box status is still unknown.
+  delete project.sandboxOperation;
+  await expect(detail.getByRole('button', { name: '新建 Sandbox', exact: true })).toHaveCount(0);
   const before = ui.calls.length;
-  await card.getByRole('button', { name: '刷新状态', exact: true }).click();
+  await detail.getByRole('button', { name: '刷新状态', exact: true }).click();
   await expect.poll(() => ui.calls.length).toBeGreaterThan(before);
   expect(ui.calls.slice(before).every(call => call.method === 'GET')).toBe(true);
   expect(ui.count('POST', '/api/projects/other/sandbox/create')).toBe(0);
 
   let confirmation;
   page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.accept(); });
-  await card.getByRole('button', { name: '释放运行环境', exact: true }).click();
+  await expect(detail.getByRole('button', { name: '释放运行环境', exact: true })).toBeEnabled();
+  await detail.getByRole('button', { name: '释放运行环境', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/other/sandbox/release')).toBe(1);
   expect(confirmation).toContain('结束其中的进程');
   expect(ui.count('POST', '/api/projects/other/sandbox/create')).toBe(0);
@@ -385,7 +477,8 @@ test('sending from a paused native session waits for its Codex handshake and reu
 test('choosing a project and switching sessions share its wake without sending the old draft', async ({ page, ui }) => {
   await page.goto('/#projects');
   const card = page.getByRole('article', { name: '暂停项目', exact: true });
-  await card.getByRole('button', { name: '进入项目' }).click();
+  await card.getByRole('button', { name: '更多', exact: true }).click();
+  await card.getByRole('button', { name: '进入项目', exact: true }).click();
   const wakes = () => ui.count('POST', '/api/projects/paused/sandbox/ensure-awake');
   await expect.poll(wakes).toBe(1);
   await ui.editor.fill('保留在原项目草稿');
@@ -416,6 +509,7 @@ test('a delayed project detail read cannot overwrite a completed wake', async ({
     await route.fulfill({ json: paused });
   });
   const card = page.getByRole('article', { name: '暂停项目', exact: true });
+  await card.getByRole('button', { name: '更多', exact: true }).click();
   await card.getByRole('button', { name: '进入项目' }).click();
   await expect.poll(() => reading && ui.count('POST', '/api/projects/paused/sandbox/ensure-awake') === 1).toBe(true);
   await ui.complete('paused');
@@ -508,7 +602,10 @@ test('project drafts remain separate while navigating without a preparation wait
   await ui.editor.fill('第二个项目的草稿');
   expect(ui.calls.filter(call => call.waitForOperation)).toEqual([]);
   await projectList(page);
-  await page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('button', { name: '进入项目' }).click();
+  const paused = page.getByRole('article', { name: '暂停项目', exact: true });
+  const more = paused.getByRole('button', { name: '更多', exact: true });
+  if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
+  await paused.getByRole('button', { name: '进入项目', exact: true }).click();
   await expect(ui.editor).toHaveValue('第一个项目的草稿');
   expect(ui.count('POST', '/api/projects/paused/open')).toBe(0);
 });
@@ -519,12 +616,12 @@ test('a broken Sandbox does not offer same-ID rebuild and labels backup restore 
   project.latestBackup = { createdAt: '2025-01-01T00:00:00Z', sizeBytes: 128, checksum: 'a'.repeat(64) };
   project.remoteArchives = [{ id: 'existing-archive', createdAt: project.latestBackup.createdAt, sizeBytes: 128, sha256: 'a'.repeat(64), threadIds: [] }];
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '另一个项目', exact: true });
-  await expect(card.getByRole('button', { name: '重建环境', exact: true })).toHaveCount(0);
-  await expect(card.getByRole('button', { name: '从备份恢复', exact: true })).toBeEnabled();
+  const detail = await openProjectDetails(page, '另一个项目', '配置');
+  await expect(detail.getByRole('button', { name: '重建环境', exact: true })).toHaveCount(0);
+  await expect(detail.getByRole('button', { name: '从备份恢复', exact: true })).toBeEnabled();
   let confirmation;
   page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.accept(); });
-  await card.getByRole('button', { name: '从备份恢复', exact: true }).click();
+  await detail.getByRole('button', { name: '从备份恢复', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/other/sandbox/restore')).toBe(1);
   expect(confirmation).toContain('新的 Sandbox');
   expect(confirmation).toContain('新的挂载盘');
@@ -539,8 +636,8 @@ test('creating a Sandbox is independent from restoring an available backup', asy
   project.latestBackup = { createdAt: '2025-01-01T00:00:00Z', sizeBytes: 128, checksum: 'a'.repeat(64) };
   project.remoteArchives = [{ id: 'existing-archive', createdAt: project.latestBackup.createdAt, sizeBytes: 128, sha256: 'a'.repeat(64), threadIds: [] }];
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '另一个项目', exact: true });
-  await card.getByRole('button', { name: '新建 Sandbox', exact: true }).click();
+  const detail = await openProjectDetails(page, '另一个项目', '配置');
+  await detail.getByRole('button', { name: '新建 Sandbox', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/other/sandbox/create')).toBe(1);
   expect(ui.count('POST', '/api/projects/other/sandbox/restore')).toBe(0);
   await ui.complete('other');
@@ -550,16 +647,16 @@ test('releasing a runtime confirms process termination and keeps project mounts 
   const project = ui.projects.get('paused');
   project.sandboxMounts = [{ volumeId: 'project-volume', mountPath: '/workspace', readOnly: false }];
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: '暂停项目', exact: true });
+  const detail = await openProjectDetails(page, '暂停项目');
   let confirmation;
   page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.accept(); });
-  await card.getByRole('button', { name: '释放运行环境', exact: true }).click();
+  await detail.getByRole('button', { name: '释放运行环境', exact: true }).click();
   await expect.poll(() => ui.count('POST', '/api/projects/paused/sandbox/release')).toBe(1);
   expect(confirmation).toContain('结束其中的进程');
   expect(confirmation).toContain('挂载盘');
-  await expect(card.getByText('project-volume')).toBeVisible();
-  await expect(card.getByText('/workspace')).toBeVisible();
-  await expect(card.locator('.project-card-statuses .project-status')).toHaveText('已释放');
+  await expect(detail.getByText('project-volume')).toBeVisible();
+  await expect(detail.getByRole('region', { name: '运行环境' }).getByText('/workspace', { exact: true })).toBeVisible();
+  await expect(detail.getByRole('region', { name: '运行环境' }).getByText('已释放', { exact: true })).toHaveText('已释放');
   expect(project.sandbox).toBeUndefined();
 });
 
@@ -577,7 +674,8 @@ test('upgrade Harness submits once from a running conversation', async ({ page, 
     } } });
   });
   await page.goto('/#projects');
-  const button = page.getByRole('article', { name: '另一个项目', exact: true }).getByRole('button', { name: '升级 Harness' });
+  const detail = await openProjectDetails(page, '另一个项目');
+  const button = detail.getByRole('button', { name: '升级 Harness', exact: true });
   await expect(button).toBeEnabled();
   await button.click();
   await expect.poll(() => submissions).toBe(1);
@@ -587,19 +685,23 @@ test('upgrade Harness submits once from a running conversation', async ({ page, 
 test('Agent 管理 preserves project Agent selection for existing and new projects', async ({ page, ui }) => {
   const profile = { id: 'default', name: '默认 Agent', description: '', revision: 'a'.repeat(64),
     remoteSkills: [], skills: [], coCellSkillEnabled: true };
-  const alternate = { ...profile, id: 'b'.repeat(36), name: '研发 Agent' };
+  const alternate = { ...profile, id: 'b'.repeat(36), name: '研发 Agent', revision: 'b'.repeat(64) };
+  ui.projects.get('other').agentInstallation = { agentId: profile.id, revision: profile.revision };
   await page.route('**/api/agents', route => route.fulfill({ json: [profile, alternate] }));
   await page.goto('/#projects');
-  const card = page.getByRole('article', { name: ui.projects.get('other').name, exact: true });
+  const detail = await openProjectDetails(page, ui.projects.get('other').name, '配置');
   const update = page.waitForRequest(request => new URL(request.url()).pathname === '/api/projects/other' && request.method() === 'PATCH');
-  await expect(card.getByRole('button', { name: '应用最新 Agent 配置' })).toHaveCount(0);
-  const selection = card.getByLabel('项目 Agent');
+  await expect(detail.getByRole('button', { name: '应用最新 Agent 配置' })).toHaveCount(0);
+  const selection = detail.getByLabel('项目 Agent');
   await expect(selection).toHaveValue(profile.id);
   await selection.selectOption(alternate.id);
   expect((await update).postDataJSON()).toEqual({ agentProfileId: alternate.id });
   await expect.poll(() => ui.projects.get('other').agentProfileId).toBe(alternate.id);
   await expect(selection).toHaveValue(alternate.id);
+  await expect(detail.getByText(profile.revision, { exact: true })).toBeVisible();
+  await expect(detail.getByText('有配置待应用', { exact: true })).toBeVisible();
 
+  await detail.getByRole('button', { name: '返回项目列表', exact: true }).click();
   await page.getByRole('button', { name: '＋ 创建项目', exact: true }).click();
   const form = page.getByRole('form', { name: '创建项目', exact: true });
   await expect(form.getByLabel('项目 Agent')).toHaveValue(profile.id);

@@ -310,7 +310,7 @@ const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],
   inventory, new SharedFiles(sharedDataRoot, true, coordinator), notifications,
   { token:process.env.COCELL_ACCESS_TOKEN!,publicUrl,previewSubdomains,hostGateway,previewGrants:webState.previewGrants,refreshProjects:()=>manager.refreshSharedState(),projects:()=>manager.listProjects() }, imageCatalog, secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, reports, apiResources, agents, projectDefects, agentModels,
-  skills, skillImports, agentBuilder);
+  skills, skillImports, agentRuntime, agentBuilder);
 agentBuilder.start(error => { void runtimeLog.write({ event: 'agent.build_worker_error', error }); });
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);

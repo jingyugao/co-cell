@@ -83,7 +83,7 @@ test('new-project picker names the configured default without sending an explici
   await form.getByLabel('项目名称').fill('默认镜像测试');
   await form.getByRole('button', { name: '创建项目', exact: true }).click();
   await expect.poll(() => createBody).toBeDefined();
-  expect(createBody).toEqual({ name: '默认镜像测试', requirementUrl: null, type: 1 });
+  expect(createBody).toEqual({ name: '默认镜像测试', requirementUrl: null, type: 1, runtimeType: 'cellbox' });
   await expect(form.getByRole('alert')).toHaveText('capture only');
 });
 

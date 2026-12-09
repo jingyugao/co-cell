@@ -1,4 +1,4 @@
-import { test, expect } from './fixture.mjs';
+import { test, expect, openProjectDetails } from './fixture.mjs';
 
 const stamp = '2026-01-01T00:00:00Z';
 const version = 'a'.repeat(64);
@@ -108,7 +108,8 @@ test('native multi-file credentials load on selection and save only the selected
   expect(state.get(certificate).content).toBe('synthetic-certificate');
   await fixture.dialog.getByRole('button', { name: '关闭编辑窗口', exact: true }).click();
   await page.goto('/#projects');
-  await page.getByRole('article', { name: '暂停项目', exact: true }).getByRole('button', { name: '工具权限', exact: true }).click();
+  const detail = await openProjectDetails(page, '暂停项目', '配置');
+  await detail.getByRole('button', { name: '工具权限', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '暂停项目 工具权限', exact: true });
   await expect(dialog.getByRole('radio', { name: '默认角色 默认角色', exact: true })).toBeChecked();
   await expect(dialog.getByText('此角色没有启用的工具。', { exact: true })).toBeVisible();

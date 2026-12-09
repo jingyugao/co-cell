@@ -3,10 +3,16 @@ import { canEnterProject } from '../../util/project-sandbox';
 
 export type Page = 'chat' | 'sandboxes' | 'projects' | 'defects' | 'skills' | 'files' | 'favorites' | 'connections' | 'api-resources' | 'images' | 'harness' | 'memory' | 'knowledge' | 'reports';
 export type Selection = { sessionId: string | null; projectId: string | null };
+type Route = Selection & { page: Page; hashSearch?: string; projectManage?: true; explicit: boolean; invalid: boolean };
 const isActiveProject = (project: ProjectSummary) => (project.status ?? (project.archivedAt ? 'archived' : 'active')) === 'active';
 const pages: Page[] = ['sandboxes', 'projects', 'defects', 'skills', 'files', 'favorites', 'connections', 'api-resources', 'images', 'harness', 'memory', 'knowledge', 'reports'];
 
-export function readRoute(location = window.location) {
+export function readRoute(location: Pick<Location, 'hash' | 'pathname'> = window.location): Route {
+  const manage = /^\/projects\/([A-Za-z0-9_-]{1,100})\/manage\/?$/.exec(location.pathname);
+  if (manage) return {
+    page: 'projects', projectId: manage[1], projectManage: true,
+    sessionId: null, explicit: true, invalid: false,
+  };
   const hash = location.hash.slice(1).split('?', 1)[0];
   const page: Page = hash === 'models' ? 'files' : pages.includes(hash as Page) ? hash as Page : 'chat';
   const match = /^\/(sessions|projects)\/([A-Za-z0-9_-]{1,100})\/?$/.exec(location.pathname);
@@ -20,7 +26,8 @@ export function readRoute(location = window.location) {
   };
 }
 
-export function routeUrl(page: Page, selection: Selection, hashSearch = ''): string {
+export function routeUrl(page: Page, selection: Selection, hashSearch = '', projectManage = false): string {
+  if (projectManage && selection.projectId) return `/projects/${encodeURIComponent(selection.projectId)}/manage`;
   const path = selection.sessionId ? `/sessions/${encodeURIComponent(selection.sessionId)}`
     : selection.projectId ? `/projects/${encodeURIComponent(selection.projectId)}` : '/';
   return path + (page === 'chat' ? '' : `#${page}${page === 'skills' ? hashSearch : ''}`);
@@ -28,6 +35,7 @@ export function routeUrl(page: Page, selection: Selection, hashSearch = ''): str
 
 export function resolveSelection(route: ReturnType<typeof readRoute>, sessions: SessionSummary[], projects: ProjectSummary[]): Selection & { error?: string } {
   if (route.invalid) return { sessionId: null, projectId: null, error: '链接路径无效，请从项目列表选择项目或会话。' };
+  if (route.projectManage) return { sessionId: null, projectId: route.projectId };
   if (route.sessionId) {
     const session = sessions.find(item => item.id === route.sessionId);
     const project = projects.find(item => item.id === session?.projectId);

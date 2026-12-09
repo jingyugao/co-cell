@@ -14,7 +14,8 @@ import type { AgentKind } from '../../protocol/types.js';
 import type { SandboxRuntime, ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
-import { canAutoResumeProject, projectRuntimeType } from '../../util/project-sandbox.js';
+import { canAutoResumeProject, isCellboxProject, projectRuntimeType } from '../../util/project-sandbox.js';
+import type { ProjectArchiveRequest } from '../../protocol/project-lifecycle.js';
 import type { ProjectResumeObserver } from '../../protocol/resume-types.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 
@@ -1788,7 +1789,9 @@ export class SessionManager {
 
   async rebuildProjectSandbox(id: string, imageVersionId?: string): Promise<ProjectSummary> {
     await this.projects.refreshOne(id);
-    const project = await this.liveProject(this.projects.get(id));
+    const storedProject = this.projects.get(id);
+    if (!isCellboxProject(storedProject)) throw new HttpError(400, '此项目不使用 Sandbox');
+    const project = await this.liveProject(storedProject);
     if (project.sandbox?.status === 'paused') throw new HttpError(409, 'Sandbox 已暂停，请恢复运行');
     if (project.sandbox?.status === 'starting' && !project.sandbox.creation) throw new HttpError(409, 'Sandbox 正在切换状态，请稍后重试');
     if (project.sandbox?.status === 'ready' && !project.sandbox.creation && !(project.sandboxOperation?.status === 'failed' && ['create', 'resume', 'rebuild'].includes(project.sandboxOperation.kind))) {
@@ -1809,6 +1812,11 @@ export class SessionManager {
 
   async restoreProjectSandbox(id: string, imageVersionId?: string): Promise<ProjectSummary> {
     await this.submitProjectSandboxOperation(id, 'restore', { imageVersionId });
+    return this.readProject(id);
+  }
+
+  async restoreArchivedProject(id: string, imageVersionId?: string): Promise<ProjectSummary> {
+    await this.runProjectSandboxOperation(id, 'restore', { imageVersionId, archivedProject: true });
     return this.readProject(id);
   }
 
@@ -1889,15 +1897,8 @@ export class SessionManager {
   }
 
   private async submitProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'], options: { imageVersionId?: string; onResumeProgress?: ProjectResumeObserver } = {}) {
-    if (this.closing) throw new HttpError(503, '服务正在关闭');
-    if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
-    await this.withProjectOperation(id, async () => {
-      options.onResumeProgress?.({ stage: 'preparing' });
-      await this.projects.refreshOne(id);
-      await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, async () => {
-        await this.sandboxOperations!.run(id, kind, options);
-      });
-    });
+    await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
+      this.runProjectSandboxOperation(id, kind, options));
   }
 
   async refreshProjectSandboxRuntime(id: string, harnessRevision?: string): Promise<ProjectSummary> {
@@ -1905,8 +1906,21 @@ export class SessionManager {
     return this.readProject(id);
   }
 
-  async archiveProjectNow(id: string, options: { useExistingBackup?: boolean } = {}): Promise<ProjectSummary> {
-    await this.runProjectSandboxOperation(id, 'archive', options);
+  async archiveProjectNow(id: string, options: ProjectArchiveRequest = {}): Promise<ProjectSummary> {
+    if (this.closing) throw new HttpError(503, '服务正在关闭');
+    await this.withProjectOperation(id, async () => {
+      await this.projects.refreshOne(id);
+      const project = this.projects.get(id);
+      if (project.removedAt) throw new HttpError(404, '项目不存在');
+      if (isCellboxProject(project)) {
+        if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
+        await this.sandboxOperations.run(id, 'archive', options);
+        return;
+      }
+      if (!project.workspaceId) throw new HttpError(400, '项目运行环境不支持归档');
+      if (options.useExistingBackup) throw new HttpError(400, 'WSL 项目没有工作区备份');
+      await this.projects.archiveLocal(id);
+    });
     return this.readProject(id);
   }
 
@@ -1937,13 +1951,20 @@ export class SessionManager {
   }
 
   private async runProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'],
-    options: { useExistingBackup?: boolean; harnessRevision?: string } = {}, eligible?: (project: Project) => boolean) {
+    options: { harnessRevision?: string; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver; archivedProject?: true } = {},
+    eligible?: (project: Project) => boolean) {
     if (this.closing) throw new HttpError(503, '服务正在关闭');
-    if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
     await this.withProjectOperation(id, async () => {
       await this.projects.refreshOne(id);
-      if (eligible && !eligible(this.projects.get(id))) return;
-      await this.sandboxOperations!.run(id, kind, options);
+      const project = this.projects.get(id);
+      if (options.archivedProject && project.removedAt) throw new HttpError(404, '项目不存在');
+      if (!isCellboxProject(project)) throw new HttpError(400, '此项目不使用 Sandbox');
+      if (options.archivedProject && project.status !== 'archived') throw new HttpError(409, '项目尚未归档');
+      if (options.archivedProject && project.archiveCleanupSourceId) throw new HttpError(409, '请先完成归档清理');
+      if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
+      if (eligible && !eligible(project)) return;
+      options.onResumeProgress?.({ stage: 'preparing' });
+      await this.sandboxOperations.run(id, kind, options);
     });
   }
 

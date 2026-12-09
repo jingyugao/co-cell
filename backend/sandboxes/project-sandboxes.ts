@@ -71,7 +71,7 @@ export class ProjectSandboxes {
     const creating = !target.sandbox || Boolean(options.create && target.sandbox.creation);
     const context: SandboxLifecycleContext = { action: creating ? 'create' : 'connect', resourceKey: resourceKey(target),
       sandboxId: target.sandbox?.id, signal: options.signal,
-      metadata: { ...(target.projectId ? { projectId: target.projectId } : {}), sessionId: target.id } };
+      metadata: { runtimeType: 'cellbox', ...(target.projectId ? { projectId: target.projectId } : {}), sessionId: target.id } };
     const opened = await this.lifecycle.run(context, async () => {
       let sandbox: SandboxHandle;
       if (creating) {

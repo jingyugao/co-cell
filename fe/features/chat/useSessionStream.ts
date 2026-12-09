@@ -119,12 +119,28 @@ function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
   return index === current.items.length ? items : current.items;
 }
 
+function advanceClaudeHistoryAnswers(current: Turn, turn: Turn): Turn['userInputRequests'] {
+  const requests = current.userInputRequests;
+  if (!requests?.length || !turn.userInputRequests?.length) return requests;
+  const answered = new Map(turn.userInputRequests.filter(request => request.status === 'answered')
+    .map(request => [request.id, request]));
+  const merged = requests.map(request => {
+    if (request.status === 'answered') return request;
+    const answer = answered.get(request.id);
+    return answer ? { ...request, ...answer } : request;
+  });
+  return merged.some((request, index) => request !== requests[index]) ? merged : requests;
+}
+
 function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boolean): Turn {
   if (!current) return turn;
   if (isTerminal(current.status)) {
-    // Keep the terminal state and its questions while filling in proven content.
-    const items = claude ? extendClaudeHistoryItems(current, turn) : current.items;
-    return items === current.items ? current : { ...current, items };
+    if (!claude) return current;
+    // An async reply can be delivered by a later turn after this one ends.
+    const userInputRequests = advanceClaudeHistoryAnswers(current, turn);
+    const items = extendClaudeHistoryItems(current, turn);
+    return items === current.items && userInputRequests === current.userInputRequests
+      ? current : { ...current, items, userInputRequests };
   }
   if (!isTerminal(turn.status)) return current;
 

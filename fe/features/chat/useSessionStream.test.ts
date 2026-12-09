@@ -39,16 +39,25 @@ const pendingQuestion = { id: 'question', questions: [{ title: 'Continue?' }], c
   blocking: true, status: 'pending' as const };
 
 for (const firstResponse of ['manual', 'automatic'] as const) {
-  test(`overlapping Claude pages keep the fuller turn when the ${firstResponse} page publishes first`, async t => {
+  test(`overlapping Claude pages keep the fuller turn and confirmed answers when the ${firstResponse} page publishes first`, async t => {
     const automatic = deferred<SessionTurnPage>();
     const manual = deferred<SessionTurnPage>();
     const nativeId = '00000000-0000-4000-8000-000000000001';
     const answer = { id: '00000000-0000-4000-8000-000000000002-0', type: 'agent_message' as const, text: 'Opening.' };
     const tool = { id: 'toolu_command', type: 'command_execution' as const, command: 'pwd',
       status: 'in_progress' as const, aggregated_output: '' };
-    const oldTurn = { ...turn(nativeId, now), items: [answer, tool], userInputRequests: [pendingQuestion] };
-    const answered = [{ ...pendingQuestion, status: 'answered' as const, answer: 'yes' }];
-    const shown = { ...oldTurn, completedAt: now, userInputRequests: answered };
+    const pending = { ...pendingQuestion, id: 'async-pending', blocking: false };
+    const queued = { ...pending, id: 'async-queued', status: 'queued' as const, deliveryStatus: 'sending' as const,
+      answers: ['use staging'], answerTurnId: 'queued-reply' };
+    const currentAnswer = { ...pendingQuestion, status: 'answered' as const, answer: 'yes', answers: ['yes'],
+      answeredAt: now, deliveryStatus: 'accepted' as const };
+    const pendingAnswer = { ...pending, status: 'answered' as const, answer: 'use the workspace', answers: ['use the workspace'],
+      answeredAt: '2026-09-24T00:01:00.000Z', answerTurnId: 'pending-reply', deliveryStatus: 'accepted' as const };
+    const queuedAnswer = { ...pending, id: queued.id, status: 'answered' as const, answer: 'use staging',
+      answeredAt: '2026-09-24T00:02:00.000Z', deliveryStatus: 'accepted' as const };
+    const oldTurn = { ...turn(nativeId, now), items: [answer, tool], userInputRequests: [pendingQuestion, pending, queued] };
+    const shown = { ...oldTurn, completedAt: now, userInputRequests: [currentAnswer, pending, queued] };
+    const answered = [currentAnswer, pendingAnswer, { ...queued, ...queuedAnswer }];
     const fuller: Turn = { ...oldTurn, items: [
       { ...answer, text: 'Opening. Workspace is ready.' },
       { ...tool, status: 'completed', aggregated_output: '/workspace' },
@@ -74,9 +83,11 @@ for (const firstResponse of ['manual', 'automatic'] as const) {
     assert.deepEqual(requests, ['before:latest', 'before:latest']);
 
     const publishAutomatic = async () => {
-      automatic.resolve({ turns: [older, oldTurn], nextCursor: 'before:older' });
+      automatic.resolve({ turns: [older, { ...oldTurn, userInputRequests: [queuedAnswer, pendingQuestion, pendingAnswer] }],
+        nextCursor: 'before:older' });
       await tick();
       assert.ok(current.turns.some(value => value.id === older.id));
+      assert.deepEqual(current.turns.find(value => value.id === nativeId)?.userInputRequests, answered);
     };
     const publishManual = async () => {
       manual.resolve({ turns: [fuller], nextCursor });

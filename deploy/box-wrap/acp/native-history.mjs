@@ -1,7 +1,6 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const maxBytes = 64 * 1024 * 1024;
@@ -90,10 +89,11 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
 function importHistory(records, modifiedAt) {
   const turns = [];
   const tools = new Map();
-  let current, incomplete = false;
+  let current, incomplete = false, recordIndex = 0;
   for (const record of records) {
+    const recordId = record.uuid || `native-record-${recordIndex++}`;
     if (record.isSidechain || record.type === 'attachment' || (record.type === 'system' && record.subtype === 'compact_boundary')) incomplete = true;
-    if (record.isSidechain || !['user', 'assistant'].includes(record.type)) continue;
+    if (record.isSidechain || record.isMeta || !['user', 'assistant'].includes(record.type)) continue;
     if (record.type === 'user' && record.turnOrigin === 'task_notification') {
       // Project completed notification branches separately using the Box reader.
       current = undefined;
@@ -102,10 +102,16 @@ function importHistory(records, modifiedAt) {
     const content = contentParts(record);
     if (!content) continue;
     const stamp = validTimestamp(record.timestamp) ? record.timestamp : new Date(0).toISOString();
+    let input;
     for (const [index, part] of content.entries()) {
       if (record.type === 'user' && part.type === 'text' && typeof part.text === 'string') {
-        current = { id: record.uuid || randomUUID(), prompt: part.text, images: [], status: 'completed', items: [], startedAt: stamp, completedAt: stamp };
-        turns.push(current);
+        const text = part.text.replace(/<(local-command-caveat|local-command-stdout|command-name|command-message|command-args|system-reminder|ide_opened_file|ide_selection)\b[^>]*>[\s\S]*?<\/\1>/gi, '').trim();
+        if (!text || /^<task-notification\b/i.test(text)) continue;
+        if (input) input.prompt += '\n' + text;
+        else {
+          current = input = { id: recordId, prompt: text, images: [], status: 'completed', items: [], startedAt: stamp, completedAt: stamp };
+          turns.push(current);
+        }
       } else if (record.type === 'user' && part.type === 'tool_result') {
         const item = tools.get(part.tool_use_id);
         if (item) {
@@ -118,22 +124,22 @@ function importHistory(records, modifiedAt) {
         incomplete = true;
       } else if (record.type === 'assistant' && current) {
         if ((part.type === 'text' || part.type === 'thinking') && typeof (part.text ?? part.thinking) === 'string') {
-          current.items.push({ id: (record.uuid || randomUUID()) + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking });
+          current.items.push({ id: recordId + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking });
         } else if (part.type === 'tool_use') {
-          const id = typeof part.id === 'string' ? part.id : randomUUID();
+          const id = typeof part.id === 'string' ? part.id : recordId + '-' + index;
           const item = part.name === 'Bash'
             ? { id, type: 'command_execution', command: part.input?.command ?? '', aggregated_output: '', status: 'in_progress' }
             : { id, type: 'mcp_tool_call', server: 'claude', tool: part.name ?? 'tool', arguments: part.input ?? {}, status: 'in_progress' };
           tools.set(id, item); current.items.push(item);
         } else if (!['text', 'thinking'].includes(part.type)) {
-          current.items.push({ id: randomUUID(), type: 'agent_message', text: '[此历史内容暂不支持显示]' });
+          current.items.push({ id: recordId + '-' + index, type: 'agent_message', text: '[此历史内容暂不支持显示]' });
         }
         current.completedAt = stamp;
       }
     }
   }
   if (!turns.length) throw new Error('原生会话历史与工作目录无法验证');
-  if (incomplete) turns[0].items.unshift({ id: randomUUID(), type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' });
+  if (incomplete) turns[0].items.unshift({ id: 'native-history-incomplete', type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' });
   return { turns, title: turns[0].prompt.slice(0, 100), updatedAt: modifiedAt };
 }
 
@@ -218,6 +224,55 @@ export function createClaudeNotificationReader(configDirectory) {
     }
     return pending.get(key);
   };
+}
+
+/** Cache a full local projection using the same file-identity checks as notifications. */
+export function createClaudeHistoryReader(configDirectory) {
+  const cache = new Map(), pending = new Map();
+  return async (cwd, sessionId) => {
+    const key = JSON.stringify([cwd, sessionId]);
+    if (!pending.has(key)) pending.set(key, readTranscript(transcriptPath(configDirectory, cwd, sessionId), (bytes, modifiedAt) => {
+      const records = [...transcriptRecords(bytes, cwd, sessionId, true)];
+      const history = importHistory(records, modifiedAt);
+      const notifications = completedNotifications(records);
+      const userRecordIds = new Set(records.filter(record => record.type === 'user' && record.uuid).map(record => record.uuid));
+      return { ...history, notifications, userRecordIds };
+    }, cache.get(key)).then(entry => {
+      cache.delete(key); cache.set(key, entry);
+      if (cache.size > 16) cache.delete(cache.keys().next().value);
+      return entry.value;
+    }).finally(() => pending.delete(key)));
+    return pending.get(key);
+  };
+}
+
+/** Preserve ACP turns and their control state, while inserting native terminal turns. */
+export function mergeClaudeHistory(saved, native, userRecordIds = new Set()) {
+  const used = new Set(), matches = new Map();
+  const nativeIds = new Map(native.map((turn, index) => [turn.id, index]));
+  for (const [index, turn] of saved.entries()) {
+    const nativeIndex = nativeIds.get(turn.id);
+    if (nativeIndex !== undefined && !matches.has(nativeIndex)) { matches.set(nativeIndex, index); used.add(index); }
+  }
+  for (const [index, turn] of saved.entries()) {
+    if (used.has(index) || userRecordIds.has(turn.id)) continue;
+    const candidates = native.flatMap((item, i) => {
+      const distance = Math.abs(Date.parse(item.startedAt) - Date.parse(turn.startedAt));
+      return !matches.has(i) && item.prompt === turn.prompt && distance < 60000 ? [{ i, distance }] : [];
+    }).sort((a, b) => a.distance - b.distance);
+    // A tie cannot establish which native message belongs to the ACP turn.
+    if (candidates.length && candidates[0].distance !== candidates[1]?.distance) {
+      matches.set(candidates[0].i, index); used.add(index);
+    }
+  }
+  const turns = native.map((turn, index) => {
+    const match = matches.get(index);
+    // Imported turns are native projections and must reflect subsequent replies.
+    return match === undefined || saved[match].id === turn.id ? turn : saved[match];
+  });
+  for (const [index, turn] of saved.entries()) if (!used.has(index) && !userRecordIds.has(turn.id)
+    && !/^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(turn.prompt)) turns.push(turn);
+  return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 }
 
 export function unmappedClaudeNotifications(turns, notifications) {

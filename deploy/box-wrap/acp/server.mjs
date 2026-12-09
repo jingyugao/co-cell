@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { readClaudeModelSettings } from './model-settings.mjs';
-import { createClaudeNotificationReader, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 import { observeClaudeWriters } from './native-writer.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +28,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   const local = localToken !== undefined;
   const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
   const readNotifications = createClaudeNotificationReader(configDirectory);
+  const readHistory = createClaudeHistoryReader(configDirectory);
   const authorization = local ? Buffer.from('Bearer ' + localToken) : undefined;
   if (local && (!/^[!-~]{32,}$/.test(localToken) || !workspace || await realpath(workspace) !== workspace))
     throw new Error('A capability token and canonical local workspace are required');
@@ -143,6 +144,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   async function requireWebWriter(state) {
     if (!local || !state.threadId) return;
     const writer = await writerState(state);
+    if (writer.owner === 'terminal' && writer.mode !== 'terminal') await reconcileObservedWriter(state, writer);
     checkWriter(writer);
     if (writer.mode === 'terminal')
       throw failure(409, '此会话已交给终端。请先退出终端，再在网页接回写入权。', 'SESSION_ACTIVE');
@@ -150,8 +152,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   async function changeWriter(state, mode) {
     if (!state?.threadId) throw failure(404, '原生会话不存在');
     const writer = await writerState(state);
-    if (writer.mode === mode) return { claudeWriter: writer };
     checkWriter(writer);
+    if (writer.mode === mode && mode === 'terminal') return { claudeWriter: writer };
     if (workers.get(state.id)?.active || state.turns.some(turn => turn.status === 'running' ||
       turn.userInputRequests?.some(request => ['queued', 'sending'].includes(request.deliveryStatus))) ||
       state.steers?.some(steer => steer.status === 'sending'))
@@ -170,6 +172,17 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     state.writer = { mode, headUuid: head.headUuid };
     try { await save(state); } catch (error) { state.writer = previous; throw error; }
     return { claudeWriter: { ...state.writer, owner: 'idle' } };
+  }
+  async function reconcileObservedWriter(state, observed) {
+    if (!local || !state.threadId) return;
+    const writer = observed ?? await writerState(state);
+    if (writer.owner === 'unknown' || writer.owner === 'conflict') return;
+    const terminalObserved = writer.owner === 'terminal' && writer.mode !== 'terminal';
+    if (!terminalObserved && (!state.importSource || state.writer)) return;
+    const headUuid = writer.headUuid ?? (await readClaudeConversationHead(configDirectory, state.cwd, state.threadId)).headUuid;
+    const previous = state.writer;
+    state.writer = { mode: terminalObserved ? 'terminal' : writer.mode, headUuid };
+    try { await save(state); } catch (error) { state.writer = previous; throw error; }
   }
   function validateQuestions(value) {
     if (!Array.isArray(value) || !value.length || value.length > 3) throw failure(400, '问题数量无效');
@@ -552,7 +565,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       for (const item of candidates) {
         try {
           const history = await readClaudeNativeHistory(configDirectory, workspace, item.sessionId);
-          conversations.push({ nativeId: item.sessionId, title: String(item.title || history.title).slice(0, 100),
+          const title = typeof item.title === 'string' && item.title.trim() && !/^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(item.title)
+            ? item.title : history.title;
+          conversations.push({ nativeId: item.sessionId, title: title.slice(0, 100),
             updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : history.updatedAt });
         } catch { /* Exclude unreadable and unverified native sessions. */ }
       }
@@ -621,16 +636,27 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         if (threadId !== null && (typeof threadId !== 'string' || !sessionIdPattern.test(threadId))) throw failure(409, '原生会话标识无效');
         return { threadId };
       }
-      const native = state.threadId && typeof state.cwd === 'string' && isAbsolute(state.cwd)
-        ? await readNotifications(state.cwd, state.threadId).catch(() => []) : [];
+      if (local && state.threadId) await locked(id, () => reconcileObservedWriter(state));
+      let history;
+      if (local && state.threadId && state.cwd) {
+        try { history = await readHistory(state.cwd, state.threadId); }
+        catch (error) {
+          // A new ACP session may not have written its first transcript yet.
+          // Once imported or handed off, losing the source must not roll back history.
+          if (state.importSource || state.writer) throw error;
+        }
+      }
+      const native = history?.notifications ?? (state.threadId && typeof state.cwd === 'string' && isAbsolute(state.cwd)
+        ? await readNotifications(state.cwd, state.threadId).catch(() => []) : []);
       // A direct import from an older Host saved these inputs as ordinary turns.
       const notificationIds = local ? new Set(native.map(turn => turn.id)) : undefined;
-      const base = notificationIds?.size ? state.turns.filter(turn => !notificationIds.has(turn.id)) : state.turns;
+      const saved = notificationIds?.size ? state.turns.filter(turn => !notificationIds.has(turn.id)) : state.turns;
+      const base = history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds) : saved;
       const notifications = unmappedClaudeNotifications(base, native);
       const writer = local && state.threadId ? await writerState(state) : undefined;
       const version = versions.get(id);
       const etag = native.length || writer
-        ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify([native, writer])).digest('hex') + '"'
+        ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify([base, native, writer])).digest('hex') + '"'
         : version;
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
@@ -649,7 +675,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (group === 'sessions' && action === 'writer') {
       if (!local) throw failure(404, '未找到');
       if (!['terminal', 'cocell'].includes(body.mode) || Object.keys(body).length !== 1) throw failure(400, '写入方无效');
-      return locked(id, () => changeWriter(sessions.get(id), body.mode));
+      return locked(id, async () => {
+        const state = sessions.get(id);
+        if (state) await reconcileObservedWriter(state);
+        return changeWriter(state, body.mode);
+      });
     }
     if (local && group === 'sessions' && action === 'import') {
       if (Object.keys(body).some(key => key !== 'sourceNativeId')) throw failure(400, '请求格式无效');
@@ -666,6 +696,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         try { history = await readClaudeNativeHistory(configDirectory, workspace, nativeId); }
         catch { throw failure(404, '无法读取此工作目录的原生对话'); }
         const state = { id, cwd: workspace, threadId: nativeId, turns: history.turns, importSource: nativeId, importTitle: history.title };
+        const head = await readClaudeConversationHead(configDirectory, workspace, nativeId).catch(() => { throw failure(409, '无法确认 Claude 原生会话父链', 'ACTIVITY_UNKNOWN'); });
+        const owner = await writerState(state);
+        state.writer = { mode: owner.owner === 'idle' ? 'cocell' : 'terminal', headUuid: head.headUuid };
         await save(state);
         sessions.set(id, state);
         return { nativeId, title: history.title };

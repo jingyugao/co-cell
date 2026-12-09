@@ -63,7 +63,10 @@ function database() {
     await previous;
     return { release, query, beginTransaction: async () => db.exec('BEGIN'), commit: async () => db.exec('COMMIT'), rollback: async () => db.exec('ROLLBACK') };
   }
-  const pool = { getConnection, async query(sql: string, args?: SQLInputValue[]) {
+  const pool = { getConnection, async execute(sql: string, args?: SQLInputValue[]) {
+    const connection = await getConnection();
+    try { return query(sql.replace(/BINARY title=BINARY \?/, 'title=?'), args); } finally { connection.release(); }
+  }, async query(sql: string, args?: SQLInputValue[]) {
     const connection = await getConnection();
     try { return query(sql, args); } finally { connection.release(); }
   } } as unknown as Pool;
@@ -153,6 +156,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
   let writer = { mode: 'cocell', owner: 'idle' };
+  const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
     const nativeId = ids[operation.agentKind as keyof typeof ids];
@@ -160,9 +164,9 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
-      : operation.action === 'import' ? { nativeId } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
+      : operation.action === 'import' ? { nativeId, ...(operation.agentKind === 'claude-code' && { title: '<local-command-caveat>bad title' }) } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
       : operation.action === 'claude-writer' ? { claudeWriter: writer }
-      : { nativeId, turns: [], status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined };
+      : { nativeId, turns: operation.agentKind === 'claude-code' ? claudeTurns : [], status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined };
     ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
   });
   const response = await f.request('/api/config?projectId=' + workspace.projectId, 'GET', operator);
@@ -183,7 +187,25 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     assert.equal(handoff.status, claude ? 200 : 404);
     if (claude) {
       assert.deepEqual((await handoff.json()).claudeWriter, { mode: 'terminal', owner: 'idle' });
-      assert.deepEqual((await (await f.request(path, 'GET', operator)).json()).claudeWriter, writer);
+      const refreshed = await (await f.request(path, 'GET', operator)).json();
+      assert.deepEqual(refreshed.claudeWriter, writer);
+      assert.equal(refreshed.title, 'real first question');
+      assert.equal(f.db.prepare('SELECT title FROM sessions WHERE id=?').get(session.id)?.title, 'real first question');
+      const controller = new AbortController();
+      const stream = await fetch(f.url + path + '/events', { headers: { authorization: 'Bearer ' + operator }, signal: controller.signal });
+      const reader = stream.body!.getReader();
+      try {
+        await reader.read();
+        claudeTurns.push({ id: 'terminal', prompt: 'terminal continuation', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:01Z' });
+        const next = async () => {
+          for (;;) {
+            const event = await reader.read();
+            if (event.done) throw new Error('SSE ended before the terminal update');
+            if (new TextDecoder().decode(event.value).includes('terminal continuation')) return;
+          }
+        };
+        await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
+      } finally { controller.abort(); await reader.cancel().catch(() => {}); }
       assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');

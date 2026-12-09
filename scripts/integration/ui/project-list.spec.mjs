@@ -266,7 +266,7 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
   ui.projects.set(project.id, project);
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code', archivedAt: null,
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'cocell' } };
+    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'terminal' } };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
   const requests = [];
@@ -277,6 +277,10 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
     return route.fulfill({ json: { claudeWriter: session.claudeWriter } });
   });
   await page.goto('/sessions/old-session');
+  await expect(page.getByText('本机 Claude 进程正在占用')).toBeVisible();
+  await expect(button(page, '退出终端后接回网页')).toBeDisabled();
+  session.claudeWriter = { mode: 'cocell', owner: 'cocell' };
+  await page.reload();
   await expect(page.getByText('CoCell 持有写入权')).toBeVisible();
   await ui.editor.fill('保留草稿');
   await button(page, '交给终端').click();

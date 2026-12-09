@@ -396,6 +396,7 @@ export default function App() {
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
   const claudeWriter = hostProject ? session?.claudeWriter : undefined;
+  const claudeTerminalHandoff = claudeWriter && (claudeWriter.mode === 'terminal' || ['terminal', 'conflict'].includes(claudeWriter.owner));
   const claudeWriterBlocked = claudeWriter && (session?.historyError || claudeWriter.mode === 'terminal'
     || ['terminal', 'conflict', 'unknown'].includes(claudeWriter.owner));
   const sessionId = session?.id;
@@ -924,8 +925,8 @@ export default function App() {
           {claudeWriter.mode === 'terminal' && <><span>请关闭旧进程并重新运行</span><code>claude --resume {session.threadId}</code></>}
           {!session.historyError && <button type="button" disabled={busy || running || archivedSession || projectReadOnly
             || ['terminal', 'conflict', 'unknown'].includes(claudeWriter.owner)}
-            onClick={() => void changeClaudeWriter(claudeWriter.mode === 'terminal' ? 'cocell' : 'terminal')}>
-            {claudeWriter.mode === 'terminal' ? '退出终端后接回网页' : '交给终端'}
+            onClick={() => void changeClaudeWriter(claudeTerminalHandoff ? 'cocell' : 'terminal')}>
+            {claudeTerminalHandoff ? '退出终端后接回网页' : '交给终端'}
           </button>}
         </div>}{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
           {environmentPending ? <><span className="spinner" aria-hidden="true" /><span>{project?.sandboxOperation?.kind === 'resume' || project?.sandbox?.status === 'paused' ? '正在恢复环境' : '正在准备环境'}，可以先输入任务…</span></>

@@ -6,7 +6,89 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startClaudeAcpHost } from './server.mjs';
-import { unmappedClaudeNotifications } from './native-history.mjs';
+import { mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+
+test('repeated terminal and web prompts are matched to the closest native turn', () => {
+  const turn = (id, startedAt) => ({ id, startedAt, prompt: 'same question', items: [] });
+  const native = [turn('cli', '2026-01-01T00:00:00Z'), turn('web-native', '2026-01-01T00:00:10Z')];
+  const web = turn('web', '2026-01-01T00:00:09Z');
+  assert.deepEqual(mergeClaudeHistory([web], native).map(t => t.id), ['cli', 'web']);
+});
+
+test('active native import skips local commands and follows terminal turns through handoff', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-active-'));
+  const workspace = join(root, 'workspace'), config = join(root, 'config'), state = join(root, 'state');
+  const project = join(config, 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'));
+  const registry = join(config, 'sessions'), nativeId = randomUUID(), webId = randomUUID();
+  const transcript = join(project, nativeId + '.jsonl'), token = 'x'.repeat(40), previous = process.env.CLAUDE_CONFIG_DIR;
+  let host;
+  try {
+    await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(registry);
+    const row = (type, content, extra = {}) => ({ type, uuid: randomUUID(), cwd: workspace, sessionId: nativeId,
+      timestamp: new Date().toISOString(), message: { role: type, content }, ...extra });
+    const caveat = row('user', '<local-command-caveat>local only</local-command-caveat>', { isMeta: true });
+    const command = row('user', '<command-name>/clear</command-name><command-message>clear</command-message>');
+    const stdout = row('user', '<local-command-stdout>done</local-command-stdout>');
+    const skill = row('user', 'Base directory for this skill: /example', { isMeta: true });
+    const user = row('user', 'real question');
+    await writeFile(transcript, [caveat, command, stdout, skill, user].map(x => JSON.stringify(x) + '\n').join(''));
+    assert.equal((await readClaudeNativeHistory(config, workspace, nativeId)).title, 'real question');
+    const stat = await readFile('/proc/self/stat', 'utf8');
+    const pidFile = join(registry, process.pid + '.json');
+    await writeFile(pidFile, JSON.stringify({ pid: process.pid, sessionId: nativeId, procStart: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] }));
+    process.env.CLAUDE_CONFIG_DIR = config;
+    const start = () => startClaudeAcpHost({ directory: state, workspace, localToken: token, port: 0 });
+    host = await start();
+    const req = (path, body, etag) => fetch(`http://127.0.0.1:${host.port}${path}`, { headers: { authorization: 'Bearer ' + token,
+      'content-type': 'application/json', ...(etag && { 'if-none-match': etag }) }, ...(body && { method: 'POST', body: JSON.stringify(body) }) });
+    assert.equal((await req(`/sessions/${webId}/import`, { sourceNativeId: nativeId })).status, 200);
+    const first = await req(`/sessions/${webId}`), etag = first.headers.get('etag');
+    assert.equal((await first.json()).claudeWriter.mode, 'terminal');
+    assert.equal((await req(`/sessions/${webId}`, undefined, etag)).status, 304);
+    await host.close();
+    const stateFile = join(state, webId + '.json');
+    const legacy = JSON.parse(await readFile(stateFile, 'utf8'));
+    delete legacy.writer;
+    legacy.turns.unshift({ ...legacy.turns[0], id: caveat.uuid, prompt: caveat.message.content });
+    legacy.turns.unshift({ ...legacy.turns[0], id: skill.uuid, prompt: skill.message.content });
+    await writeFile(stateFile, JSON.stringify(legacy));
+    host = await start();
+    const upgraded = await (await req(`/sessions/${webId}`)).json();
+    assert.equal(upgraded.claudeWriter.mode, 'terminal');
+    assert.deepEqual(upgraded.turns.map(t => t.prompt), ['real question']);
+    await host.close();
+    const stale = JSON.parse(await readFile(stateFile, 'utf8'));
+    stale.writer.mode = 'cocell';
+    await writeFile(stateFile, JSON.stringify(stale));
+    host = await start();
+    assert.equal((await req(`/sessions/${webId}/turns`, { id: randomUUID(), cwd: workspace, prompt: 'blocked' })).status, 409);
+    assert.equal((await (await req(`/sessions/${webId}`)).json()).claudeWriter.mode, 'terminal');
+    assert.equal((await req(`/sessions/${webId}/writer`, { mode: 'terminal' })).status, 409);
+    assert.equal((await req(`/sessions/${webId}/writer`, { mode: 'cocell' })).status, 409);
+    await writeFile(pidFile, '{');
+    const unknown = await req(`/sessions/${webId}/writer`, { mode: 'terminal' });
+    assert.equal(unknown.status, 409);
+    assert.equal((await unknown.json()).code, 'ACTIVITY_UNKNOWN');
+    await writeFile(pidFile, JSON.stringify({ pid: process.pid, sessionId: nativeId, procStart: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] }));
+    const reply = row('assistant', [{ type: 'text', text: 'answer' }], { parentUuid: user.uuid });
+    const next = row('user', 'terminal question', { parentUuid: reply.uuid });
+    const answer = row('assistant', [{ type: 'text', text: 'terminal answer' }], { parentUuid: next.uuid });
+    await appendFile(transcript, [reply, next, answer].map(x => JSON.stringify(x) + '\n').join(''));
+    const changed = await req(`/sessions/${webId}`, undefined, etag);
+    assert.equal(changed.status, 200);
+    let snapshot = await changed.json();
+    assert.deepEqual(snapshot.turns.map(t => t.prompt), ['real question', 'terminal question']);
+    assert.equal(snapshot.turns[1].items[0].text, 'terminal answer');
+    await unlink(pidFile);
+    assert.equal((await req(`/sessions/${webId}/writer`, { mode: 'cocell' })).status, 200);
+    snapshot = await (await req(`/sessions/${webId}`)).json();
+    assert.deepEqual(snapshot.turns.map(t => t.prompt), ['real question', 'terminal question']);
+  } finally {
+    await host?.close();
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('completed notifications deduplicate UUIDs and native message IDs while keeping new replies', () => {
   const message = id => ({ type: 'agent_message', id: 'agent_message_chunk:' + id });
@@ -132,6 +214,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     const registerTerminal = () => writeFile(pidFile, JSON.stringify({ pid: process.pid, sessionId: nativeId, procStart }));
     await registerTerminal();
     assert.equal((await read()).claudeWriter.owner, 'conflict');
+    const sameMode = await writer('cocell');
+    assert.equal(sameMode.status, 409);
+    assert.equal((await sameMode.json()).code, 'SESSION_ACTIVE');
     const conflict = await writer('terminal');
     assert.equal(conflict.status, 409);
     assert.equal((await conflict.json()).code, 'SESSION_ACTIVE');
@@ -155,6 +240,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(next.status, 200);
     for (let i = 0; i < 100 && (await read()).turns.at(-1).status === 'running'; i++) await delay(15);
     assert.equal((await read()).turns.at(-1).status, 'completed');
+    const resumed = (await read()).turns;
+    assert.equal(resumed.filter(value => value.prompt === 'cli continuation').length, 1);
+    assert.equal(resumed.filter(value => value.prompt === 'resumed on web').length, 1);
     assert.equal(JSON.parse((await readFile(transcript, 'utf8')).trim().split('\n').at(-1)).parentUuid, cli.uuid);
     assert.equal((await writer('terminal')).status, 200);
     await appendFile(transcript, encode([{ ...cli, uuid: randomUUID(), parentUuid: rows[0].uuid }]));

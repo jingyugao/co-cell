@@ -1296,7 +1296,22 @@ export class SessionManager {
   private async readRegisteredHostSession(session: Session, watch?: SubscriptionWatch, signal?: AbortSignal, limit = 20): Promise<Session> {
     try {
       const page = await this.requireRegisteredHost().history(session, undefined, limit, signal);
-      const metadata = { ...session, threadId: page.nativeId };
+      let metadata = { ...session, threadId: page.nativeId };
+      // Repair only the known imported local-command placeholders. A compare-and-swap
+      // preserves titles edited by the user while the native history was loading.
+      if (session.agentKind === 'claude-code' && page.nativeId && this.state.replaceSessionTitle
+        && /^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(session.title)) {
+        const prompt = page.turns.find(turn => turn.turnOrigin !== 'task_notification' && turn.prompt.trim())?.prompt;
+        const title = prompt?.trim().slice(0, 100);
+        if (title && !/^<(?:local-command-|command-name|command-message|command-args)\b/i.test(title)) {
+          try {
+            if (await this.state.replaceSessionTitle(session.id, page.nativeId, session.title, title)) metadata = { ...metadata, title };
+            else metadata = { ...metadata, title: (await this.state.getSession(session.id))?.title ?? session.title };
+          } catch (error) {
+            void this.logger?.write({ event: 'session.title_repair_failed', sessionId: session.id, error });
+          }
+        }
+      }
       const view = session.agentKind === 'claude-code'
         ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeWriter: page.claudeWriter,
           status: sessionStatusFromTurns(page.turns), historyNextCursor: null }

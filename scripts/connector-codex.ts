@@ -149,14 +149,19 @@ export class ConnectorCodex {
   async history(cwd: string, nativeId: string, cursor?: string, limit = 20) {
     const thread = await this.thread(cwd, nativeId);
     const page = await this.client.request('thread/turns/list', { threadId: nativeId, limit: Math.min(Math.max(limit, 1), 100),
-      itemsView: 'full', sortDirection: 'desc', ...(cursor ? { cursor } : {}) });
+      itemsView: 'full', sortDirection: 'desc', ...(cursor ? { cursor } : {}) }).catch(cause => {
+      if (!cursor && thread.status?.type === 'idle' && cause instanceof AppServerRpcError && cause.rpc.code === -32600
+        && cause.rpc.message === `thread ${nativeId} is not materialized yet; thread/turns/list is unavailable before first user message`)
+        return { data: [], nextCursor: null };
+      throw cause;
+    });
     if (!Array.isArray(page?.data)) throw new Error('Codex 历史无效');
     return { turns: page.data, nextCursor: page.nextCursor ?? null, status: thread.status?.type,
       questions: [...this.questions.values()].filter(question => question.threadId === nativeId && question.request.status === 'pending')
         .map(question => ({ turnId: question.turnId, request: question.request })) };
   }
 
-  async submit(cwd: string, nativeId: string, prompt: string, model?: string, beforeDispatch?: () => void) {
+  async submit(cwd: string, nativeId: string, prompt: string, model?: string, beforeDispatch?: () => void, createdHere = false) {
     const thread = await this.thread(cwd, nativeId);
     const input = [{ type: 'text', text: prompt, text_elements: [] }];
     if (thread.status?.type === 'active') {
@@ -174,6 +179,9 @@ export class ConnectorCodex {
       ...(thread.modelProvider ? { modelProvider: thread.modelProvider } : {}), ...(thread.model ? { model: thread.model } : {}) }).catch(cause => {
       if (cause instanceof AppServerRpcError) {
         if (/\balready has an active writer\b/i.test(cause.rpc.message)) throw error('SESSION_ACTIVE', '原生会话正在使用');
+        // A new thread is loaded but cannot be resumed until its first turn creates a rollout.
+        if (createdHere && thread.status?.type === 'idle' && cause.rpc.code === -32600
+          && cause.rpc.message === `no rollout found for thread id ${nativeId}`) return { thread };
       }
       throw cause;
     });

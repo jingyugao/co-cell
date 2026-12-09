@@ -269,7 +269,7 @@ export class ConnectorExecution {
               return id;
             });
             signal.throwIfAborted();
-            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, operation.codexModel, beforeDispatch) };
+            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, operation.codexModel, beforeDispatch, !binding?.requestId) };
           }
           if (!binding) return {};
           if (operation.action === 'stop') await codex.stop(workspace.path, binding.nativeId, beforeDispatch);

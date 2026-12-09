@@ -98,6 +98,20 @@ test('Codex steers the active turn and answers only its associated native questi
   await assert.rejects(codex.answer(cwd, nativeId, 'turn', 'request_user_input:7', ['A']), { code: 'ACTIVITY_UNKNOWN' });
 });
 
+test('a newly created Codex thread stays idle and accepts its first turn before materializing history', async () => {
+  const client = new AppServer();
+  const codex = Reflect.construct(ConnectorCodex, [client, { exitCode: 0, signalCode: null }]) as ConnectorCodex;
+  client.status = 'idle';
+  client.historyError = new AppServerRpcError({ code: -32600,
+    message: `thread ${nativeId} is not materialized yet; thread/turns/list is unavailable before first user message` }, 'thread/turns/list');
+  client.resumeError = new AppServerRpcError({ code: -32600,
+    message: `no rollout found for thread id ${nativeId}` }, 'thread/resume');
+  assert.deepEqual(await codex.history(cwd, nativeId), { turns: [], nextCursor: null, status: 'idle', questions: [] });
+  await assert.rejects(codex.submit(cwd, nativeId, 'imported thread'), client.resumeError);
+  assert.equal(await codex.submit(cwd, nativeId, 'first message', 'local-model', undefined, true), 'next-turn');
+  assert.equal(client.requests.filter(request => request.method === 'turn/start').length, 1);
+});
+
 test('Codex writer conflict lets the same request retry, but a lost turn response survives Connector restart', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'cocell-codex-ledger-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

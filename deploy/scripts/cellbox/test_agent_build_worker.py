@@ -53,6 +53,58 @@ def build_fixture():
 
 
 class AgentBuildWorkerTest(unittest.TestCase):
+    def test_bad_job_is_failed_and_next_job_still_publishes(self):
+        with build_fixture() as (good, directory, versions, config):
+            root = good.parent.parent
+            records = root / 'records'
+            (records / '.receipts').mkdir(parents=True)
+            market = root / 'fixture-market'
+            (market / '.claude-plugin').mkdir(parents=True)
+            (market / '.claude-plugin/marketplace.json').write_text('{"name":"fixture"}')
+            config.update(records=str(records), marketplaces={'fixture': str(market)})
+            bad = good.with_name(str(uuid.uuid4()))
+            bad.mkdir()
+            prepared = json.loads((good / 'request.json').read_text())
+            for job, steps in ((bad, [{'kind': 'plugin', 'source': 'demo@fixture'}]), (good, prepared['steps'])):
+                meta = json.dumps({'name': 'Fixture', 'description': '', 'agentfile': 'FROM base',
+                                   'runtime': '{"harnesses":{}}'}).encode()
+                (job / 'publication.json').write_bytes(meta)
+                (job / 'request.json').write_text(json.dumps({**prepared, 'steps': steps, 'models': {},
+                    'publicationDigest': hashlib.sha256(meta).hexdigest()}))
+
+            def installer(root, home, mounts, command, **kwargs):
+                if command[2:3] == ['install']:
+                    directory = home / '.claude/plugins'
+                    directory.mkdir(parents=True)
+                    (directory / 'installed_plugins.json').write_text(
+                        '{"plugins":{"demo@fixture":{"Bearer private-queue-value": null}}}')
+                return ''
+
+            with patch.object(worker.os, 'listdir', return_value=[bad.name, good.name]), \
+                    patch.object(worker, 'in_initial_root_namespace', return_value=False), \
+                    patch.object(worker, 'sandbox', side_effect=installer):
+                worker.process_queue(directory, config)
+            failed = json.loads((bad / 'status.json').read_text())
+            self.assertEqual(failed['state'], 'failed')
+            self.assertEqual(failed['error'], 'unexpected installed plugin records')
+            self.assertNotIn('private-queue-value', json.dumps(failed))
+            result = json.loads((good / 'status.json').read_text())
+            self.assertEqual(result['state'], 'succeeded')
+            self.assertEqual([path.name for path in versions.iterdir()], [result['harnessRevision']])
+            manifests = list(records.glob('*/release.json'))
+            self.assertEqual(len(manifests), 1)
+            self.assertEqual(hashlib.sha256(manifests[0].read_bytes()).hexdigest(), result['releaseDigest'])
+            self.assertFalse(list(versions.parent.glob('.publish-*')))
+            self.assertFalse(list(records.glob('.seal-*')))
+
+    def test_non_object_job_status_is_recorded_as_failed(self):
+        with build_fixture() as (job, directory, versions, config):
+            (job / 'status.json').write_text('[]')
+            worker.process_job(directory, job.name, config)
+            failed = json.loads((job / 'status.json').read_text())
+            self.assertEqual((failed['state'], failed['error']), ('failed', 'invalid build status'))
+            self.assertFalse(list(versions.iterdir()))
+
     def test_source_identifiers_and_paths(self):
         self.assertEqual(worker.plugin_id('demo@fixture'), ('demo', 'fixture'))
         for value in ('../demo@fixture', 'demo@../../etc', 'demo@fixture;id',

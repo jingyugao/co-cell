@@ -371,8 +371,11 @@ def require_protected_storage(shared):
 
 
 def build(config, request, log, budget, commit):
-    base = config['bases'].get(request.get('base'))
-    if base is None or request.get('baseDigest', '').removeprefix('sha256:') != base_digest(base):
+    base_name, requested_digest = request.get('base'), request.get('baseDigest')
+    if not isinstance(base_name, str) or not isinstance(requested_digest, str):
+        raise ValueError('invalid build base or digest')
+    base = config['bases'].get(base_name)
+    if base is None or requested_digest.removeprefix('sha256:') != base_digest(base):
         raise ValueError('base revision is unavailable or changed')
     steps = request.get('steps')
     if not isinstance(steps, list) or len(steps) > 64 or type(request.get('multiAgent')) is not bool:
@@ -412,6 +415,8 @@ def build(config, request, log, budget, commit):
         version = None
         for index, step in enumerate(steps):
             budget.remaining()
+            if not isinstance(step, dict):
+                raise ValueError('invalid build step')
             kind, source = step.get('kind'), step.get('source')
             if not isinstance(source, str) or len(source) > 4096:
                 raise ValueError('invalid source')
@@ -451,10 +456,11 @@ def build(config, request, log, budget, commit):
                 sandbox(root, home, mounts, ['/release/claude/claude', 'plugin', 'install', source], budget=budget)
                 with open_directory(home, ('.claude', 'plugins')) as fd:
                     metadata = unique_json(read_regular_at(fd, 'installed_plugins.json', 1024**2))
-                records = metadata['plugins'][source]
-                if len(records) != 1:
+                plugins = metadata.get('plugins') if isinstance(metadata, dict) else None
+                records = plugins.get(source) if isinstance(plugins, dict) else None
+                if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
                     raise ValueError('unexpected installed plugin records')
-                plugin_version = records[0]['version']
+                plugin_version = records[0].get('version')
                 if not isinstance(plugin_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}', plugin_version):
                     raise ValueError('invalid installed plugin version')
                 target = root / 'plugins' / market / name
@@ -474,7 +480,10 @@ def build(config, request, log, budget, commit):
                 catalog.setdefault(market, []).append({'name': name, 'source': './' + name})
                 pins.append({'kind': kind, 'source': source, 'digest': digest, 'version': plugin_version})
             elif kind == 'instructions':
-                data = base64.b64decode(step['content'], validate=True)
+                content = step.get('content')
+                if not isinstance(content, str):
+                    raise ValueError('invalid instructions content')
+                data = base64.b64decode(content, validate=True)
                 if len(data) > 1024**2:
                     raise ValueError('instructions too large')
                 verify_input_digest(step)
@@ -491,7 +500,9 @@ def build(config, request, log, budget, commit):
                 total = 0
                 seen = set()
                 for item in files:
-                    path = str(relative_path(item['path']))
+                    if not isinstance(item, dict) or not isinstance(item.get('content'), str):
+                        raise ValueError('invalid skill file content')
+                    path = str(relative_path(item.get('path')))
                     if path in seen or type(item.get('executable')) is not bool:
                         raise ValueError('invalid skill file')
                     seen.add(path)
@@ -581,6 +592,11 @@ def publication(config, request, job_fd, digest, pins):
     if hashlib.sha256(data).hexdigest() != request.get('publicationDigest'):
         raise ValueError('frozen publication input digest mismatch')
     meta = unique_json(data)
+    if not isinstance(meta, dict) or any(not isinstance(meta.get(key), str)
+                                         for key in ('name', 'description', 'agentfile', 'runtime')):
+        raise ValueError('invalid publication metadata')
+    if not isinstance(request.get('models'), dict):
+        raise ValueError('invalid publication models')
     runtime = meta['runtime'].encode()
     manifest = {'format': 1, 'name': meta['name'], 'description': meta['description'], 'harnessRevision': digest,
                 'base': request['base'], 'baseDigest': request['baseDigest'], 'agentfile': meta['agentfile'],
@@ -629,30 +645,12 @@ def process_job(spool_fd, name, config):
     job_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=spool_fd)
     try:
         fcntl.flock(job_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        previous = {}
-        try:
-            previous = unique_json(read_regular_at(job_fd, 'status.json', 1024**2))
-            if previous.get('state') in ('succeeded', 'failed'):
-                return
-        except FileNotFoundError:
-            pass
-        if records:
-            # Recovery is authorized by the publisher's own journal, never by the writable queue.
-            try:
-                previous = unique_json(read_regular(records / '.receipts' / name, 1024**2))
-            except FileNotFoundError:
-                previous = {}
         try:
             fd = os.open('request.json', os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=job_fd)
         except FileNotFoundError:
             return
         with os.fdopen(fd, 'rb') as source:
-            info = os.fstat(fd)
-            budget = BuildDeadline(job_fd, info)
             status = {'state': 'running', 'logs': []}
-            # If a verified candidate was lost before rename, retries must reproduce its bytes and pins.
-            if 'harnessRevision' in previous:
-                status.update(harnessRevision=previous['harnessRevision'], pins=previous.get('pins'))
             installed = False
 
             def log(message):
@@ -699,13 +697,37 @@ def process_job(spool_fd, name, config):
                 return True
 
             try:
+                info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 48 * 1024**2:
                     raise ValueError('unsafe request')
+                previous = {}
+                try:
+                    previous = unique_json(read_regular_at(job_fd, 'status.json', 1024**2))
+                    if not isinstance(previous, dict):
+                        raise ValueError('invalid build status')
+                    if previous.get('state') in ('succeeded', 'failed'):
+                        return
+                except FileNotFoundError:
+                    pass
+                if records:
+                    # Recovery is authorized by the publisher's own journal, never by the writable queue.
+                    try:
+                        previous = unique_json(read_regular(records / '.receipts' / name, 1024**2))
+                    except FileNotFoundError:
+                        previous = {}
+                    if not isinstance(previous, dict):
+                        raise ValueError('invalid publication receipt')
+                # A lost candidate must be rebuilt from the same bytes and pins.
+                if 'harnessRevision' in previous:
+                    status.update(harnessRevision=previous['harnessRevision'], pins=previous.get('pins'))
                 raw = source.read(48 * 1024**2 + 1)
                 request = unique_json(raw)
+                if not isinstance(request, dict):
+                    raise ValueError('invalid build request')
                 request_digest = hashlib.sha256(raw).hexdigest()
                 if records and previous and request_digest != previous.get('requestDigest'):
                     raise ValueError('recovered request differs from the verified build')
+                budget = BuildDeadline(job_fd, info)
                 if previous.get('state') == 'publishing':
                     if not try_publication_lock(fd):
                         return
@@ -729,9 +751,34 @@ def process_job(spool_fd, name, config):
                     return  # The API is reconciling this request. Revisit if it exits without a decision.
                 # The API owns the terminal record after it atomically moves the input to cancelled.json.
                 if stat_at(job_fd, 'cancelled.json') is None and (stat_at(job_fd, 'request.json') or stat_at(job_fd, 'status.json')):
-                    write_atomic(job_fd, 'status.json', dict(status, state='failed', error=str(error)[:4000]))
+                    write_atomic(job_fd, 'status.json', {'state': 'failed', 'logs': status['logs'],
+                                                         'error': failure_reason(error)})
     finally:
         os.close(job_fd)
+
+
+def failure_reason(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return 'isolated installer step timed out'
+    if not isinstance(error, (ValueError, OSError)):
+        return 'build processing failed (' + type(error).__name__ + ')'
+    message = re.sub(r'\bBearer\s+[^\s",;]+', 'Bearer [REDACTED]', str(error), flags=re.I)
+    message = re.sub(
+        r"""((?:api[_-]?key|access[_-]?token|authorization|password|passwd|secret|token)["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&,;]+)""",
+        r'\1[REDACTED]', message, flags=re.I)
+    return re.sub(r'(https?://)[^\s/@:]+:[^\s/@]+@', r'\1[REDACTED]@', message, flags=re.I)[:4000]
+
+
+def process_queue(spool_fd, config):
+    heartbeat(spool_fd, config)
+    for name in os.listdir(spool_fd):
+        try:
+            process_job(spool_fd, name, config)
+        except (FileNotFoundError, BlockingIOError):
+            continue  # The API retired the job, or another worker holds its lock.
+        except Exception as error:
+            # Status I/O and interrupted publication recovery must stay local to the job.
+            print(f'Agent build {name}: {failure_reason(error)}', file=sys.stderr, flush=True)
 
 
 def main():
@@ -761,12 +808,7 @@ def main():
     try:
         while True:
             # Keep the publisher single-threaded when forking to drop installer privileges.
-            heartbeat(spool_fd, config)
-            for name in os.listdir(spool_fd):
-                try:
-                    process_job(spool_fd, name, config)
-                except (OSError, ValueError):
-                    continue
+            process_queue(spool_fd, config)
             if args.once:
                 break
             time.sleep(5)

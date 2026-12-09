@@ -713,10 +713,9 @@ export default function App() {
     }
     catch (err) { if (selectionCurrent(targetId)) setError(message(err)); } finally { setBusy(false); if (fileInput.current) fileInput.current.value = ''; }
   }
-  async function saveSettings(next: Settings, threadId: string, title: string) {
+  async function saveSettings(next: Settings, title: string) {
     if (projectDeleting) throw new Error('项目正在删除，不能修改设置。');
-    if (threadId.trim()) { const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ ...(project ? { projectId: project.id } : {}), agentKind, settings: next, threadId: threadId.trim(), title: title || '导入的 CoCell 会话' }) }); selectSession(created.id, false); setSession(created); }
-    else if (session) { const updated = await api<Session>(`/api/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ ...(session.agentKind === 'claude-code' ? {} : { settings: next }), title: title.trim() || session.title }) }); setSession(updated); if (config?.capabilities.nativeWebSocket && updated.agentKind !== 'claude-code' && updated.settings.executionMode === 'sandbox') { await native.waitUntilConnected(); await native.refreshConnection(); } }
+    if (session) { const updated = await api<Session>(`/api/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ ...(session.agentKind === 'claude-code' ? {} : { settings: next }), title: title.trim() || session.title }) }); setSession(updated); if (config?.capabilities.nativeWebSocket && updated.agentKind !== 'claude-code' && updated.settings.executionMode === 'sandbox') { await native.waitUntilConnected(); await native.refreshConnection(); } }
     else if (agentKind !== 'claude-code') setDraftSettings(next);
     await refreshWorkspace(); setSettingsOpen(false);
   }

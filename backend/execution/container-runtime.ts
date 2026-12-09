@@ -283,7 +283,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
    * The App Server is the Sandbox entrypoint. Web owns the JSON-RPC client and
    * persistence, so ordinary execution no longer needs a copied worker or journal.
    */
-  private async *runAppServer(session: Session, turn: Turn, signal: AbortSignal, onSandbox: SaveSandbox, onInputRequest?: InputRequestHook): AsyncGenerator<AgentEvent> {
+  async *run(session: Session, turn: Turn, signal: AbortSignal, onSandbox: SaveSandbox, onInputRequest?: InputRequestHook): AsyncGenerator<AgentEvent> {
     if (!this.options.appServer) throw new Error('Sandbox App Server endpoint is not configured');
     const observer = new AbortController();
     this.observers.set(turn.id, observer);
@@ -340,10 +340,6 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       // Native completion is authoritative; activity persistence is maintenance.
       if (entry) await this.releaseEntry(entry, true);
     }
-  }
-
-  async *run(session: Session, turn: Turn, signal: AbortSignal, onSandbox: SaveSandbox, onInputRequest?: InputRequestHook): AsyncGenerator<AgentEvent> {
-    yield* this.runAppServer(session, turn, signal, onSandbox, onInputRequest);
   }
 
   async prepareNativeSession(session: Session, signal: AbortSignal, onSandbox: SaveSandbox) {

@@ -7,7 +7,6 @@ import test from 'node:test';
 import type { Project, Session, Settings, Turn } from '../../protocol/types.js';
 import { TurnObserverDetached, type NativeTurnObservation, type SandboxRuntime } from '../execution/container-runtime.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
-import type { CodexClient } from './manager.js';
 import { SessionManager } from './manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { MemoryCoordinator } from '../infra/storage/coordination.js';
@@ -139,7 +138,7 @@ async function fixture(makeRuntime: (control: Control) => SandboxRuntime = runti
     observeCalls: 0, observeReady: deferred<void>() };
   const managers: SessionManager[] = [];
   const start = async () => {
-    const manager = new SessionManager({} as CodexClient, directory, settings, state, makeRuntime(control), undefined, undefined,
+    const manager = new SessionManager(directory, settings, state, makeRuntime(control), undefined, undefined,
       undefined, undefined, undefined, coordinator);
     managers.push(manager);
     await manager.init();

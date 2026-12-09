@@ -10,7 +10,7 @@ import type { Project, Settings } from '../../protocol/types.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { MemoryCoordinator } from '../infra/storage/coordination.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 
 const settings: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'test',
   modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
@@ -35,7 +35,7 @@ async function fixture(resume: (target: Parameters<NonNullable<SandboxRuntime['r
     },
   } satisfies Partial<SandboxRuntime>;
   const makeManager = async () => {
-    const manager = new SessionManager({} as CodexClient, directory, settings, state, runtime as SandboxRuntime, undefined, undefined, undefined, {}, undefined, coordinator);
+    const manager = new SessionManager(directory, settings, state, runtime as SandboxRuntime, undefined, undefined, undefined, {}, undefined, coordinator);
     await manager.init();
     return manager;
   };

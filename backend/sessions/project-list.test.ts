@@ -10,7 +10,7 @@ import type { ProjectService } from '../projects/service.js';
 import { installProjectsRoutes } from '../projects/routes.js';
 import { installSessionsRoutes } from './routes.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 
 test('five projects use one fresh batch query; session lists do not query the runtime', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'cocell-batch-list-'));
@@ -35,7 +35,7 @@ test('five projects use one fresh batch query; session lists do not query the ru
       if (failure) throw new Error('batch unavailable');
       return sandboxes.map(sandbox => ({ ...sandbox, status }));
     } } as unknown as SandboxRuntime;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  const manager = new SessionManager(directory, defaults, state, runtime);
   const app = new Hono();
   installProjectsRoutes(app, manager);
   installSessionsRoutes(app, manager, { defaults } as AppConfig);
@@ -88,7 +88,7 @@ test('project list and detail query live sandbox state without mutating lifecycl
   async verifySandbox() { verifications++; }, async prepare() { preparations++; } } as unknown as SandboxRuntime;
   const defaults: Settings = { executionMode: 'sandbox', workingDirectory, model: 'test', modelReasoningEffort: 'low',
     sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  const manager = new SessionManager(directory, defaults, state, runtime);
   const app = new Hono(); installProjectsRoutes(app, manager);
   const saveProject = state.saveProject.bind(state);
   let writes = 0;
@@ -149,7 +149,7 @@ test('new sessions and restarted projects retain their selected image version', 
   }, async verifySandbox() {} } as unknown as SandboxRuntime;
   const selection = { imageId: 'python', imageName: 'Python', category: '开发', versionId: 'v1', version: 'v1',
     importedImageId: 'imported-v1', image: 'registry/python@sha256:pinned' };
-  let manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+  let manager = new SessionManager(directory, defaults, state, runtime);
   try {
     await manager.init();
     const project = await manager.createProject({ name: 'Python project', imageSelection: selection });
@@ -158,7 +158,7 @@ test('new sessions and restarted projects retain their selected image version', 
     assert.deepEqual(session.imageSelection, selection);
     assert.deepEqual((await state.listProjects())[0].imageSelection, selection);
     await manager.close();
-    manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+    manager = new SessionManager(directory, defaults, state, runtime);
     await manager.init();
     assert.deepEqual(manager.get(session.id).imageSelection, selection);
     assert.deepEqual(manager.getProject(project.id).imageSelection, selection);

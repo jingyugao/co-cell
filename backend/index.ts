@@ -31,7 +31,7 @@ import { isMountedImageRevision } from './images/build-command.js';
 import { createServer } from 'node:http';
 import { loadEnvFile } from 'node:process';
 import { resolve } from 'node:path';
-import { Codex, appServerArgs } from '../packages/agentcore/src/index.mjs';
+import { appServerArgs } from '../packages/agentcore/src/index.mjs';
 import { getRequestListener } from '@hono/node-server';
 import { CellboxError, CellboxSandboxProvider } from '../packages/sandbox/src/providers/cellbox/index.js';
 import { CellboxRuntimeIntegration, CELLBOX_PRODUCT_PATHS } from './sandboxes/cellbox-runtime.js';
@@ -84,9 +84,6 @@ const proxyConfig = process.env.OPENAI_BASE_URL ? { model_provider: 'codex_web_p
 } } } : {};
 const modelConfig = { ...proxyConfig, ...sdkConfig, model_providers: { ...proxyConfig.model_providers, ...sdkConfig.model_providers } };
 const configOverrides = process.env.CODEX_CONFIG_OVERRIDES_JSON ? JSON.parse(process.env.CODEX_CONFIG_OVERRIDES_JSON) : undefined;
-const codex = new Codex({ ...(apiKey ? { apiKey } : {}), ...(process.env.CODEX_PATH ? { codexPathOverride: process.env.CODEX_PATH } : {}),
-  config: modelConfig, ...(configOverrides ? { configOverrides } : {}) });
-
 const runtimeLog = new RuntimeLog({ ...(process.env.RUNTIME_LOG_DIRECTORY ? { directory: resolve(process.env.RUNTIME_LOG_DIRECTORY) } : {}),
   secrets: [apiKey,process.env.COCELL_ACCESS_TOKEN,process.env.HINDSIGHT_API_KEY].filter((value): value is string => Boolean(value)) });
 const secretCrypto = new SecretCrypto(process.env.COCELL_SECRET_MASTER_KEY ?? '');
@@ -232,7 +229,7 @@ const webImagesDirectory = resolve(process.env.CODEX_WEB_IMAGES_DIR || 'data/ima
 const archivedReclaimAfterMs = Number(process.env.SANDBOX_ARCHIVED_RECLAIM_AFTER_MS ?? 24 * 60 * 60 * 1000);
 const lifecycleScanIntervalMs = process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS === undefined ? undefined : Number(process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS);
 if (!Number.isFinite(archivedReclaimAfterMs) || archivedReclaimAfterMs < 0) throw new Error('SANDBOX_ARCHIVED_RECLAIM_AFTER_MS must be non-negative');
-manager = new SessionManager(codex, webDataDirectory, defaults, webState, runtime, sandboxWorkingDirectory, runtimeLog,
+manager = new SessionManager(webDataDirectory, defaults, webState, runtime, sandboxWorkingDirectory, runtimeLog,
   webImagesDirectory, {
     onProjectCreate: projectId => secrets.repository.roles.assignDefault(projectId),
     requirementInfo: url => readSystemRequirementInfo(url, systemTools),

@@ -1,14 +1,11 @@
-import type { Codex, Input, InputRequestHook, Thread, ThreadOptions } from '../../packages/agentcore/src/index.mjs';
-import type { AgentEvent, Session, StreamMessage, Turn } from '../../protocol/types.js';
+import type { InputRequestHook } from '../../packages/agentcore/src/index.mjs';
+import type { Session, StreamMessage, Turn } from '../../protocol/types.js';
 import { applyTurnEvent } from '../../util/session-events.js';
 import { HttpError } from '../../util/errors.js';
 import { TurnObserverDetached, type SandboxRuntime } from './container-runtime.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 
-export type CodexClient = Pick<Codex, 'startThread' | 'resumeThread'>;
-
 type TurnExecutionDependencies = {
-  client: CodexClient;
   sandbox?: SandboxRuntime;
   logger?: RuntimeLog;
   save(): Promise<void>;
@@ -24,7 +21,7 @@ type TurnExecutionDependencies = {
 
 /** Persist turn boundaries; native Sandbox history can reconstruct coalesced deltas. */
 export async function runTurn(session: Session, turn: Turn, controller: AbortController, dependencies: TurnExecutionDependencies) {
-  const { client, sandbox, logger, save, publish, snapshot, updateSandbox } = dependencies;
+  const { sandbox, logger, save, publish, snapshot, updateSandbox } = dependencies;
   let terminalFailure: string | undefined;
   let detached = false;
   let ownershipLost = false;
@@ -43,25 +40,15 @@ export async function runTurn(session: Session, turn: Turn, controller: AbortCon
   log('turn.started');
   try {
     assertCanPersist();
-    const { model, executionMode, ...settings } = session.settings;
-    const options: ThreadOptions = { ...settings, ...(model ? { model } : {}), approvalPolicy: 'never', skipGitRepoCheck: true,
-      onInputRequest: dependencies.onInputRequest };
-    let events: AsyncGenerator<AgentEvent>;
-    if (executionMode === 'sandbox') {
-      if (!sandbox) throw new HttpError(503, 'Sandbox 未配置，无法运行此沙箱会话');
-      const observe = dependencies.recovering ? sandbox.recover.bind(sandbox) : sandbox.run.bind(sandbox);
-      if (sandbox.steer) dependencies.onSteer?.((text, onInputRequest) => sandbox.steer!(session, turn, text, onInputRequest));
-      events = observe(session, turn, controller.signal, async sandbox => {
-        assertCanPersist();
-        await updateSandbox(sandbox);
-        assertCanPersist();
-      }, dependencies.onInputRequest);
-    } else {
-      const thread: Thread = session.threadId ? client.resumeThread(session.threadId, options) : client.startThread(options);
-      dependencies.onSteer?.((text, onInputRequest) => thread.steer(text, onInputRequest));
-      const input: Input = turn.images.length ? [{ type: 'text', text: turn.prompt }, ...turn.images.map(path => ({ type: 'local_image' as const, path }))] : turn.prompt;
-      ({ events } = await thread.runStreamed(input, { signal: controller.signal }));
-    }
+    if (!sandbox || session.settings.executionMode !== 'sandbox')
+      throw new HttpError(503, 'Sandbox 未配置，无法运行此沙箱会话');
+    const observe = dependencies.recovering ? sandbox.recover.bind(sandbox) : sandbox.run.bind(sandbox);
+    if (sandbox.steer) dependencies.onSteer?.((text, onInputRequest) => sandbox.steer!(session, turn, text, onInputRequest));
+    const events = observe(session, turn, controller.signal, async sandbox => {
+      assertCanPersist();
+      await updateSandbox(sandbox);
+      assertCanPersist();
+    }, dependencies.onInputRequest);
     let terminal = Boolean(dependencies.recovering && (turn.status === 'completed' || turn.status === 'failed'));
     for await (const event of events) {
       assertCanPersist();

@@ -7,7 +7,7 @@ import type { Settings } from '../../protocol/types.js';
 import type { SandboxState } from '../../protocol/sandbox-types.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 
 const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'test',
   modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
@@ -31,7 +31,7 @@ test('preview access releases the runtime stream once after success or failure',
     },
     close: async () => {},
   } as unknown as SandboxRuntime;
-  const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime, '/home/agent/workspace');
+  const manager = new SessionManager(directory, defaults, state, runtime, '/home/agent/workspace');
   try {
     await manager.init();
     const project = await manager.createProject({ name: 'Preview' });

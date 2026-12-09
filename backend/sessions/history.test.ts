@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import type { Session, Settings, Turn } from '../../protocol/types.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
-import { SessionManager, type CodexClient } from './manager.js';
+import { SessionManager } from './manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { MemoryCoordinator } from '../infra/storage/coordination.js';
 
@@ -45,7 +45,7 @@ async function fixture() {
   } as unknown as SandboxRuntime;
   const managers: SessionManager[] = [];
   const start = async () => {
-    const manager = new SessionManager({} as CodexClient, directory, defaults, state, runtime);
+    const manager = new SessionManager(directory, defaults, state, runtime);
     managers.push(manager);
     await manager.init();
     return manager;
@@ -434,7 +434,7 @@ for (const scenario of ['late-answer', 'unknown-outcome', 'unknown-unconfirmed',
       },
     } as unknown as SandboxRuntime;
     await state.saveSession(session);
-    const managers = [0, 1].map(() => new SessionManager({} as CodexClient, directory, defaults, state, runtime,
+    const managers = [0, 1].map(() => new SessionManager(directory, defaults, state, runtime,
       undefined, undefined, undefined, {}, undefined, coordinator));
     try {
       await Promise.all(managers.map(manager => manager.init()));

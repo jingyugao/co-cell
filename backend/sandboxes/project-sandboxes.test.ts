@@ -13,7 +13,6 @@ import { ProjectSandboxes } from './project-sandboxes.js';
 import type { WorkspaceTarget } from './types.js';
 import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/client.js';
 import { CellboxSandboxProvider, type CellboxBox, type CellboxOperation } from '../../packages/sandbox/src/providers/cellbox/index.js';
-type TurnExecutionDependencies = Parameters<typeof runTurn>[3];
 const runtimePaths = { root: '/home/agent/workspace/.cocell', runtime: '/home/agent/workspace/.cocell/runtime',
   codexHome: '/home/agent/workspace/.cocell/codex', node: '/usr/local/bin/node' };
 
@@ -38,7 +37,7 @@ test('Sandbox stream publishes every delta but persists only thread, turn, and t
   const saved: Session[] = [];
   const published: StreamMessage[] = [];
   await runTurn(session, turn, new AbortController(), {
-    client: {} as TurnExecutionDependencies['client'], sandbox,
+    sandbox,
     save: async () => { saved.push(structuredClone(session)); },
     publish: message => published.push(message), snapshot: () => structuredClone(session), updateSandbox: async () => {},
   });
@@ -71,7 +70,7 @@ test('async user-input requests are persisted before they are published while or
   const saved: Session[] = [];
   let publishedQuestionSawSave = false;
   await runTurn(session, turn, new AbortController(), {
-    client: {} as TurnExecutionDependencies['client'], sandbox,
+    sandbox,
     save: async () => { saved.push(structuredClone(session)); },
     publish: message => {
       if (message.type === 'sdk' && message.event.type === 'item.completed' && message.event.item.id === question.id) {
@@ -516,7 +515,7 @@ test('a user stop remains cancelled when App Server reports its interrupted turn
     yield { type: 'turn.failed' as const, error: { message: 'Turn interrupted' } };
   } } as unknown as ContainerCodexRuntime;
   await runTurn(session, turn, controller, {
-    client: {} as TurnExecutionDependencies['client'], sandbox,
+    sandbox,
     save: async () => {}, publish: () => {}, snapshot: () => structuredClone(session), updateSandbox: async () => {},
   });
   assert.equal(turn.status, 'cancelled');
@@ -535,7 +534,7 @@ test('a remote native interruption is persisted as cancellation without a local 
     yield { type: 'turn.failed' as const, cancelled: true, error: { message: 'Turn interrupted' } };
   } } as unknown as ContainerCodexRuntime;
   await runTurn(session, turn, new AbortController(), {
-    client: {} as TurnExecutionDependencies['client'], sandbox,
+    sandbox,
     save: async () => {}, publish: () => {}, snapshot: () => structuredClone(session), updateSandbox: async () => {},
   });
   assert.equal(turn.status, 'cancelled');
@@ -552,7 +551,7 @@ test('lost execution ownership detaches before applying or persisting another ev
   let checks = 0, saves = 0, publishes = 0;
   const sandbox = ({ async *run() { yield { type: 'turn.failed' as const, error: { message: 'stale observer' } }; } }) as unknown as ContainerCodexRuntime;
   await runTurn(session, turn, new AbortController(), {
-    client: {} as TurnExecutionDependencies['client'], sandbox,
+    sandbox,
     save: async () => { saves++; }, publish: () => { publishes++; }, snapshot: () => structuredClone(session), updateSandbox: async () => {},
     canPersist: () => ++checks < 2,
   });

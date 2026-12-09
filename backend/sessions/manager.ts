@@ -21,7 +21,7 @@ import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
 import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
-import { runTurn, type CodexClient } from '../execution/runner.js';
+import { runTurn } from '../execution/runner.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
 import { readNativeHistory, readSubagentConversations } from '../execution/native-history.mjs';
 import type { NotificationStore } from '../notifications/store.js';
@@ -45,7 +45,6 @@ import { sessionActivity, sessionStatusFromTurns } from '../../util/session-acti
 import { abortable } from '../../util/abortable.js';
 import type { CompactionContent, CompactionSelector, SessionActivityEntry } from '../../protocol/types.js';
 
-export type { CodexClient } from '../execution/runner.js';
 type Subscriber = (message: StreamMessage) => void;
 type ActiveExecution = {
   controller: AbortController;
@@ -117,7 +116,6 @@ export class SessionManager {
   private subscriptionPolls = new Map<string, SubscriptionWatch>();
 
   constructor(
-    private client: CodexClient,
     public readonly dataDirectory: string,
     public readonly defaults: Settings,
     private state: WebStateStore,
@@ -663,7 +661,7 @@ export class SessionManager {
     const id = session.id;
     execution.turnId = turn.id;
     const running = runTurn(session, turn, execution.controller, {
-      client: this.client, sandbox: this.sandbox, logger: this.logger, recovering,
+      sandbox: this.sandbox, logger: this.logger, recovering,
       save: async () => {
         if (input) {
           if (turn.codexAccepted && input.status !== 'accepted') {
@@ -2008,7 +2006,7 @@ export class SessionManager {
     return { ...settings, workingDirectory: directory };
   }
 
-  async create(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; threadId?: string; title?: string } = {}): Promise<Session> {
+  async create(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; title?: string } = {}): Promise<Session> {
     return this.createLocal(input);
   }
 
@@ -2021,7 +2019,7 @@ export class SessionManager {
     return this.createLocal({ projectId, title, settings: { executionMode: 'sandbox' } }, id);
   }
 
-  private async createLocal(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; threadId?: string; title?: string }, reservedId?: string): Promise<Session> {
+  private async createLocal(input: { projectId?: string; agentKind?: Session['agentKind']; settings?: Partial<Settings>; title?: string }, reservedId?: string): Promise<Session> {
     if (this.closing) throw new HttpError(503, '服务正在关闭');
     if (input.projectId) await this.projects.refreshOne(input.projectId);
     let project = input.projectId ? this.projects.get(input.projectId) : undefined;
@@ -2030,7 +2028,6 @@ export class SessionManager {
       if (project && ((input.settings?.executionMode && input.settings.executionMode !== project.executionMode)
         || (input.settings?.workingDirectory && posix.normalize(input.settings.workingDirectory) !== project.workingDirectory))) throw new HttpError(400, '会话必须使用项目的执行环境和工作目录');
       const executionMode = project?.executionMode ?? input.settings?.executionMode ?? this.defaults.executionMode;
-      if (input.threadId && executionMode === 'sandbox') throw new HttpError(400, 'Sandbox 项目不能导入本机 thread，请在已有 Sandbox 会话中继续');
       const claude = input.agentKind === 'claude-code';
       if (claude && (!this.claude || executionMode !== 'sandbox'))
         throw new HttpError(409, 'Claude Code 需要支持 ACP 的 Sandbox');
@@ -2057,7 +2054,7 @@ export class SessionManager {
         release = this.projects.acquire(project.id);
       }
       const now = new Date().toISOString();
-      const session: Session = { id: reservedId ?? randomUUID(), agentKind: input.agentKind ?? 'codex', ...(project ? { projectId: project.id, ...(project.sandbox ? { sandbox: structuredClone(project.sandbox) } : {}) } : {}), threadId: input.threadId ?? null, title: input.title ?? '新任务', settings: normalizeExecutionSettings(settings), status: 'idle', startedAt: now, archivedAt: null, createdAt: now, updatedAt: now, turns: [] };
+      const session: Session = { id: reservedId ?? randomUUID(), agentKind: input.agentKind ?? 'codex', ...(project ? { projectId: project.id, ...(project.sandbox ? { sandbox: structuredClone(project.sandbox) } : {}) } : {}), threadId: null, title: input.title ?? '新任务', settings: normalizeExecutionSettings(settings), status: 'idle', startedAt: now, archivedAt: null, createdAt: now, updatedAt: now, turns: [] };
       await this.save(session);
       this.sessions.set(session.id, session);
       return this.snapshot(session.id);
@@ -2383,6 +2380,7 @@ export class SessionManager {
       await this.save(session);
       return client.submit(box, session, selected, clientRequestId ?? randomUUID(), prompt, images);
     });
+    if (metadata.settings.executionMode !== 'sandbox') throw new HttpError(403, '本机会话仅供查看历史，请在 Sandbox 或已登记的 WSL 项目中执行');
     if (this.isNativeSession(metadata)) return this.startNativeTurn(id, prompt, images);
     const deadline = Date.now() + 10_000;
     while (true) {

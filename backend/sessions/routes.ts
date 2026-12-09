@@ -29,10 +29,9 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.post('/api/sessions', async c => {
     const input = z.object({
-      projectId: z.string().uuid().optional(), agentKind: z.enum(['codex', 'claude-code']).optional(), settings: settingsSchema.optional(), threadId: z.string().uuid().optional(), title: z.string().trim().min(1).max(100).optional(),
+      projectId: z.string().uuid().optional(), agentKind: z.enum(['codex', 'claude-code']).optional(), settings: settingsSchema.optional(), title: z.string().trim().min(1).max(100).optional(),
     }).strict().parse(await c.req.json());
-    // Mirror the manager's effective mode, including omitted settings and legacy
-    // project defaults, before it can create or resume a host Codex thread.
+    // Use the project's execution mode when the request omits it.
     const project = input.projectId ? manager.getProject(input.projectId) : undefined;
     requireAllowedExecution(project?.executionMode ?? input.settings?.executionMode ?? config.defaults.executionMode);
     if (input.settings?.executionMode) requireAllowedExecution(input.settings.executionMode);

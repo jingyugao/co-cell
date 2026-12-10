@@ -7,11 +7,16 @@ import type { HostGateway } from './gateway.js';
 export class BoxConnectorRuntime {
   private readonly origin: URL;
 
-  constructor(private readonly gateway: HostGateway, publicUrl: string, private readonly secret: string, readonly enableNewBoxes: boolean) {
+  constructor(private readonly gateway: HostGateway, publicUrl: string, private readonly secret: string,
+    private readonly enableNewBoxes: boolean, private readonly projectIds: readonly string[] = []) {
     this.origin = new URL(publicUrl);
     if (enableNewBoxes && this.origin.protocol !== 'https:'
         && !(this.origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(this.origin.hostname)))
       throw new Error('Cellbox Connector requires an HTTPS public origin');
+  }
+
+  enablesNewBox(projectId: string | undefined) {
+    return this.enableNewBoxes && Boolean(projectId && (!this.projectIds.length || this.projectIds.includes(projectId)));
   }
 
   binding(boxId: string) { return this.gateway.store.boxBinding(boxId); }

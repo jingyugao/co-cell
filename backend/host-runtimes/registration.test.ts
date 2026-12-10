@@ -953,7 +953,10 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   const ownerUpgrade = gatewayUpgrades(owner, operator);
   ownerServer.on('upgrade', (req, socket, head) => { void ownerUpgrade(req, socket, head).catch(() => socket.destroy()); });
   const api = new HostGateway(store, url, undefined, createGatewayPeer(url, operator));
-  const product = new BoxConnectorRuntime(api, url, operator, true);
+  const product = new BoxConnectorRuntime(api, url, operator, true, [projectId]);
+  assert.equal(product.enablesNewBox(projectId), true);
+  assert.equal(product.enablesNewBox(randomUUID()), false);
+  assert.equal(product.enablesNewBox(undefined), false);
   let credential = await product.provision({ projectId, boxId, boxGeneration: 1 });
   const daemonAbort = new AbortController();
   const started = runBoxConnector({ boxId, signal: daemonAbort.signal, credential: async () => credential, codexUrl, claudeUrl });

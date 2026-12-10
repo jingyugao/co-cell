@@ -295,7 +295,7 @@ test('Connector rollout provisions staged Boxes before activation and rotates th
   const issued = new Map<string, BoxCredential>();
   const revoked: string[] = [];
   const connector = {
-    enableNewBoxes: true, binding: async (id: string) => issued.get(id),
+    enablesNewBox: (projectId: string) => projectId === 'project-one', binding: async (id: string) => issued.get(id),
     async provision(route: BoxRoute) {
       const config = { ...route, url: 'https://gateway.example.test', credential: String(route.boxGeneration).repeat(43) };
       issued.set(route.boxId, config);

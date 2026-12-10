@@ -167,7 +167,8 @@ const secrets = new SecretService(webState.secretRepository, tools, process.env.
 await secrets.mountHomes(sharedDataRoot);
 const hostGateway = new HostGateway(webState.hostRuntimes, cocellPublicUrl, (event, metadata) => { void runtimeLog.write({ event, ...metadata }); },
   process.env.COCELL_HOST_GATEWAY_URL ? createGatewayPeer(process.env.COCELL_HOST_GATEWAY_URL, process.env.COCELL_ACCESS_TOKEN!) : undefined);
-const boxConnector = new BoxConnectorRuntime(hostGateway, cocellPublicUrl, process.env.COCELL_ACCESS_TOKEN!, process.env.COCELL_CELLBOX_CONNECTOR === '1');
+const boxConnector = new BoxConnectorRuntime(hostGateway, cocellPublicUrl, process.env.COCELL_ACCESS_TOKEN!,
+  process.env.COCELL_CELLBOX_CONNECTOR === '1', process.env.COCELL_CELLBOX_CONNECTOR_PROJECT_IDS?.split(',').map(id => id.trim()));
 const appServerReader: AppServerReader = new AppServerReader(id => cellboxRuntime.appServer(id),
   error => { void runtimeLog.write({ event: 'sandbox.access_release_failed', error }); }, multiApi ? 0 : undefined);
 const cellboxRuntime=new CellboxRuntimeIntegration({agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,

@@ -132,12 +132,12 @@ export class SandboxRuntimeConfig {
     assertActive(signal);
     const { connector, sharedDataRoot } = this.options;
     const binding = archive ? undefined : await connector?.binding(boxId);
-    const enableConnector = !archive && connector?.enableNewBoxes && !binding
+    const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
+    const enableConnector = !archive && connector?.enablesNewBox(projectId) && !binding
       && box.phase === 'staged' && ['create', 'restore'].includes(context.action);
     let selectedRevision: string | undefined;
     if (this.options.sharedDataRoot && box.capabilities.workloadReleases
         && (context.action === 'create' || box.phase === 'staged' && ['activate', 'restore'].includes(context.action))) {
-      const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
       const revision = projectId && this.options.agentRuntime
         ? await this.options.agentRuntime.selectForBox(this.options.sharedDataRoot, boxId, projectId, box.harnessRevision)
         : await selectHarness(this.options.sharedDataRoot, boxId, box.harnessRevision, true);
@@ -177,18 +177,17 @@ export class SandboxRuntimeConfig {
           cocell_oss_secret_key: Buffer.from(process.env.OSS_SECRET_KEY || '\n'),
         };
       } else {
-        const projectId = context.metadata?.projectId
-          ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice('project:'.length) : binding?.projectId ?? previous?.projectId);
-        if (!projectId) throw new Error('Project identity is required for tool credentials');
+        const credentialProjectId = projectId ?? binding?.projectId ?? previous?.projectId;
+        if (!credentialProjectId) throw new Error('Project identity is required for tool credentials');
         if (!this.options.toolBrokerUrl) throw new Error('COCELL_TOOL_BROKER_URL is required');
-        if (!previous || previous.projectId !== projectId) {
+        if (!previous || previous.projectId !== credentialProjectId) {
           assertActive(signal);
-          await this.options.secrets.registerRuntime(boxId, projectId, revision);
+          await this.options.secrets.registerRuntime(boxId, credentialProjectId, revision);
           assertActive(signal);
         }
         const catalogToken = this.options.secrets.runtimeCatalogToken(boxId);
         const config: ToolHomeRuntimeConfig = { mode: 'home', boxId, url: this.options.toolBrokerUrl, catalogToken };
-        if (enableConnector || binding) config.connector = await connector!.provision({ boxId, projectId, boxGeneration: generation });
+        if (enableConnector || binding) config.connector = await connector!.provision({ boxId, projectId: credentialProjectId, boxGeneration: generation });
         slots = { cocell_tool_runtime: Buffer.from(JSON.stringify(config)) };
         // Publish durable source state even when the historical delivery digest
         // matches. The guest reloads this file after execution replacement.

@@ -60,6 +60,7 @@ multiApi:
 # Opt in for newly staged Boxes using a Connector-capable Harness.
 cellboxConnector:
   enabled: false
+  projectIds: []
 
 ingress:
   enabled: false

@@ -20,7 +20,8 @@ COPY packages ./packages
 RUN --mount=type=cache,id=swarm-hive-pnpm-store,target=/pnpm/store,sharing=locked \
   pnpm install --offline --frozen-lockfile
 
-COPY . .
+# The API and Gateway run as UID 1000. Source files can have mode 0600.
+COPY --chown=1000:1000 . .
 RUN pnpm build
 
 ENV NODE_ENV=production

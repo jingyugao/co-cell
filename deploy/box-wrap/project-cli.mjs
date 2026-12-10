@@ -26,6 +26,15 @@ function printOverview(projects) {
     } else console.log('  暂无协调者汇报');
     if (project.needsAttention) console.log(`  需关注 ${project.attentionReasons.join(', ')}`);
     if (project.handoff) console.log(`  交接 ${project.handoff.handoffId} → ${project.handoff.targetSessionId}`);
+    if (project.workers && (project.coordinatorSessionId || project.workers.length)) {
+      console.log(`  活跃 worker ${project.activeWorkerCount} / ${project.workers.length}`);
+      for (const { sessionId, status, threadId, turnId, activityAt } of project.workers) {
+        console.log('    ' + [`Session ${sessionId}`, status, threadId && `Thread ${threadId}`, turnId && `Turn ${turnId}`, activityAt].filter(Boolean).join(' · '));
+      }
+    }
+    for (const { requestId, status, sourceSessionId } of project.pendingRequests ?? []) {
+      console.log(`  待回复 ${requestId} · ${status}${sourceSessionId ? ` · 来自 Session ${sourceSessionId}` : ''}`);
+    }
     for (const session of project.sessions ?? []) console.log(`  - ${session.id}  ${compact(session.title)}  ${session.status}`);
   }
 }

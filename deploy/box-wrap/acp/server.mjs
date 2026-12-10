@@ -20,6 +20,7 @@ const envNames = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPI
   'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL']);
 const effortLevels = new Set(['default', 'low', 'medium', 'high', 'xhigh', 'max']);
 const timestamp = () => new Date().toISOString();
+const latestForegroundTurn = turns => turns.findLast(turn => turn.turnOrigin !== 'task_notification');
 const inputText = value => [{ type: 'text', text: value }];
 const failure = (status, message, code) => Object.assign(new Error(message), { status, code });
 
@@ -700,7 +701,10 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (action === 'binding') {
         const threadId = state.threadId ?? null;
         if (threadId !== null && (typeof threadId !== 'string' || !sessionIdPattern.test(threadId))) throw failure(409, '原生会话标识无效');
-        return { threadId };
+        if (url.searchParams.get('activity') !== 'true') return { threadId };
+        const turn = latestForegroundTurn(state.turns);
+        return { threadId, status: turn?.status ?? 'idle', turnId: turn?.id,
+          activityAt: turn?.completedAt ?? turn?.startedAt };
       }
       const pageLimit = url.searchParams.get('limit');
       const cursor = url.searchParams.get('cursor');
@@ -738,6 +742,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
       const snapshot = publicState(state, notifications, base, terminal, pageLimit === null);
+      snapshot.status = latestForegroundTurn(base)?.status ?? 'idle';
       if (local && history?.title) snapshot.title = history.title;
       if (pageLimit !== null) {
         const limit = Number(pageLimit);

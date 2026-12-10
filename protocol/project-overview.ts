@@ -8,6 +8,14 @@ export type ProjectActivitySource = 'native_turn' | 'stored_turn' | 'session_met
 /** Coverage of the latest page across bound native threads. A project with no bound threads has complete coverage. */
 export type ProjectHistoryCoverage = 'complete' | 'partial' | 'unavailable' | 'not_observed';
 
+export interface ProjectWorker {
+  sessionId: string;
+  threadId: string | null;
+  turnId?: string;
+  status: SessionStatus;
+  activityAt?: string;
+}
+
 /** Project coordination summary. Request includeSessions=true for the legacy session summaries. */
 export interface ProjectOverview {
   id: string;
@@ -32,6 +40,12 @@ export interface ProjectOverview {
   historyCoverage: ProjectHistoryCoverage;
   sessionCount: number;
   sessionCounts: Record<'running' | 'idle' | 'unknown', number>;
+  /** Running workers among the bound sessions below. */
+  activeWorkerCount: number;
+  /** Project participants, pending request senders, and sessions with stored running work. */
+  workers: ProjectWorker[];
+  /** Project messages that do not yet have a correlated coordinator report. */
+  pendingRequests: Array<Pick<ProjectMessage, 'requestId' | 'status' | 'sourceSessionId'>>;
   coordinatorSessionId: string | null;
   generation: number;
   handoff?: CoordinatorHandoff;

@@ -9,7 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { startClaudeAcpHost } from './server.mjs';
-import { createClaudeHistoryReader, mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 
 test('multi-cwd notifications and unfinished reports retain their native branches', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-notice-fixture-'));
@@ -41,6 +41,59 @@ test('multi-cwd notifications and unfinished reports retain their native branche
     await assert.rejects(readClaudeNativeHistory(root, cwd, sessionId), /ID 不匹配/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+for (const [phase, outcome, label] of [
+  ['running', 'failed', '失败'], ['running', 'completed', '已完成'],
+  ['ended', 'failed', '失败'], ['ended', 'completed', '已完成'], ['ended', 'cancelled', '已取消'],
+]) {
+  test(`native ${outcome} notification with the foreground Turn ${phase}`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'cocell-queued-notice-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const cwd = '/home/agent/workspace', sessionId = randomUUID();
+    const directory = join(root, 'projects', '-home-agent-workspace');
+    await mkdir(directory, { recursive: true });
+    const transcript = join(directory, sessionId + '.jsonl'), output = join(root, 'task.output');
+    const row = (second, fields) => ({ uuid: randomUUID(), sessionId, cwd, timestamp: `2026-01-01T00:00:${second}Z`, ...fields });
+    const append = (...rows) => appendFile(transcript, rows.map(value => JSON.stringify(value) + '\n').join(''));
+    const input = row('01', { type: 'user', message: { content: 'Run a background command' } });
+    const launch = row('02', { type: 'assistant', parentUuid: input.uuid,
+      message: { content: [{ type: 'tool_use', name: 'Bash', id: 'launch-tool', input: { run_in_background: true } }] } });
+    const launched = row('03', { type: 'user', parentUuid: launch.uuid, toolUseResult: { backgroundTaskId: 'task-one' },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'launch-tool',
+        content: `Command running in background with ID: task-one. Output is being written to: ${output}. You will be notified when it completes.` }] } });
+    const foreground = row('04', { type: 'assistant', parentUuid: launched.uuid,
+      message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Foreground answer' }] } });
+    const summary = outcome === 'failed' ? 'Command failed with exit code 7' : `Command ${outcome}`;
+    const header = `<task-notification><task-id>task-one</task-id><tool-use-id>launch-tool</tool-use-id><output-file>${output}</output-file><status>${outcome}</status><summary>${summary}</summary><result>Native result</result></task-notification>`;
+    const queue = row('05', { uuid: undefined, type: 'queue-operation', operation: 'enqueue', content: header });
+    const forged = row('05', { ...queue, content: header.replace('task-one', 'unbound') });
+    await append(input, launch, launched, ...(phase === 'ended' ? [foreground] : []), queue, forged);
+    await writeFile(output, 'Native report\n');
+    const read = createClaudeNotificationReader(root);
+    const before = await read(cwd, sessionId);
+    assert.deepEqual(before.map(notice => [notice.prompt, notice.taskNotification.summary, notice.taskNotification.reporting, notice.taskNotification.report]),
+      [[`后台任务通知 · task-one · ${label}`, summary, 'incomplete', 'Native report\n']]);
+    const notice = phase === 'running'
+      ? row('05', { type: 'attachment', parentUuid: launched.uuid, attachment: {
+        type: 'queued_command', commandMode: 'task-notification', origin: { kind: 'task-notification', producer: 'session-task' }, prompt: header,
+      } })
+      : row('06', { type: 'user', turnOrigin: 'task_notification', parentUuid: foreground.uuid, message: { content: header } });
+    const reply = row('07', { type: 'assistant', parentUuid: notice.uuid,
+      message: { id: 'progress', stop_reason: null, content: [{ type: 'text', text: 'Partial progress' }] } });
+    await append(notice, reply);
+    const after = await createClaudeHistoryReader(root)(cwd, sessionId);
+    assert.deepEqual(after.notifications.map(n => [n.id, n.taskNotification.result, n.taskNotification.report, n.taskNotification.reporting, n.items.map(i => i.text)]),
+      [[before[0].id, 'Native result', 'Native report\n', 'incomplete', ['Partial progress']]]);
+    assert.equal(after.turns.length, 1);
+    if (phase === 'running') {
+      await append({ ...foreground, timestamp: '2026-01-01T00:00:08Z', parentUuid: reply.uuid });
+      const completed = await createClaudeHistoryReader(root)(cwd, sessionId);
+      const visible = unmappedClaudeNotifications(completed.turns, completed.notifications);
+      assert.ok(completed.turns[0].items.some(item => item.text === 'Foreground answer'));
+      assert.equal(visible[0].taskNotification.reporting, 'incomplete');
+    }
+  });
+}
 
 test('same content and time cannot prove web and terminal turns are identical', () => {
   const turn = (id, startedAt) => ({ id, startedAt, prompt: 'same question', items: [] });

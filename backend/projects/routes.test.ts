@@ -4,10 +4,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { RegisteredHostExecution } from '../host-runtimes/execution.js';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
+import { validClaudeRequest } from '../../protocol/cellbox-connector.mjs';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { AppConfig, Project, ProjectSummary, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { createApp } from '../app.js';
+import { ClaudeBoxClient } from '../execution/claude-box.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { SessionManager } from '../sessions/manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
@@ -151,6 +153,85 @@ test('concurrent overviews of 1,041 bound Box sessions use stored activity while
   const [box] = await refreshed.json();
   assert.equal(box.historyCoverage, 'partial');
   assert.ok(box.observedAt);
+});
+
+test('default overview follows bound workers and pending request IDs across a handoff without reading history', async () => {
+  const store = new MemoryWebStateStore();
+  const at = '2026-12-11T01:00:00Z', finishedAt = '2026-12-11T01:00:15Z';
+  const settings = { executionMode: 'sandbox', workingDirectory: '/workspace' } as Settings;
+  const sandbox = { id: 'box', status: 'ready', template: 'base', workingDirectory: '/workspace' } as const;
+  const nativeClaude = '20000000-0000-4000-8000-000000000001';
+  await store.saveProject({ id: 'p', name: 'Handoff', status: 'active', requirementUrl: null, sandbox,
+    executionMode: 'sandbox', workingDirectory: '/workspace', createdAt: at, updatedAt: at, coordinator: {
+      coordinatorSessionId: 'old', generation: 1,
+      handoff: { handoffId: 'handoff', documentRef: 'handoff.md', targetSessionId: 'next', generation: 1 },
+      participants: ['old', 'next', 'claude', 'codex', 'stored', 'archived', 'foreign'].map(sessionId => ({ sessionId, joinedAt: at, inboxStart: at })),
+      messages: [
+        { kind: 'handoff', messageId: 'handoff-message', requestId: 'handoff', sessionId: 'old', message: 'Handoff', status: 'accepted', generation: 1, createdAt: at },
+        { kind: 'message', messageId: 'queued', requestId: 'pending-one', sourceSessionId: 'claude', message: 'Request', status: 'queued', createdAt: at },
+        { kind: 'message', messageId: 'accepted', requestId: 'pending-two', sourceSessionId: 'codex', message: 'Request', status: 'accepted', createdAt: at },
+        { kind: 'message', messageId: 'reported', requestId: 'answered', message: 'Request', status: 'accepted', createdAt: at },
+      ],
+      reports: [{ sessionId: 'old', generation: 1, requestId: 'answered', summary: 'Done', activity: 'completed', blockers: [], reportedAt: at }],
+    } });
+  for (const id of ['old', 'next', 'claude', 'codex', 'stored', 'unrelated', 'archived', 'foreign']) {
+    await store.saveSession({ id, projectId: id === 'foreign' ? 'other' : 'p', agentKind: id === 'codex' ? 'codex' : 'claude-code',
+      title: id, status: 'unknown', threadId: id, archivedAt: id === 'archived' ? at : null, createdAt: at, startedAt: at,
+      updatedAt: at, settings, turns: id === 'stored' ? [{ id: 'stored-turn', status: 'running', prompt: 'Run', items: [], images: [], startedAt: at }] : [] });
+  }
+  let done = false;
+  const reads: string[] = [];
+  const runtime = { async querySandbox(box) { return box; }, async history() { assert.fail('must not read Box history'); },
+    async nativeRequest(session, method, params) {
+      reads.push(session.id);
+      assert.equal(session.sandbox?.id, 'box');
+      assert.equal(method, 'thread/read');
+      assert.deepEqual(params, { threadId: 'codex', includeTurns: false });
+      return { thread: { id: 'codex', status: { type: done ? 'idle' : 'active' } } };
+    } } satisfies Partial<SandboxRuntime>;
+  const manager = new SessionManager('/unused', settings, store, runtime as unknown as SandboxRuntime);
+  manager.setClaudeRuntime(new ClaudeBoxClient(async () => assert.fail('must use the bound Box'), undefined, undefined, async (box, path) => {
+    assert.equal(box, 'box');
+    assert.ok(validClaudeRequest({ path, method: 'GET', headers: {} }), 'the Box Connector must accept the activity request');
+    const match = /^\/sessions\/(claude|stored)\/binding\?activity=true$/.exec(path);
+    assert.ok(match, path);
+    reads.push(match[1]);
+    if (match[1] === 'stored') return new Response(null, { status: 503 });
+    return Response.json({ threadId: nativeClaude, turnId: 'claude-turn', status: done ? 'completed' : 'running',
+      activityAt: done ? finishedAt : at });
+  }));
+  const app = new Hono();
+  installProjectsRoutes(app, manager);
+  const get = async (include = '') => (await (await app.request('/api/projects/overview?id=p' + include)).json())[0];
+  const during = await get();
+  assert.equal(during.activeWorkerCount, 3);
+  assert.equal(during.sessions, undefined);
+  assert.deepEqual(Object.fromEntries(during.workers.map((w: { sessionId: string }) => [w.sessionId, w])), {
+    claude: { sessionId: 'claude', threadId: nativeClaude, turnId: 'claude-turn', status: 'running', activityAt: at },
+    codex: { sessionId: 'codex', threadId: 'codex', status: 'running' },
+    stored: { sessionId: 'stored', threadId: 'stored', turnId: 'stored-turn', status: 'running', activityAt: at },
+  });
+  assert.deepEqual(during.pendingRequests, [
+    { requestId: 'pending-one', status: 'queued', sourceSessionId: 'claude' },
+    { requestId: 'pending-two', status: 'accepted', sourceSessionId: 'codex' },
+  ]);
+  assert.equal(during.historyCoverage, 'not_observed');
+  assert.deepEqual([...reads].sort(), ['claude', 'codex', 'stored']);
+  await store.mutateProject('p', project => {
+    const state = project.coordinator!;
+    delete state.handoff;
+    state.coordinatorSessionId = 'next';
+    state.generation++;
+    state.messages[1].status = 'submitting';
+  });
+  done = true;
+  const after = await get('&includeSessions=true');
+  assert.equal(after.activeWorkerCount, 1);
+  assert.equal(after.workers.find((w: { sessionId: string }) => w.sessionId === 'claude').status, 'completed');
+  assert.equal(after.sessions.find((s: { id: string }) => s.id === 'claude').status, 'completed');
+  assert.equal(after.sessions.find((s: { id: string }) => s.id === 'unrelated').status, 'unknown');
+  assert.deepEqual(after.pendingRequests.map(({ status }: { status: string }) => status), ['submitting', 'accepted']);
+  assert.deepEqual([...reads].sort(), ['claude', 'claude', 'codex', 'codex', 'stored', 'stored']);
 });
 
 test('overview exposes partial, unavailable and offline native history separately from the last known time', async () => {

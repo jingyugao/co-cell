@@ -25,7 +25,7 @@ import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
 import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
-import { latestTurnActivityAt, projectOverview, type OverviewHistoryObservation } from '../projects/overview.js';
+import { latestTurnActivityAt, projectOverview, projectWork, type OverviewHistoryObservation, type WorkerActivity } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
@@ -49,7 +49,7 @@ import { AppServerRpcError } from '../../packages/agentcore/src/index.mjs';
 import type { NativeSessionConnection } from '../../protocol/native-app-server.js';
 import type { NativeRelayEvent } from '../execution/native-relay.js';
 import { sessionMetadata } from '../../util/session-metadata.js';
-import { sessionActivity, sessionStatusFromTurns } from '../../util/session-activity.js';
+import { currentForegroundTurn, sessionActivity, sessionStatusFromTurns } from '../../util/session-activity.js';
 import { abortable } from '../../util/abortable.js';
 import type { CompactionContent, CompactionSelector, SessionActivityEntry } from '../../protocol/types.js';
 
@@ -1142,7 +1142,7 @@ export class SessionManager {
           ?? Promise.resolve(undefined), deadline);
         if (!snapshot) return;
         const { turns } = snapshot.snapshot;
-        return { activity: sessionActivity({ ...stored, turns, status: sessionStatusFromTurns(turns) }) };
+        return { activity: sessionActivity({ ...stored, turns, status: snapshot.snapshot.status ?? sessionStatusFromTurns(turns) }) };
       }
       const session = { ...stored, sandbox: box };
       if (!this.sandbox) return;
@@ -1307,7 +1307,7 @@ export class SessionManager {
       if (!turns.some(turn => turn.status === 'running') && (hasQueuedAnswers ?? turns.some(turn =>
         turn.userInputRequests?.some(request => request.deliveryStatus === 'queued')))) this.recoverQueuedClaudeAnswers(session);
       const view = { ...session, turns, turnCount: turnCount ?? turns.length, historyNextCursor: nextCursor ?? null, historyRevision,
-        status: sessionStatusFromTurns(turns) };
+        status: result.snapshot.status ?? sessionStatusFromTurns(turns) };
       if (watch) { watch.etag = result.etag; watch.box = box; watch.snapshot = view; }
       return view;
     } catch (error) {
@@ -1813,7 +1813,7 @@ export class SessionManager {
       ? querySandbox(this.sandbox, boxes[0], true).then(box => new Map([[box.id, box]]))
       : this.observeProjectSandboxes(boxes);
     const [sessions, hosts] = await Promise.all([
-      projects.length === 1 ? this.state.listProjectSessions(projects[0].id) : this.state.listSessions(),
+      projects.length === 1 ? this.state.listProjectSessions(projects[0].id, true) : this.state.listSessions(true),
       runtimeIds.length && this.registeredHost ? this.registeredHost.store.list(runtimeIds).catch(() => []) : [],
     ]);
     const byProject = new Map(projects.map(project => [project.id, [] as Session[]]));
@@ -1822,9 +1822,11 @@ export class SessionManager {
       if (!group) continue;
       const view = this.storedSessionView(session);
       if (!view.turns.length && session.turns.length) view.turns = session.turns;
+      if (view.status === 'unknown' && session.status !== 'idle') view.status = session.status;
       group.push(view);
     }
     const byHost = new Map(hosts.map(host => [host.id, host]));
+    const work = new Map(projects.map(project => [project.id, projectWork(project, byProject.get(project.id)!)]));
     const observableProjects = projects.filter(project => !project.archivedAt && project.status !== 'archived' && project.status !== 'deleting');
     const boundSessions = (project: Project) => byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id));
     const recentFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
@@ -1835,6 +1837,12 @@ export class SessionManager {
       observationsPromise,
       this.observeOverviewHistory(hostReads, (session, deadline) => this.registeredHost?.history(session, undefined, 1, deadline), 6_000, signal),
     ]);
+    const workerActivity = this.observeOverviewWorkers(observableProjects.flatMap(project => {
+      const box = project.sandbox && observations.get(project.sandbox.id);
+      if (project.workspaceId || box?.status !== 'ready' || project.sandboxOperation?.status === 'running') return [];
+      const { workerIds } = work.get(project.id)!;
+      return boundSessions(project).filter(session => workerIds.has(session.id)).map(session => ({ ...session, sandbox: box }));
+    }), signal);
     const target = refreshHistory && ids.length === 1 ? observableProjects[0] : undefined;
     const box = target && !target.workspaceId && target.sandbox ? observations.get(target.sandbox.id) : undefined;
     if (target && box?.status === 'ready' && target.sandboxOperation?.status !== 'running') {
@@ -1845,15 +1853,45 @@ export class SessionManager {
         : this.sandbox?.history?.({ ...session, sandbox: box }, { limit: 1, signal: deadline }), 4_000, signal);
       for (const [id, observation] of boxHistory) history.set(id, observation);
     }
+    const observedWorkers = await workerActivity;
     return projects.map(project => {
       const sessions = byProject.get(project.id)!;
       if (includeSessions) sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       const box = project.sandbox && observations.get(project.sandbox.id);
       return projectOverview(project, sessions, {
-        includeSessions, history, box: box?.status === 'unknown' ? undefined : box,
+        includeSessions, history, work: work.get(project.id)!, workerActivity: observedWorkers, box: box?.status === 'unknown' ? undefined : box,
         host: project.runtimeId ? byHost.get(project.runtimeId) : undefined,
       });
     });
+  }
+
+  private async observeOverviewWorkers(sessions: Session[], signal?: AbortSignal) {
+    const activity = new Map<string, WorkerActivity>();
+    const deadline = AbortSignal.any([AbortSignal.timeout(4_000), ...(signal ? [signal] : [])]);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, sessions.length) }, async () => {
+      while (next < sessions.length && !deadline.aborted) {
+        const session = sessions[next++];
+        try {
+          if (session.agentKind === 'claude-code' && this.claude) {
+            const value = await abortable(this.claude.activity(session.sandbox!.id, session.id, deadline), deadline);
+            activity.set(session.id, value);
+          } else if (session.agentKind !== 'claude-code' && this.sandbox?.nativeRequest) {
+            const result = await abortable(this.sandbox.nativeRequest(session, 'thread/read',
+              { threadId: session.threadId, includeTurns: false }, undefined, deadline), deadline);
+            const thread = result?.thread;
+            const status = thread?.status?.type;
+            if (thread?.id === session.threadId && (status === 'active' || status === 'idle')) {
+              const stored = currentForegroundTurn(session.turns);
+              const storedStatus = stored?.status ?? session.status;
+              activity.set(session.id, { threadId: thread.id, status: status === 'active' ? 'running'
+                : storedStatus !== 'running' && storedStatus !== 'unknown' ? storedStatus : 'idle' });
+            }
+          }
+        } catch { /* Fall back to the persisted Turn or Session state. */ }
+      }
+    }));
+    return activity;
   }
 
   private async observeOverviewHistory(sessions: Session[],

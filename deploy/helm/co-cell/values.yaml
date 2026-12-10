@@ -57,6 +57,10 @@ multiApi:
   enabled: false
   replicas: 2
 
+# Opt in for newly staged Boxes using a Connector-capable Harness.
+cellboxConnector:
+  enabled: false
+
 ingress:
   enabled: false
   previewSubdomains: false

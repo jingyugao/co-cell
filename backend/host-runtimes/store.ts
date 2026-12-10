@@ -1,10 +1,11 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { posix, win32 } from 'node:path';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { connectorV1, type HostRuntimeSummary, type PairingCodeGrant, type WorkspaceRegistration, type WorkspaceScope } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import type { Session } from '../../protocol/types.js';
 import { PROJECT_COLUMNS, projectValues, SESSION_COLUMNS, sessionFromRow, sessionValues } from '../infra/storage/relational-records.js';
+import { isBoxId, type BoxRoute } from '../../protocol/cellbox-connector.mjs';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const workspaceIdFor = (runtimeId: string, path: string) => digest(runtimeId + '\0' + path);
@@ -27,6 +28,12 @@ interface RuntimeRow extends RowDataPacket {
   codex?: number | null; claude?: number | null;
 }
 const runtimeColumns = 'id,name,generation,connected,created_at,last_seen_at,revoked_at';
+interface BoxRow extends RowDataPacket {
+  box_id: string; project_id: string; box_generation: number; runtime_id: string;
+  generation: number; connected: number; last_seen_at: number | null; revoked_at: number | null;
+}
+const bindingFromRow = (row: BoxRow) => ({ boxId: row.box_id, projectId: row.project_id,
+  boxGeneration: Number(row.box_generation), runtimeId: row.runtime_id });
 
 export class HostRuntimeStore {
   constructor(private readonly pool: Pool, private readonly now = Date.now) {}
@@ -43,6 +50,10 @@ export class HostRuntimeStore {
     await this.pool.query(`CREATE TABLE IF NOT EXISTS host_runtime_engines (
       id CHAR(36) PRIMARY KEY, codex BOOLEAN NOT NULL, claude BOOLEAN NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=ascii`);
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS cellbox_connector_bindings (
+      box_id VARCHAR(128) PRIMARY KEY, project_id CHAR(36) NOT NULL, box_generation BIGINT NOT NULL,
+      runtime_id CHAR(36) NOT NULL UNIQUE
+    ) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin`);
     await this.pool.query(`CREATE TABLE IF NOT EXISTS host_conversation_bindings (
       session_id CHAR(36) PRIMARY KEY, runtime_id CHAR(36) NOT NULL, workspace_id CHAR(64) NOT NULL,
       project_id CHAR(36) NOT NULL, agent_kind VARCHAR(32) NOT NULL, native_id CHAR(36) NOT NULL,
@@ -80,14 +91,69 @@ export class HostRuntimeStore {
     });
   }
 
-  private async active(db: Pick<Pool, 'query'>, token: string, lock: boolean) {
+  private async active(db: Pick<Pool, 'query'>, token: string, lock: boolean, box = false) {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw unauthorized();
-    const [rows] = await db.query<RuntimeRow[]>(`SELECT ${runtimeColumns} FROM host_runtimes WHERE credential_hash=?${lock ? ' FOR UPDATE' : ''}`, [digest(token)]);
+    const [rows] = await db.query<RuntimeRow[]>(`SELECT ${runtimeColumns} FROM host_runtimes WHERE credential_hash=?
+      AND ${box ? '' : 'NOT '}EXISTS (SELECT 1 FROM cellbox_connector_bindings b WHERE b.runtime_id=host_runtimes.id)${lock ? ' FOR UPDATE' : ''}`, [digest(token)]);
     if (!rows[0] || rows[0].revoked_at !== null) throw unauthorized();
     return rows[0];
   }
 
-  async authenticate(token: string) { await this.active(this.pool, token, false); }
+  async authenticate(token: string, box = false) { await this.active(this.pool, token, false, box); }
+
+  async bindBox(route: BoxRoute, secret: string) {
+    const { boxId, projectId, boxGeneration } = route;
+    if (!isBoxId(boxId) || !Number.isSafeInteger(boxGeneration) || boxGeneration < 1) throw new Error('Invalid Box identity');
+    return this.transaction(async db => {
+      // Serialize issuance for a project, including retries of the initial insert.
+      const [projects] = await db.query<RowDataPacket[]>(`SELECT id FROM projects WHERE id=? AND removed_at IS NULL
+        AND execution_mode='sandbox' FOR UPDATE`, [projectId]);
+      if (!projects[0]) throw unauthorized();
+      const [rows] = await db.query<BoxRow[]>(`SELECT b.*,r.generation,r.revoked_at,r.credential_hash FROM cellbox_connector_bindings b
+        JOIN host_runtimes r ON r.id=b.runtime_id WHERE b.box_id=? FOR UPDATE`, [boxId]);
+      const previous = rows[0];
+      if (previous && (previous.project_id !== projectId || previous.revoked_at !== null)) throw unauthorized();
+      if (previous && boxGeneration < Number(previous.box_generation))
+        throw new ConnectorError(409, 'STALE_GENERATION', 'Box generation 已更换');
+      const runtimeId = previous?.runtime_id ?? randomUUID();
+      const credential = createHmac('sha256', secret).update(JSON.stringify(['cocell-box-v2', runtimeId, projectId, boxId, boxGeneration])).digest('base64url');
+      let replacedGeneration: number | undefined;
+      if (!previous) {
+        await db.query('INSERT INTO host_runtimes (id,name,credential_hash,created_at) VALUES (?,?,?,?)',
+          [runtimeId, 'Cellbox Connector', digest(credential), this.now()]);
+        await db.query('INSERT INTO cellbox_connector_bindings (box_id,project_id,box_generation,runtime_id) VALUES (?,?,?,?)',
+          [boxId, projectId, boxGeneration, runtimeId]);
+      } else if (boxGeneration !== Number(previous.box_generation) || digest(credential) !== previous.credential_hash) {
+        replacedGeneration = Number(previous.generation);
+        await db.query('UPDATE cellbox_connector_bindings SET box_generation=? WHERE box_id=?', [boxGeneration, boxId]);
+        await db.query('UPDATE host_runtimes SET credential_hash=?,connected=0 WHERE id=?', [digest(credential), runtimeId]);
+      }
+      return { binding: { boxId, projectId, boxGeneration, runtimeId }, credential, replacedGeneration };
+    });
+  }
+
+  async boxBinding(boxId: string) {
+    const [rows] = await this.pool.query<BoxRow[]>('SELECT * FROM cellbox_connector_bindings WHERE box_id=?', [boxId]);
+    if (rows[0]) return bindingFromRow(rows[0]);
+  }
+
+  async boxScope({ boxId, projectId, boxGeneration }: BoxRoute) {
+    const [rows] = await this.pool.query<BoxRow[]>(`SELECT b.*,r.generation,r.connected,r.last_seen_at,r.revoked_at,
+      p.current_box_id,p.pending_sandbox_cleanup_json,p.sandbox_operation_json
+      FROM cellbox_connector_bindings b JOIN host_runtimes r ON r.id=b.runtime_id
+      JOIN projects p ON p.id=b.project_id WHERE b.box_id=? AND b.project_id=? AND p.removed_at IS NULL`, [boxId, projectId]);
+    const row = rows[0];
+    if (!row || row.revoked_at !== null) throw unauthorized();
+    if (boxGeneration !== Number(row.box_generation)) throw new ConnectorError(409, 'STALE_GENERATION', 'Box generation 已更换');
+    // Staged restore verifies the candidate before publishing it as current.
+    const stored = (value: unknown) => typeof value === 'string' ? JSON.parse(value) : value;
+    const operation = stored(row.sandbox_operation_json);
+    if (row.current_box_id !== boxId && !(operation?.kind === 'restore' && operation.status === 'running'
+      && stored(row.pending_sandbox_cleanup_json)?.some((candidate: { id: string }) => candidate.id === boxId))) throw unauthorized();
+    if (!row.connected || row.last_seen_at === null || this.now() - Number(row.last_seen_at) >= connectorV1.timeoutMs)
+      throw new ConnectorError(503, 'RUNTIME_OFFLINE', 'Box Connector 离线');
+    return { runtimeId: row.runtime_id, generation: Number(row.generation) };
+  }
 
   async registerWorkspace(token: string, path: string, name?: string): Promise<WorkspaceRegistration> {
     const format = pathFormat(path);
@@ -108,9 +174,9 @@ export class HostRuntimeStore {
     });
   }
 
-  async connect(token: string) {
+  async connect(token: string, box = false) {
     return this.transaction(async db => {
-      const row = await this.active(db, token, true);
+      const row = await this.active(db, token, true, box);
       const generation = Number(row.generation) + 1;
       await db.query('UPDATE host_runtimes SET generation=?,connected=1,last_seen_at=? WHERE id=?', [generation, this.now(), row.id]);
       return { runtimeId: row.id, generation };
@@ -219,7 +285,8 @@ export class HostRuntimeStore {
 
   async list(ids?: string[]): Promise<HostRuntimeSummary[]> {
     if (ids?.length === 0) return [];
-    const where = ids ? ` WHERE r.id IN (${ids.map(() => '?').join(',')})` : '';
+    const where = ` WHERE NOT EXISTS (SELECT 1 FROM cellbox_connector_bindings b WHERE b.runtime_id=r.id)`
+      + (ids ? ` AND r.id IN (${ids.map(() => '?').join(',')})` : '');
     const columns = runtimeColumns.split(',').map(column => 'r.' + column).join(',');
     const [rows] = await this.pool.query<RuntimeRow[]>(`SELECT ${columns},e.codex,e.claude
       FROM host_runtimes r LEFT JOIN host_runtime_engines e ON e.id=r.id${where} ORDER BY r.created_at,r.id`, ids ?? []);

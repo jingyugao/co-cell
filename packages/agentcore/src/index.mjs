@@ -77,7 +77,7 @@ export class CodexAppServerClient extends EventEmitter {
   async connect() {
     if (this.child || this.socket) throw new Error('Client already started');
     if (this.closed) throw new Error('Client is closed');
-    if (this.options.url) return this.connectWebSocket();
+    if (this.options.url || this.options.openSocket) return this.connectWebSocket();
     this.child = spawn(this.options.command ?? 'codex', this.options.args ?? ['app-server'], {
       cwd: this.options.cwd, env: this.options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -99,18 +99,29 @@ export class CodexAppServerClient extends EventEmitter {
     this.notify('initialized');
   }
   async connectWebSocket() {
-    const socket = this.socket = new WebSocket(this.options.url, { headers: this.options.headers ?? {} });
+    const injected = this.options.openSocket;
+    const socket = this.socket = injected ? await injected() : new WebSocket(this.options.url, { headers: this.options.headers ?? {} });
+    if (this.closed) {
+      if (injected) socket.terminate();
+      else socket.close();
+      throw new Error('Client is closed');
+    }
+    const on = (type, listener) => injected ? socket.on(type, listener) : socket.addEventListener(type, listener);
+    const off = (type, listener) => injected ? socket.off(type, listener) : socket.removeEventListener(type, listener);
+    const receive = data => {
+      try { this.receive(JSON.parse(String(data))); } catch (error) { this.emit('protocolError', error); this.fail(error); }
+    };
     await new Promise((resolve, reject) => {
       const opened = () => { cleanup(); resolve(); };
       const failed = () => { cleanup(); const error = new Error('App Server WebSocket connection failed'); this.fail(error); reject(error); };
-      const cleanup = () => { socket.removeEventListener('open', opened); socket.removeEventListener('error', failed); };
-      socket.addEventListener('open', opened, { once: true }); socket.addEventListener('error', failed, { once: true });
+      const cleanup = () => { off('open', opened); off('error', failed); off('close', failed); };
+      if (socket.readyState === WebSocket.OPEN) { resolve(); return; }
+      if (socket.readyState === WebSocket.CLOSED) { failed(); return; }
+      on('open', opened); on('error', failed); on('close', failed);
     });
-    socket.addEventListener('message', event => {
-      try { this.receive(JSON.parse(String(event.data))); } catch (error) { this.emit('protocolError', error); this.fail(error); }
-    });
-    socket.addEventListener('error', () => this.fail(new Error('App Server WebSocket transport failed')));
-    socket.addEventListener('close', () => { if (!this.closed) this.fail(new Error('App Server WebSocket closed')); });
+    on('message', injected ? receive : event => receive(event.data));
+    on('error', () => this.fail(new Error('App Server WebSocket transport failed')));
+    on('close', () => { if (!this.closed) this.fail(new Error('App Server WebSocket closed')); });
     await this.request('initialize', {
       clientInfo: { name: 'co_cell_app_server_client', version: '0.2.0' },
       capabilities: { experimentalApi: true },
@@ -206,6 +217,10 @@ export class CodexAppServerClient extends EventEmitter {
     if (this.socket) {
       const socket = this.socket;
       if (socket.readyState === WebSocket.CLOSED) return;
+      if (this.options.openSocket) {
+        socket.terminate();
+        return;
+      }
       // A failed upgrade has no WebSocket peer to acknowledge a close frame.
       // Node's native client can remain CONNECTING after its error event.
       if (socket.readyState === WebSocket.CONNECTING) { socket.close(); return; }

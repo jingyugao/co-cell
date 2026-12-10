@@ -7,13 +7,13 @@ import { createMessageObservers, type MessageObservation } from './message-obser
 import { abortable } from '../../util/abortable.js';
 import { NATIVE_CONNECTION_RENEW_METHOD, NATIVE_CONNECTION_TTL_MS,
   NATIVE_CONNECTION_EXPIRED, NATIVE_CONNECTION_INACTIVE } from '../../protocol/native-app-server.js';
+import type { AppServerEndpoint } from './app-server-reader.js';
+import type { NativeSocket } from '../host-runtimes/box-transport.js';
 
 export type NativeRelayEvent = MessageObservation;
 
-export type NativeRelayOpen = {
+export type NativeRelayOpen = AppServerEndpoint & {
   sandboxId?: string;
-  url: string;
-  headers?: Record<string, string>;
   release(): Promise<void>;
 };
 
@@ -52,7 +52,7 @@ type RelayConnection = {
   sessionId: string;
   sandboxId?: string;
   client: WebSocket;
-  upstream: WebSocket;
+  upstream: NativeSocket;
   release(): Promise<void>;
   requests: Map<string, PendingRequest[]>;
   pendingRequestCount: number;
@@ -262,7 +262,7 @@ export function createNativeRelay(options: NativeRelayOptions) {
     if (connection.closing) return;
     connection.closing = true;
     clearTimeout(connection.leaseTimer);
-    const close = (socket: WebSocket) => {
+    const close = (socket: NativeSocket) => {
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
         try { socket.close(code, Buffer.from(reason).subarray(0, 123).toString()); }
         catch { socket.terminate(); }
@@ -313,7 +313,7 @@ export function createNativeRelay(options: NativeRelayOptions) {
     } finally { connection.renewing = false; }
   }
 
-  function forwardMessage(connection: RelayConnection, destination: WebSocket,
+  function forwardMessage(connection: RelayConnection, destination: NativeSocket,
     direction: NativeRelayEvent['direction'], data: WebSocket.RawData, isBinary: boolean) {
     if (connection.closing) return;
     if (performance.now() >= connection.leaseExpiresAt) { expireLease(connection); return; }
@@ -353,7 +353,7 @@ export function createNativeRelay(options: NativeRelayOptions) {
   }
 
   function bind(connection: RelayConnection, initialMessages: Array<{ data: WebSocket.RawData; isBinary: boolean }> = []) {
-    const forward = (source: WebSocket, destination: WebSocket, direction: NativeRelayEvent['direction']) => {
+    const forward = (source: NativeSocket, destination: NativeSocket, direction: NativeRelayEvent['direction']) => {
       source.on('message', (data, isBinary) => forwardMessage(connection, destination, direction, data, isBinary));
       source.on('error', error => { safeOnError(options.onError, error); terminatePair(connection); });
       source.on('close', () => {
@@ -410,7 +410,7 @@ export function createNativeRelay(options: NativeRelayOptions) {
     socket.once('close', abortOnDisconnect);
     socket.once('error', abortOnDisconnect);
     let opened: NativeRelayOpen | undefined;
-    let upstream: WebSocket | undefined;
+    let upstream: NativeSocket | undefined;
     let releaseStarted = false;
     let releasePromise: Promise<void> | undefined;
     let connectionOwned = false;
@@ -473,22 +473,28 @@ export function createNativeRelay(options: NativeRelayOptions) {
       if (closing || (opened.sandboxId && drainingSandboxes.has(opened.sandboxId)))
         throw new Error(closing ? 'Relay is closing' : 'Sandbox is draining');
       const protocols = protocolList(request);
-      upstream = new WebSocket(opened.url, protocols, { headers: opened.headers, maxPayload: MAX_PAYLOAD_BYTES,
-        handshakeTimeout: UPSTREAM_HANDSHAKE_TIMEOUT_MS, perMessageDeflate: false });
+      upstream = opened.openSocket ? await opened.openSocket(protocols, controller.signal)
+        : new WebSocket(opened.url, protocols, { headers: opened.headers, maxPayload: MAX_PAYLOAD_BYTES,
+          handshakeTimeout: UPSTREAM_HANDSHAKE_TIMEOUT_MS, perMessageDeflate: false });
       upstream.on('message', onEarlyMessage);
       upstream.on('error', onEarlyError);
       upstream.on('close', onEarlyClose);
       await new Promise<void>((resolve, reject) => {
+        if (upstream!.readyState === WebSocket.OPEN) { resolve(); return; }
+        if (upstream!.readyState === WebSocket.CLOSED) { reject(new Error('App Server connection closed')); return; }
         const onOpen = () => { cleanup(); resolve(); };
         const onError = (error: Error) => { cleanup(); reject(error); };
+        const onClose = () => onError(new Error('App Server connection closed'));
         const onAbort = () => { cleanup(); upstream?.terminate(); reject(controller.signal.reason ?? new Error('Relay setup aborted')); };
         const cleanup = () => {
           upstream?.off('open', onOpen);
           upstream?.off('error', onError);
+          upstream?.off('close', onClose);
           controller.signal.removeEventListener('abort', onAbort);
         };
         upstream!.once('open', onOpen);
         upstream!.once('error', onError);
+        upstream!.once('close', onClose);
         controller.signal.addEventListener('abort', onAbort, { once: true });
         if (controller.signal.aborted) onAbort();
       });

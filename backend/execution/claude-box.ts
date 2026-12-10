@@ -9,6 +9,7 @@ import { claudeBackgroundLog, claudeBackgroundPath, claudeBackgroundTasks, type 
 export const CLAUDE_HOST_PORT = 4501;
 export const sandboxClaudeDefault = { model: 'Claude 默认', modelEntryId: 'claude-runtime-default' };
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
+export type ClaudeBoxTransport = (box: string, path: string, options: RequestInit) => Promise<Response | undefined>;
 interface Snapshot { threadId: string | null; turns: Turn[] }
 const bindingSchema = z.object({ threadId: z.guid().nullable() });
 export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
@@ -25,24 +26,31 @@ export function claudeModelRequest(selected: ModelSelection) {
 
 export class ClaudeBoxClient {
   constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>,
-    private readonly readLegacyDefaults?: (box: string, signal: AbortSignal) => Promise<ClaudeModelSettings>) {}
+    private readonly readLegacyDefaults?: (box: string, signal: AbortSignal) => Promise<ClaudeModelSettings>,
+    private readonly transport?: ClaudeBoxTransport) {}
 
   private async request(box: string, path: string, options: RequestInit = {}, apiKey?: string): Promise<Response> {
     const timeout = AbortSignal.timeout(20_000);
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    const endpoint = await this.access(box, CLAUDE_HOST_PORT);
-    const headers = new Headers(endpoint.headers);
+    const headers = new Headers();
     if (options.body) headers.set('Content-Type', 'application/json');
     new Headers(options.headers).forEach((value, name) => headers.set(name, value));
-    let response: Response;
-    try { response = await fetch(endpoint.url.replace(/\/$/, '') + path, { ...options, headers, signal, redirect: 'error' }); }
-    catch { throw new HttpError(503, '无法连接 Claude 会话宿主，请检查 Sandbox 镜像及运行状态'); }
+    const request: RequestInit = { ...options, headers, signal, redirect: 'error' };
+    const response = await this.transport?.(box, path, request) ?? await this.legacyRequest(box, path, request);
     if (response.ok || response.status === 304) return response;
     const body = await response.json().catch(() => ({})) as {error?: unknown};
     let detail = typeof body.error === 'string' ? body.error : '';
     if (apiKey) detail = detail.replaceAll(apiKey, '[REDACTED]');
     throw new HttpError(response.status >= 400 && response.status < 500 ? response.status : 502,
       detail ? redactCredentials(detail).slice(0, 320) : 'Claude 会话宿主不可用，请检查 Sandbox 镜像');
+  }
+
+  private async legacyRequest(box: string, path: string, options: RequestInit) {
+    const endpoint = await this.access(box, CLAUDE_HOST_PORT);
+    const headers = new Headers(endpoint.headers);
+    new Headers(options.headers).forEach((value, name) => headers.set(name, value));
+    try { return await fetch(endpoint.url.replace(/\/$/, '') + path, { ...options, headers }); }
+    catch { throw new HttpError(503, '无法连接 Claude 会话宿主，请检查 Sandbox 镜像及运行状态'); }
   }
 
   async health(box: string): Promise<{ active: boolean; supportsEffort?: boolean }> {

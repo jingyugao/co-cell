@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { SandboxProvider } from '@co-cell/sandbox';
+import { SandboxLifecycle, type SandboxProvider } from '@co-cell/sandbox';
 import { ContainerCodexRuntime } from './container-runtime.js';
 import type { ProjectSandboxes } from '../sandboxes/project-sandboxes.js';
 import type { Session } from '../../protocol/types.js';
@@ -113,6 +113,36 @@ test('explicit resume waits for Guest and App Server ports without a readiness p
     event => { events.push(event.stage); });
   assert.equal(calls, 1);
   assert.deepEqual(events, ['ports_listening']);
+});
+
+test('Connector resume waits for both engines after provisioning and release invokes Box revocation hooks', async () => {
+  const calls: string[] = [];
+  const lifecycle = new SandboxLifecycle([{ name: 'runtime-config', async post({ action }) { calls.push(action); } }]);
+  const provider = {
+    async resume(_id, options) {
+      assert.deepEqual(options?.waitPorts, [40000]);
+      calls.push('guest');
+    },
+    async release(sandboxId) {
+      calls.push('release');
+      return { sandboxId, startedAt: new Date(0), state: 'unknown', metadata: { phase: 'deleted' } };
+    },
+  } satisfies Partial<SandboxProvider>;
+  const runtime = new ContainerCodexRuntime({ provider: provider as unknown as SandboxProvider,
+    sandboxes: { refresh: async () => {}, lifecycle } as unknown as ProjectSandboxes,
+    apiKey: '', paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false,
+    appServerReader: { waitUntilReady: async () => { calls.push('codex'); }, closeIdle: async () => {} } as unknown as AppServerReader,
+    connector: {
+      binding: async boxId => ({ boxId, projectId: 'project', boxGeneration: 2, runtimeId: 'runtime' }),
+      waitClaude: async () => { calls.push('claude'); },
+    },
+  });
+  const target = { id: 'project', projectId: 'project', updatedAt: new Date().toISOString(), settings: { workingDirectory: '/workspace' },
+    sandbox: { id: 'box-one', template: 'test', workingDirectory: '/workspace', status: 'paused' as const } };
+  await runtime.resume(target);
+  assert.deepEqual(calls, ['guest', 'resume', 'codex', 'claude']);
+  assert.equal((await runtime.release(target)).phase, 'deleted');
+  assert.deepEqual(calls.slice(-2), ['release', 'destroy']);
 });
 
 test('native preview access releases remote usage once on close or failed acquisition', async t => {

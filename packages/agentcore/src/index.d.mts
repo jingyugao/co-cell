@@ -4,7 +4,17 @@ export type * from './types.js';
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface RpcError { code: number; message: string; data?: unknown }
 export interface AppServerEvent { method: string; params?: any }
-export interface AppServerClientOptions { command?: string; args?: string[]; cwd?: string; env?: NodeJS.ProcessEnv; url?: string; headers?: Record<string, string>; requestTimeoutMs?: number }
+export interface AppServerSocket {
+  readonly readyState: number;
+  on(event: 'open' | 'close', listener: () => void): this;
+  on(event: 'error', listener: (error: Error) => void): this;
+  on(event: 'message', listener: (data: unknown) => void): this;
+  off(event: 'open' | 'close' | 'error', listener: () => void): this;
+  send(data: string): void;
+  terminate(): void;
+}
+export interface AppServerClientOptions { command?: string; args?: string[]; cwd?: string; env?: NodeJS.ProcessEnv; url?: string; headers?: Record<string, string>;
+  openSocket?: () => Promise<AppServerSocket>; requestTimeoutMs?: number }
 export class AppServerRpcError extends Error { readonly rpc: RpcError; constructor(rpc: RpcError, method: string); }
 export class CodexAppServerClient extends EventEmitter {
   constructor(options?: AppServerClientOptions);

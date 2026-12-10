@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { startLauncher } from './launcher.mjs';
 import { codexAgentArgs, readAgentRuntime } from './agent-cli.mjs';
 import { startAcpHost } from './acp/host.mjs';
+import { runBoxConnector } from './product/cocell/cellbox-connector.mjs';
 
 const native = path => fileURLToPath(new URL(path, import.meta.url));
 const release = native('.').replace(/\/$/, '');
@@ -29,6 +30,7 @@ await attachReleaseSkills({ release, assets, home, workspace });
 process.exitCode = await startLauncher({
   assets,
   signal: shutdown.signal,
+  connector: options => runBoxConnector({ ...options, boxId: process.env.CELLBOX_BOX_ID }),
   codexOverrides: codexAgentArgs(harnesses?.codex),
   codex: native('./codex/bin/codex'),
   acpHost: options => startAcpHost({ ...options, command: native('./claude/claude-agent-acp'), claude: native('./claude/claude'),

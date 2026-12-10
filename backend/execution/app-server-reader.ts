@@ -2,11 +2,11 @@ import { abortable } from '../../util/abortable.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AppServerRpcError, CodexAppServerClient } from '../../packages/agentcore/src/index.mjs';
 import type { SandboxExtension } from '@co-cell/sandbox';
+import type { NativeSocket } from '../host-runtimes/box-transport.js';
+import { ConnectorError } from '../host-runtimes/store.js';
 
-export interface AppServerEndpoint {
-  url: string;
-  headers?: Record<string, string>;
-}
+export type AppServerEndpoint = { url: string; headers?: Record<string, string>; openSocket?: never }
+  | { openSocket(protocols?: string[], signal?: AbortSignal): Promise<NativeSocket>; url?: never; headers?: never };
 
 type Connection = {
   id: string;
@@ -55,11 +55,11 @@ export class AppServerReader {
         waiting.throwIfAborted();
         // Retry only startup transport races. A connected request waiting for
         // restored pages keeps the entire deadline; RPC/protocol errors surface.
-        if (!(error instanceof Error) || ![
+        if (!(error instanceof ConnectorError && error.code === 'RUNTIME_OFFLINE') && (!(error instanceof Error) || ![
           'App Server WebSocket connection failed',
           'App Server WebSocket transport failed',
           'App Server WebSocket closed',
-        ].includes(error.message)) throw error;
+        ].includes(error.message))) throw error;
         await delay(200, undefined, { signal: waiting });
       }
     }
@@ -123,9 +123,8 @@ export class AppServerReader {
 
   private async open(id: string, connection: Connection) {
     const endpoint = await abortable(this.endpoint(id), connection.opening.signal);
-    const client = new CodexAppServerClient({ url: endpoint.url,
-      headers: endpoint.headers,
-      requestTimeoutMs: 30_000 });
+    const client = new CodexAppServerClient({ ...endpoint,
+      ...(endpoint.openSocket && { openSocket: () => endpoint.openSocket([], connection.opening.signal) }), requestTimeoutMs: 30_000 });
     client.on('request', message => {
       // Resuming also replays pending questions. Readers leave these for the
       // interactive client; rejecting one would resolve it for every client.

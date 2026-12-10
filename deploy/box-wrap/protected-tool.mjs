@@ -121,6 +121,13 @@ async function runtimeConfig(config) {
   return { base, boxId, catalogToken: config.catalogToken };
 }
 
+export async function printBoxConnectorCredential() {
+  const config = JSON.parse(await readFile(process.env.COCELL_TOOL_RUNTIME, 'utf8'));
+  const { boxId } = await runtimeConfig(config);
+  if (config.connector?.boxId !== boxId) throw new Error('Box Connector is not provisioned');
+  process.stdout.write(JSON.stringify(config.connector));
+}
+
 export async function listProtectedTools() {
   const { base, boxId, catalogToken } = await runtimeConfig();
   if (!/^[a-f0-9]{64}$/.test(catalogToken ?? '')) throw new Error('Tool catalog is not provisioned');

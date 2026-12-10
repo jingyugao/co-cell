@@ -227,7 +227,7 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
 
 export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex, codexOverrides = [],
   agentHome = '/home/agent', sharedDirectory = SHARED_DIRECTORY,
-  assets, pollMs = POLL_MS, signal, acpHost, log = message => console.error(`cocell launcher: ${message}`) } = {}) {
+  assets, pollMs = POLL_MS, signal, acpHost, connector, log = message => console.error(`cocell launcher: ${message}`) } = {}) {
   if (!signal) throw new Error('an AbortSignal is required');
   const cocellDir = join(workspace, '.cocell');
   const codexHome = join(cocellDir, 'codex');
@@ -246,8 +246,16 @@ export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex, code
         try { host = await acpHost({ workspace, agentHome, sharedDirectory, signal }); }
         catch { log('Claude ACP host unavailable; continuing with Codex App Server'); }
       }
+      const connection = new AbortController();
+      const connected = connector?.({ sharedDirectory, signal: AbortSignal.any([signal, connection.signal]), log }).catch(() => {
+        if (!signal.aborted && !connection.signal.aborted) log('Box Connector stopped');
+      });
       try { return await runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log, codexOverrides }); }
-      finally { await host?.close(); }
+      finally {
+        connection.abort();
+        await connected;
+        await host?.close();
+      }
     }
     await delay(pollMs, signal);
   }

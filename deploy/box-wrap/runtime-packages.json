@@ -9,6 +9,11 @@
     "url": "https://registry.npmjs.org/@vectorize-io/hindsight-coding-agents/-/hindsight-coding-agents-0.8.8.tgz",
     "integrity": "sha512-NqHK64z9gBrblOpaVSaAeHaLQcxPCp7wilY6X4M6k4BvgRO5VwUNY/cMTJZt0C0dJkqEllNY3N6A2fxy3tlfNg=="
   },
+  "connectorWs": {
+    "file": "ws-8.22.0.tgz",
+    "url": "https://registry.npmjs.org/ws/-/ws-8.22.0.tgz",
+    "integrity": "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="
+  },
   "claudeAcp": {
     "file": "claude-agent-acp-linux-x64.tar.gz",
     "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.0/claude-agent-acp-linux-x64.tar.gz",

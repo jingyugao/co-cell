@@ -140,3 +140,6 @@ export const serverFrame = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('execute'), generation: z.number().int().positive(), id: z.uuid(), deadline: z.number().int().positive(),
     workspace: executionWorkspace, operation: executionOperation }),
 ]);
+
+export { boxConnector } from './cellbox-connector.mjs';
+export type { BoxCredential, BoxRoute, ClaudeTunnelRequest, ClaudeTunnelResult } from './cellbox-connector.mjs';

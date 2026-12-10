@@ -20,7 +20,7 @@ from claude_plugins import open_directory, package_plugins, plugin_tree
 
 PRODUCT = Path(__file__).resolve().parents[2] / "box-wrap"
 MAX_SIZE = 2 * 1024**3
-HARNESS_ARTIFACTS = ("codexLinuxX64", "claudeAcp", "hindsightHooks")
+HARNESS_ARTIFACTS = ("codexLinuxX64", "claudeAcp", "hindsightHooks", "connectorWs")
 
 
 def file_hash(path, algorithm="sha256"):
@@ -131,10 +131,12 @@ def product_assets(root, assets):
         with (root / "agent.yaml").open("xb") as target:
             target.write(manifest_data)
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs", "cellbox-connector.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
+    (root / "protocol").mkdir()
+    shutil.copyfile(PRODUCT.parents[1] / "protocol/cellbox-connector.mjs", root / "protocol/cellbox-connector.mjs")
     for name in ("tool-working-directory.mjs", "tool-runtime-identity.mjs", "dynamic-tool-config.mjs"):
         dest = root / "util" / name
         dest.parent.mkdir(exist_ok=True)
@@ -196,6 +198,7 @@ def pack(artifacts, node, output, assets=None):
             ("codexLinuxX64","codex","package/vendor/x86_64-unknown-linux-musl/",None),
             ("claudeAcp","claude","",{"claude-agent-acp","claude"}),
             ("hindsightHooks", "hindsight", "package/", {"package.json", "dist/codex-stop-hook.js", "dist/claude-stop-hook.js"}),
+            ("connectorWs", "node_modules/ws", "package/", None),
         ]:
             pin = pins[key]
             source = artifacts / pin["file"]

@@ -162,12 +162,15 @@ export class CellboxRuntimeIntegration {
             sandboxId: target.sandbox.id }, async () => {});
     }
     async appServer(boxId: string): Promise<AppServerEndpoint> {
+        const endpoint = await this.options.connector?.appServer(boxId);
+        if (endpoint) return endpoint;
         const access = await this.options.provider.getServiceAccess(boxId, 4500);
         const url = new URL(access.url);
         url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
         return { url: url.href, headers: access.headers };
     }
     async readClaudeDefaults(boxId: string, signal: AbortSignal): Promise<ClaudeModelSettings> {
+        if (await this.options.connector?.binding(boxId)) throw new HttpError(409, '当前 Box Connector 的 ACP 宿主未提供模型设置接口');
         const handle = await this.options.provider.connect(boxId, { signal });
         // Older ACP releases set this same explicit CLAUDE_CONFIG_DIR and lack the defaults endpoint.
         const path = `${CELLBOX_PRODUCT_PATHS.root}/claude`;
@@ -189,7 +192,7 @@ export class CellboxRuntimeIntegration {
     }
     async verify(boxId: string) { return this.timed('product.verify', boxId, async () => {
       const endpoint = await this.appServer(boxId); let client: CodexAppServerClient | undefined; try {
-        client = await CodexAppServerClient.spawn({ url: endpoint.url, headers: endpoint.headers, requestTimeoutMs: 10000 });
+        client = await CodexAppServerClient.spawn({ ...endpoint, requestTimeoutMs: 10000 });
     }
     finally {
         await client?.close();

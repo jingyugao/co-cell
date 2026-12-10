@@ -10,10 +10,17 @@ function readCatalog() {
     return Array.isArray(tools) ? tools : [];
   } catch { return []; /* A catalog is created when dynamic tools are first published. */ }
 }
-if (name === 'api' || name === 'help' && input[0] === 'api') {
+const builtin = name === 'help' ? input[0] : name;
+if (builtin === 'api' || builtin === 'project') {
   try {
-    const { runResourceCommand } = await import('./api-resource-client.mjs');
-    await runResourceCommand(name === 'api' ? input : []);
+    const args = name === 'help' ? ['--help'] : input;
+    if (builtin === 'api') {
+      const { runResourceCommand } = await import('./api-resource-client.mjs');
+      await runResourceCommand(args);
+    } else {
+      const { runSandboxProjectCommand } = await import('./project-cli.mjs');
+      await runSandboxProjectCommand(args);
+    }
   }
   catch (error) {
     console.error(error.message);
@@ -36,6 +43,7 @@ function runDynamicTool(name, input) {
       console.log('Usage: co-cell <tool> [args...]');
       console.log('       co-cell tool list');
       console.log('       co-cell api --help');
+      console.log('       co-cell project --help');
       console.log('       co-cell help <tool>');
       if (tools.length) console.log(`Available tools: ${tools.map(item => item.name).filter(Boolean).join(', ')}`);
     }

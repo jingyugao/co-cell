@@ -21,14 +21,7 @@ export async function runResourceCommand(args) {
     throw new Error(resourceUsage);
   }
 
-  const value = await readFile('/var/lib/cellbox/shared/runtime/api-proxy-origin', 'utf8').catch(error => {
-    if (error.code === 'ENOENT') throw new Error('CoCell API resource proxy is not configured');
-    throw error;
-  });
-  const origin = URL.parse(value.trim());
-  if (!origin || !['http:', 'https:'].includes(origin.protocol) || origin.origin !== value.trim())
-    throw new Error('Invalid CoCell API resource proxy origin');
-
+  const origin = await readProxyOrigin();
   // The proxy resolves the project from the Sandbox connection's source IP.
   const get = origin.protocol === 'https:' ? httpsGet : httpGet;
   const signal = AbortSignal.timeout(65_000);
@@ -41,4 +34,15 @@ export async function runResourceCommand(args) {
     throw new Error(`CoCell API resource request failed (HTTP ${status})`);
   }
   await pipeline(response, process.stdout, { end: false, signal });
+}
+
+export async function readProxyOrigin() {
+  const value = await readFile('/var/lib/cellbox/shared/runtime/api-proxy-origin', 'utf8').catch(error => {
+    if (error.code === 'ENOENT') throw new Error('CoCell API resource proxy is not configured');
+    throw error;
+  });
+  const origin = URL.parse(value.trim());
+  if (!origin || !['http:', 'https:'].includes(origin.protocol) || origin.origin !== value.trim())
+    throw new Error('Invalid CoCell API resource proxy origin');
+  return origin;
 }

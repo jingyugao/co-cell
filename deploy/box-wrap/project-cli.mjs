@@ -1,19 +1,33 @@
 import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
+import { readProxyOrigin } from './api-resource-client.mjs';
 
-export async function projectCommand(args, context) {
+export async function projectCommand(args, context, { sandbox = false } = {}) {
   const { values, positionals: [action, ...selectors] } = parseArgs({ args, allowPositionals: true,
     options: { server: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       session: { type: 'string' }, message: { type: 'string' }, 'request-id': { type: 'string' }, 'message-id': { type: 'string' },
       generation: { type: 'string' }, summary: { type: 'string' }, activity: { type: 'string' }, blocker: { type: 'string', multiple: true },
       target: { type: 'string' }, document: { type: 'string' }, 'handoff-id': { type: 'string' } } });
-  const usage = 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
+  const usage = sandbox
+    ? 'co-cell project list|overview|current|status|send|result|report|join|handoff|complete|resume [PROJECT] --session SESSION [--json]\nPROJECT defaults to the Box project. Use your own CoCell Session ID.\nsend: --message TEXT [--request-id UUID] [--message-id UUID]\nresult: --request-id UUID\nreport: --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\nhandoff: --generation N --target SESSION --document PATH\ncomplete: --generation N --handoff-id UUID\nresume: --generation N'
+    : 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
   if (values.help || !action) { console.log(usage); return; }
   const single = ['current', 'status', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
   if (!['list', 'overview', ...single].includes(action) || action === 'list' && selectors.length ||
     single.includes(action) && selectors.length > 1) throw new Error(usage);
-  const { request, resolveDefaultProject, env = process.env } = await context(values);
+  if (sandbox && (values.server !== undefined || action === 'assign')) throw new Error(usage);
+  const { request: transport, resolveDefaultProject, env = process.env } = await context(values);
+  const caller = (projectId) => {
+    if (sandbox ? values.session?.trim() : values.session) return values.session;
+    if (!env.COCELL_PROJECT_ID || !env.COCELL_SESSION_ID || (sandbox && values.session !== undefined))
+      throw new Error('无法识别调用 Session；请设置 COCELL_PROJECT_ID 和 COCELL_SESSION_ID，或显式指定 --session');
+    if (projectId && env.COCELL_PROJECT_ID !== projectId) throw new Error('调用 Session 不属于目标项目');
+    return env.COCELL_SESSION_ID;
+  };
+  const sandboxSession = sandbox ? caller() : undefined;
+  const request = (path, body) => transport(path, body, sandboxSession);
   const projects = await request('/api/projects');
+  if (sandbox) caller(projects[0]?.id);
   const select = (input) => {
     const byId = projects.find(project => project.id === input);
     if (byId) return byId.id;
@@ -30,23 +44,17 @@ export async function projectCommand(args, context) {
     const id = select(selectors[0]);
     const base = `/api/projects/${encodeURIComponent(id)}`;
     const required = (value, flag) => { if (!value?.trim()) throw new Error(`需要 ${flag}`); return value; };
-    const caller = () => {
-      if (values.session) return values.session;
-      if (!env.COCELL_PROJECT_ID || !env.COCELL_SESSION_ID) throw new Error('无法识别调用 Session；请设置 COCELL_PROJECT_ID 和 COCELL_SESSION_ID，或显式指定 --session');
-      if (env.COCELL_PROJECT_ID !== id) throw new Error('调用 Session 不属于目标项目');
-      return env.COCELL_SESSION_ID;
-    };
     const version = () => { const number = Number(required(values.generation, '--generation')); if (!Number.isSafeInteger(number) || number < 1) throw new Error('generation 无效'); return number; };
-    if (action === 'assign') output = await request(base + '/coordinator', { sessionId: caller() });
-    else if (action === 'join') output = await request(base + '/join', { sessionId: caller() });
+    if (action === 'assign') output = await request(base + '/coordinator', { sessionId: caller(id) });
+    else if (action === 'join') output = await request(base + '/join', { sessionId: caller(id) });
     else if (action === 'send') {
       const requestId = values['request-id'] ?? randomUUID();
       output = await request(base + '/messages', { message: required(values.message, '--message'), requestId, messageId: values['message-id'] ?? requestId });
     } else if (action === 'result') output = await request(base + '/messages/' + encodeURIComponent(required(values['request-id'], '--request-id')));
-    else if (action === 'report') output = await request(base + '/report', { sessionId: caller(), generation: version(), summary: required(values.summary, '--summary'), activity: required(values.activity, '--activity'), blockers: values.blocker ?? [], ...(values['request-id'] ? { requestId: values['request-id'] } : {}) });
-    else if (action === 'handoff') output = await request(base + '/handoff', { targetSessionId: required(values.target, '--target'), documentRef: required(values.document, '--document') });
-    else if (action === 'complete') output = await request(base + '/handoff/complete', { sessionId: caller(), generation: version(), handoffId: required(values['handoff-id'], '--handoff-id') });
-    else output = await request(base + '/coordinator/resume', {});
+    else if (action === 'report') output = await request(base + '/report', { sessionId: caller(id), generation: version(), summary: required(values.summary, '--summary'), activity: required(values.activity, '--activity'), blockers: values.blocker ?? [], ...(values['request-id'] ? { requestId: values['request-id'] } : {}) });
+    else if (action === 'handoff') output = await request(base + '/handoff', { targetSessionId: required(values.target, '--target'), documentRef: required(values.document, '--document'), ...(sandbox ? { generation: version() } : {}) });
+    else if (action === 'complete') output = await request(base + '/handoff/complete', { sessionId: caller(id), generation: version(), handoffId: required(values['handoff-id'], '--handoff-id') });
+    else output = await request(base + '/coordinator/resume', sandbox ? { generation: version() } : {});
   } else {
     const ids = [...new Set(selectors.map(select))];
     const query = new URLSearchParams();
@@ -55,4 +63,26 @@ export async function projectCommand(args, context) {
     output = action === 'current' || action === 'status' ? result[0] : result;
   }
   console.log(JSON.stringify(output, null, values.json ? 0 : 2));
+}
+
+export async function runSandboxProjectCommand(args) {
+  let origin;
+  await projectCommand(args, async () => ({
+    async request(path, body, sessionId) {
+      origin ??= await readProxyOrigin();
+      const response = await fetch(origin.origin + '/proxy/_cocell/project' + path, {
+        redirect: 'error', signal: AbortSignal.timeout(30_000),
+        headers: { accept: 'application/json', 'x-cocell-session-id': sessionId,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+        ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(`CoCell 请求失败 HTTP ${response.status}${result?.error ? `: ${result.error}` : ''}`);
+      return result;
+    },
+    async resolveDefaultProject(projects) {
+      if (projects.length !== 1) throw new Error('Sandbox 项目绑定不可用');
+      return projects[0].id;
+    },
+  }), { sandbox: true });
 }

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Project, Session } from '../../protocol/types.js';
-import type { CoordinatorProgress, ProjectCoordinatorState, ProjectMessage } from '../../protocol/project-coordinator.js';
+import type { CoordinatorActor, CoordinatorProgress, ProjectCoordinatorState, ProjectMessage } from '../../protocol/project-coordinator.js';
 import { HttpError } from '../../util/errors.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
+import { projectOverview } from './overview.js';
 
 /** All claims and state transitions use the project row lock. Remote turns run outside it. */
 export class ProjectCoordinator {
@@ -29,6 +30,15 @@ export class ProjectCoordinator {
     if (!project || project.removedAt) throw new HttpError(404, '项目不存在');
     return project.coordinator ?? this.empty();
   }
+  async overview(id: string) {
+    const project = await this.state.getProject(id);
+    if (!project || project.removedAt) throw new HttpError(404, '项目不存在');
+    return projectOverview(project, await this.state.listProjectSessions(id));
+  }
+  async requireSandboxSession(id: string, sessionId: string) {
+    const session = await this.session(id, sessionId);
+    if (session.settings.executionMode !== 'sandbox') throw new HttpError(400, '调用 Session 必须在项目 Sandbox 中执行');
+  }
   async assign(id: string, sessionId: string) {
     await this.session(id, sessionId, true);
     const project = await this.mutate(id, state => {
@@ -45,15 +55,17 @@ export class ProjectCoordinator {
     });
     return project.coordinator!.participants.find(item => item.sessionId === sessionId)!;
   }
-  async send(id: string, message: string, requestId: string, messageId: string) {
+  async send(id: string, message: string, requestId: string, messageId: string, sourceSessionId?: string) {
     const project = await this.mutate(id, state => {
       if (!state.coordinatorSessionId) throw new HttpError(409, '项目尚未指定协调者');
       const prior = state.messages.find(item => item.messageId === messageId || item.kind === 'message' && item.requestId === requestId);
       if (prior) {
-        if (prior.messageId !== messageId || prior.requestId !== requestId || prior.message !== message) throw new HttpError(409, '消息去重标识已用于其他内容');
+        if (prior.messageId !== messageId || prior.requestId !== requestId || prior.message !== message || prior.sourceSessionId !== sourceSessionId)
+          throw new HttpError(409, '消息去重标识已用于其他内容');
         return;
       }
-      state.messages.push({ messageId, requestId, message, kind: 'message', status: 'queued', createdAt: new Date().toISOString() });
+      state.messages.push({ messageId, requestId, message, kind: 'message', status: 'queued', createdAt: new Date().toISOString(),
+        ...(sourceSessionId ? { sourceSessionId } : {}) });
     });
     this.schedule(id);
     return project.coordinator!.messages.find(item => item.messageId === messageId)!;
@@ -61,24 +73,26 @@ export class ProjectCoordinator {
   async report(id: string, sessionId: string, generation: number, input: Pick<CoordinatorProgress, 'summary' | 'activity' | 'blockers' | 'requestId'>) {
     await this.session(id, sessionId, true);
     const project = await this.mutate(id, state => {
-      this.authorize(state, sessionId, generation);
+      this.requireCurrentCoordinator(state, { sessionId, generation });
       const progress: CoordinatorProgress = { ...input, sessionId, generation, reportedAt: new Date().toISOString() };
       state.latestProgress = progress;
       state.reports.push(progress);
     });
     return project.coordinator!.latestProgress!;
   }
-  private authorize(state: ProjectCoordinatorState, sessionId: string, generation: number) {
+  private requireCurrentCoordinator(state: ProjectCoordinatorState, { sessionId, generation }: CoordinatorActor) {
     if (state.coordinatorSessionId !== sessionId || state.generation !== generation) throw new HttpError(403, 'Session 不是当前代协调者');
   }
-  async handoff(id: string, targetSessionId: string, documentRef: string) {
+  async handoff(id: string, targetSessionId: string, documentRef: string, actor?: CoordinatorActor) {
     await this.session(id, targetSessionId, true);
-    const project = await this.mutate(id, state => {
+    const project = await this.mutate(id, (state, project) => {
+      if (actor) this.requireCurrentCoordinator(state, actor);
       if (!state.coordinatorSessionId || state.handoff || state.coordinatorSessionId === targetSessionId) throw new HttpError(409, '项目不能开始此交接');
       const handoffId = randomUUID();
       state.handoff = { handoffId, targetSessionId, documentRef, generation: state.generation };
+      const cli = project.executionMode === 'sandbox' ? 'co-cell' : 'cocell';
       state.messages.push({ messageId: randomUUID(), requestId: handoffId, kind: 'handoff', status: 'queued', createdAt: new Date().toISOString(),
-        message: `交接项目 ${id} 的协调职责。停止新派单和启动 worker，保持已有 worker 运行。请在 ${documentRef} 记录目标、进度、阻塞、待回复 requestId 和每个在途 worker 的 Session ID。完成后调用 complete，handoffId=${handoffId} generation=${state.generation}。` });
+        message: `交接项目 ${id} 的协调职责。停止新派单和启动 worker，保持已有 worker 运行。请在 ${documentRef} 记录目标、进度、阻塞、待回复 requestId 和每个在途 worker 的 Session ID。完成后运行 ${cli} project complete ${id} --session ${state.coordinatorSessionId} --generation ${state.generation} --handoff-id ${handoffId}。` });
     });
     this.schedule(id);
     return project.coordinator!.handoff!;
@@ -87,7 +101,7 @@ export class ProjectCoordinator {
     const pending = (await this.current(id)).handoff;
     if (pending?.handoffId === handoffId) await this.session(id, pending.targetSessionId, true);
     const project = await this.mutate(id, state => {
-      this.authorize(state, sessionId, generation);
+      this.requireCurrentCoordinator(state, { sessionId, generation });
       const handoff = state.handoff;
       if (!handoff || handoff.handoffId !== handoffId || handoff.generation !== generation) throw new HttpError(409, '交接标识或代际不匹配');
       if (state.messages.some(item => item.kind === 'handoff' && item.requestId === handoffId && item.status !== 'accepted')) throw new HttpError(409, '交接提示尚未确认投递');
@@ -106,10 +120,11 @@ export class ProjectCoordinator {
       reports: state.reports.filter(item => item.requestId === requestId) };
   }
   private schedule(id: string) { setImmediate(() => { void this.resume(id).catch(() => {}); }); }
-  async resume(id: string) {
+  async resume(id: string, actor?: CoordinatorActor) {
     while (true) {
       let claim: ProjectMessage | undefined;
-      await this.mutate(id, state => {
+      const project = await this.mutate(id, state => {
+        if (actor) this.requireCurrentCoordinator(state, actor);
         if (!state.coordinatorSessionId || state.messages.some(item => item.status === 'submitting')) return;
         // A takeover of unknown outcome cannot be bypassed by later resumes.
         if (state.messages.some(item => item.kind === 'takeover' && item.status === 'unknown')) return;
@@ -126,7 +141,11 @@ export class ProjectCoordinator {
         return this.current(id);
       }
       try {
-        const turnId = await this.startTurn(selected.sessionId!, selected.message, [], selected.messageId);
+        const context = `CoCell 项目 ${id}，当前协调者 Session ${selected.sessionId}，代际 ${selected.generation}，requestId ${selected.requestId}。在 Sandbox 中用 co-cell project <命令> ${id} --session ${selected.sessionId}，协调操作带 --generation ${selected.generation}，汇报时带上对应的 --request-id。需要已有 worker 加入时，在给它的 Join prompt 中提供它自己的 CoCell Session ID，沿用原会话。\n\n`;
+        // Preserve the full original message if adding instructions would exceed the ACP input limit.
+        const prompt = project.executionMode === 'sandbox' && context.length + selected.message.length <= 200_000
+          ? context + selected.message : selected.message;
+        const turnId = await this.startTurn(selected.sessionId!, prompt, [], selected.messageId);
         await this.mutate(id, state => { const item = state.messages.find(value => value.messageId === selected.messageId); if (item?.status === 'submitting') { item.status = 'accepted'; item.turnId = turnId; } });
       } catch {
         await this.mutate(id, state => { const item = state.messages.find(value => value.messageId === selected.messageId); if (item?.status === 'submitting') { item.status = 'unknown'; item.error = '投递结果未知，不会自动重放；请检查会话'; } });

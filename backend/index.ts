@@ -11,6 +11,7 @@ import { readSystemRequirementInfo } from './projects/requirements.js';
 import { SystemTools } from './execution/system-tools.js';
 import { createBoxSource } from './resource-proxy/box-source.js';
 import { createResourceProxy } from './resource-proxy/proxy.js';
+import { sandboxProjectHandler } from './projects/coordination-routes.js';
 import { ModelService } from './models/service.js';
 import { AgentModels } from './models/agent-models.js';
 import { AgentHarnessCredentials } from './shared-files/agent-harnesses.js';
@@ -112,7 +113,6 @@ const skills = new SkillCatalog(sharedDataRoot, { coordinator, builtin: new Harn
 const skillImports = new SkillImports(sharedDataRoot, skills, { coordinator, oss: skillImportOssConfig() });
 const webState = createWebStateStore(mysqlUrl);
 const apiResources = webState.apiResources(secretCrypto);
-const resourceProxy = createResourceProxy(apiResources, createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE));
 for(const name of ['CELLBOX_API_URL','CELLBOX_PROFILE','COCELL_ACCESS_TOKEN'])if(!process.env[name])throw new Error(name+' is required for Cellbox Kubernetes mode');
 if(process.env.COCELL_ACCESS_TOKEN!.length<32)throw new Error('COCELL_ACCESS_TOKEN must contain at least 32 bytes');
 const cellboxProvider=new CellboxSandboxProvider({baseUrl:process.env.CELLBOX_API_URL!,clientId:process.env.CELLBOX_CLIENT_ID,profileId:process.env.CELLBOX_PROFILE!,kind:'k8s-resumable',workspace:'/home/agent/workspace',templateId:process.env.CELLBOX_TEMPLATE_ID,revisionId:process.env.CELLBOX_REVISION_ID});
@@ -338,6 +338,9 @@ const nativeRelay = createNativeRelay({ publicUrl, token: process.env.COCELL_ACC
   onError: error => { void runtimeLog.write({ event: 'app_server.observer_or_transport_failed', error }); },
 });
 closeNativeSandboxConnections = nativeRelay.closeSandbox;
+const resourceProxy = createResourceProxy(apiResources,
+  createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE),
+  sandboxProjectHandler(manager.projectCoordinator));
 const server = createServer((request, response) => {
   void (async () => {
     if (previewProxy && await previewProxy.handle(request, response)) return;

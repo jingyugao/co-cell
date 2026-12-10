@@ -21,6 +21,7 @@ export interface ProjectMessage {
   status: 'queued' | 'submitting' | 'accepted' | 'unknown';
   createdAt: string;
   sessionId?: string;
+  sourceSessionId?: string;
   generation?: number;
   turnId?: string;
   error?: string;
@@ -33,4 +34,8 @@ export interface ProjectCoordinatorState {
   reports: CoordinatorProgress[];
   messages: ProjectMessage[];
   participants: Array<{ sessionId: string; joinedAt: string; inboxStart: string }>;
+}
+export interface CoordinatorActor {
+  sessionId: string;
+  generation: number;
 }

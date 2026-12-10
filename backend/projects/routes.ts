@@ -1,5 +1,6 @@
 import type { AgentProfiles } from '../shared-files/agent-profiles.js';
-import { randomUUID } from 'node:crypto';
+import { projectCoordinationRoutes } from './coordination-routes.js';
+import { projectOverview } from './overview.js';
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import type { ImageCatalog } from '../images/service.js';
 import type { Context, Hono } from 'hono';
@@ -164,53 +165,11 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
       throw new HttpError(404, '一个或多个项目不存在');
     const overview: import('../../protocol/project-overview.js').ProjectOverview[] = projects
       .filter(project => !selected || selected.has(project.id))
-      .map(project => ({ id: project.id, name: project.name, status: project.status ?? 'active',
-        workingDirectory: project.workingDirectory, runtimeType: project.runtimeType,
-        ...(project.coordinator?.coordinatorSessionId ? { coordinatorSessionId: project.coordinator.coordinatorSessionId, generation: project.coordinator.generation } : {}),
-        ...(project.coordinator?.handoff ? { handoff: project.coordinator.handoff } : {}),
-        ...(project.coordinator?.latestProgress ? { latestProgress: project.coordinator.latestProgress } : {}),
-        sessions: sessions.filter(session => session.projectId === project.id).map(session => ({
-          id: session.id, title: session.title, agentKind: session.agentKind ?? 'codex',
-          status: session.status, archivedAt: session.archivedAt,
-        })) }));
+      .map(project => projectOverview(project, sessions));
     c.header('Cache-Control', 'no-store');
     return c.json(overview);
   });
-  const sessionId = z.string().uuid();
-  const generation = z.number().int().positive();
-  app.post('/api/projects/:id/coordinator', async c => {
-    const input = z.strictObject({ sessionId }).parse(await c.req.json());
-    const state = await manager.projectCoordinator.assign(c.req.param('id'), input.sessionId);
-    return c.json({ coordinatorSessionId: state.coordinatorSessionId, generation: state.generation });
-  });
-  app.post('/api/projects/:id/join', async c => {
-    const input = z.strictObject({ sessionId }).parse(await c.req.json());
-    return c.json(await manager.projectCoordinator.join(c.req.param('id'), input.sessionId));
-  });
-  app.post('/api/projects/:id/messages', async c => {
-    const input = z.strictObject({ message: z.string().trim().min(1).max(200_000), requestId: z.string().uuid().optional(), messageId: z.string().uuid().optional() }).parse(await c.req.json());
-    const requestId = input.requestId ?? input.messageId ?? randomUUID();
-    return c.json(await manager.projectCoordinator.send(c.req.param('id'), input.message, requestId, input.messageId ?? requestId), 202);
-  });
-  app.get('/api/projects/:id/messages/:requestId', async c => c.json(await manager.projectCoordinator.result(c.req.param('id'), c.req.param('requestId'))));
-  app.post('/api/projects/:id/report', async c => {
-    const input = z.strictObject({ sessionId, generation, summary: z.string().trim().min(1).max(20000), activity: z.string().trim().min(1).max(2000), blockers: z.array(z.string().max(2000)).max(50), requestId: z.string().uuid().optional() }).parse(await c.req.json());
-    const { sessionId: caller, generation: version, ...report } = input;
-    return c.json(await manager.projectCoordinator.report(c.req.param('id'), caller, version, report));
-  });
-  app.post('/api/projects/:id/handoff', async c => {
-    const input = z.strictObject({ targetSessionId: sessionId, documentRef: z.string().trim().min(1).max(4096) }).parse(await c.req.json());
-    return c.json(await manager.projectCoordinator.handoff(c.req.param('id'), input.targetSessionId, input.documentRef));
-  });
-  app.post('/api/projects/:id/handoff/complete', async c => {
-    const input = z.strictObject({ sessionId, generation, handoffId: z.string().uuid() }).parse(await c.req.json());
-    const state = await manager.projectCoordinator.complete(c.req.param('id'), input.sessionId, input.generation, input.handoffId);
-    return c.json({ coordinatorSessionId: state.coordinatorSessionId, generation: state.generation });
-  });
-  app.post('/api/projects/:id/coordinator/resume', async c => {
-    const state = await manager.projectCoordinator.resume(c.req.param('id'));
-    return c.json({ coordinatorSessionId: state.coordinatorSessionId, generation: state.generation });
-  });
+  app.route('/', projectCoordinationRoutes(manager.projectCoordinator));
   const createSchema = projectSchema.extend({ ...cellboxProjectRegistration.shape,
     imageId: z.string().min(1).max(4096).optional(), imageVersionId: z.string().min(1).max(200).optional(), name: z.string().trim().max(100).optional(), type: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional() })
     .refine(input => Boolean(input.name || input.requirementUrl), '请输入项目名称或绑定飞书需求')

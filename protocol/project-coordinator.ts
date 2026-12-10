@@ -24,6 +24,7 @@ export interface ProjectMessage {
   sourceSessionId?: string;
   generation?: number;
   turnId?: string;
+  takeoverReady?: true;
   error?: string;
 }
 export interface ProjectCoordinatorState {

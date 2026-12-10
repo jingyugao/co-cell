@@ -22,8 +22,8 @@ import { sandboxProjectHandler } from './coordination-routes.js';
 import { ProjectCoordinator } from './coordinator.js';
 import { installProjectsRoutes } from './routes.js';
 
-const until = async (check: () => Promise<boolean>) => {
-  for (let i = 0; i < 100; i++) { if (await check()) return; await delay(5); }
+const until = async (check: () => Promise<boolean>, attempts = 100) => {
+  for (let i = 0; i < attempts; i++) { if (await check()) return; await delay(5); }
   assert.fail('condition timed out');
 };
 
@@ -49,6 +49,8 @@ test('Sandbox CLI coordinates through the shared Box without changing the old ch
   });
   for (const id of [old, next, foreign]) await store.saveSession(session(id));
   const submissions: Array<{ sessionId: string; prompt: string }> = [];
+  let takeover: Turn | undefined;
+  let observedTakeover = false;
   const runtime = {
     async close() {},
     async querySandbox(value) { return { ...value, status: 'ready' }; },
@@ -62,7 +64,16 @@ test('Sandbox CLI coordinates through the shared Box without changing the old ch
     override async submit(boxId: string, session: Session, _model: unknown, requestId: string, prompt: string) {
       assert.equal(boxId, box.id);
       submissions.push({ sessionId: session.id, prompt });
+      if (prompt.includes('先读取 handoff.md')) takeover = { id: requestId, prompt, images: [], status: 'running', items: [], startedAt: now };
+      else if (prompt.endsWith('queued work')) assert.equal(takeover?.status, 'completed');
       return requestId;
+    }
+    override async snapshot(boxId: string, sessionId: string) {
+      assert.equal(boxId, box.id);
+      assert.equal(sessionId, next);
+      assert(takeover);
+      observedTakeover = true;
+      return { snapshot: { threadId: next, turns: [takeover] } };
     }
   }
   manager.setModelService({ async claudeSelection() { return {}; } } as unknown as ModelService);
@@ -145,7 +156,11 @@ syncBuiltinESMExports();`);
   assert.ok(submissions[1].prompt.includes(`--session ${old} --generation 1 --handoff-id ${handoff.handoffId}`));
   const complete = ['complete', '--generation', '1', '--handoff-id', handoff.handoffId];
   assert.deepEqual(await as(old, ...complete), { coordinatorSessionId: next, generation: 2 });
-  await until(async () => (await manager.projectCoordinator.result(projectId, queued.requestId)).messages[0].status === 'accepted');
+  await until(async () => observedTakeover);
+  assert.equal((await as(worker, 'result', '--request-id', queued.requestId)).messages[0].status, 'queued');
+  assert(takeover);
+  takeover.status = 'completed';
+  await until(async () => (await manager.projectCoordinator.result(projectId, queued.requestId)).messages[0].status === 'accepted', 400);
   assert.deepEqual(submissions.slice(2).map(call => call.sessionId), [next, next]);
   assert.ok(submissions[2].prompt.includes('沿用原 worker') && submissions[2].prompt.includes(`--session ${next}`));
   assert.ok(submissions[3].prompt.endsWith('queued work'));

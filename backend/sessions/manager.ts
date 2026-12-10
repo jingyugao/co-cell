@@ -147,7 +147,7 @@ export class SessionManager {
     this.projectCoordinator = new ProjectCoordinator(state, (id, prompt, images, requestId) => this.startTurn(id, prompt, images, requestId), async id => {
       const project = await this.state.getProject(id);
       if (project && !project.workspaceId && project.executionMode === 'sandbox') await this.ensureProjectAwake(id);
-    });
+    }, (sessionId, turnId) => this.waitForProjectTakeover(sessionId, turnId));
     if (sandbox) {
       this.sandboxOperations = new ProjectSandboxOperations({
         projects: this.projects, runtime: sandbox,
@@ -1411,6 +1411,23 @@ export class SessionManager {
       return { ...sessionMetadata(session), historyNextCursor: null,
         historyError: '历史消息暂时无法从 Codex 加载，请确认项目 Sandbox 可用后刷新重试。' };
     }
+  }
+
+  private async waitForProjectTakeover(id: string, turnId: string): Promise<boolean> {
+    const signal = AbortSignal.timeout(120_000);
+    while (!this.closing && !signal.aborted) {
+      const metadata = await abortable(this.readMetadata(id), signal).catch(() => undefined);
+      if (!metadata) return false;
+      const read = this.registeredHostSession(metadata)
+        ? this.readRegisteredHostSession(metadata, undefined, signal)
+        : this.readClaudeSession(metadata, undefined, signal);
+      const session = await abortable(read, signal).catch(() => undefined);
+      const status = session?.turns.find(turn => turn.id === turnId)?.status;
+      if (status === 'completed') return true;
+      if (status === 'failed' || status === 'cancelled') return false;
+      await delay(1000, undefined, { signal }).catch(() => {});
+    }
+    return false;
   }
 
   async read(id: string, signal?: AbortSignal): Promise<Session> {

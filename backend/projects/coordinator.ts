@@ -8,7 +8,8 @@ import { projectOverview } from './overview.js';
 /** All claims and state transitions use the project row lock. Remote turns run outside it. */
 export class ProjectCoordinator {
   constructor(private state: WebStateStore, private startTurn: (id: string, prompt: string, images: string[], requestId: string) => Promise<string>,
-    private prepare?: (projectId: string) => Promise<void>) {}
+    private prepare?: (projectId: string) => Promise<void>,
+    private waitForTakeover?: (sessionId: string, turnId: string) => Promise<boolean>) {}
   private empty(): ProjectCoordinatorState { return { generation: 0, reports: [], messages: [], participants: [] }; }
   private async mutate(id: string, fn: (state: ProjectCoordinatorState, project: Project) => void) {
     return this.state.mutateProject(id, project => {
@@ -119,10 +120,11 @@ export class ProjectCoordinator {
     return { requestId, messages: state.messages.filter(item => item.requestId === requestId).map(item => item.status === 'submitting' ? { ...item, status: 'unknown' as const } : item),
       reports: state.reports.filter(item => item.requestId === requestId) };
   }
-  private schedule(id: string) { setImmediate(() => { void this.resume(id).catch(() => {}); }); }
-  async resume(id: string, actor?: CoordinatorActor) {
+  private schedule(id: string) { setImmediate(() => { void this.deliver(id, undefined, true).catch(() => {}); }); }
+  async resume(id: string, actor?: CoordinatorActor) { return this.deliver(id, actor, false); }
+  private async deliver(id: string, actor: CoordinatorActor | undefined, background: boolean) {
     while (true) {
-      let claim: ProjectMessage | undefined;
+      const delivery: { claim?: ProjectMessage; takeover?: ProjectMessage } = {};
       const project = await this.mutate(id, state => {
         if (actor) this.requireCurrentCoordinator(state, actor);
         if (!state.coordinatorSessionId || state.messages.some(item => item.status === 'submitting')) return;
@@ -130,11 +132,30 @@ export class ProjectCoordinator {
         if (state.messages.some(item => item.kind === 'takeover' && item.status === 'unknown')) return;
         const item = state.messages.find(candidate => candidate.status === 'queued' && (!state.handoff || candidate.kind === 'handoff'));
         if (!item) return;
+        // ACP accepts a new turn before its worker can handle any further input.
+        if (item.kind === 'message' && this.waitForTakeover) {
+          delivery.takeover = state.messages.find(candidate => candidate.kind === 'takeover' && candidate.generation === state.generation
+            && candidate.status === 'accepted' && !candidate.takeoverReady);
+          if (delivery.takeover) return;
+        }
         item.status = 'submitting'; item.sessionId = state.coordinatorSessionId; item.generation = state.generation;
-        claim = structuredClone(item);
+        delivery.claim = structuredClone(item);
       });
+      const { takeover, claim } = delivery;
+      if (takeover) {
+        if (!background) {
+          this.schedule(id);
+          return this.current(id);
+        }
+        if (!takeover.sessionId || !takeover.turnId || !await this.waitForTakeover?.(takeover.sessionId, takeover.turnId)) return this.current(id);
+        await this.mutate(id, state => {
+          const item = state.messages.find(value => value.messageId === takeover.messageId);
+          if (item?.status === 'accepted') item.takeoverReady = true;
+        });
+        continue;
+      }
       if (!claim) return this.current(id);
-      const selected: ProjectMessage = claim;
+      const selected = claim;
       try { await this.prepare?.(id); }
       catch {
         await this.mutate(id, state => { const item = state.messages.find(value => value.messageId === selected.messageId); if (item?.status === 'submitting') { item.status = 'queued'; item.error = '环境尚未就绪；未提交消息，可稍后调用 resume'; delete item.sessionId; delete item.generation; } });

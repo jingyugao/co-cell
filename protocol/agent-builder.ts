@@ -16,7 +16,7 @@ export type AgentBuild = {
   id: string;
   draftId: string;
   draftVersion?: string;
-  status: 'queued' | 'running' | 'failed' | 'succeeded';
+  status: 'queued' | 'running' | 'failed' | 'succeeded' | 'cancelled';
   logs: string[];
   createdAt: string;
   error?: string;
@@ -36,7 +36,10 @@ export type AgentBuilderOptions = {
   fileDrafts: boolean;
   draftStorageConfigured: boolean;
   moduleImports?: boolean;
+  dockerBuilds?: boolean;
 };
+
+export type AgentDockerBuild = { mode: 'docker'; base: string; secrets?: string[] };
 
 export type AgentModuleAssembly = {
   modules: { alias: string; name: string; version: string; source: string; digest: string }[];
@@ -51,6 +54,7 @@ export type AgentReleaseManifest = Pick<AgentDraftInput, 'name' | 'description' 
   harnessRevision: string;
   runtimeDigest: string;
   draftDigest?: string;
+  builder?: 'docker';
   pins: NonNullable<AgentBuild['release']>['pins'];
   assembly?: AgentModuleAssembly;
 };

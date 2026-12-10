@@ -4,7 +4,7 @@ import { HttpError } from '../util/errors.js';
 import { AgentProfiles } from './shared-files/agent-profiles.js';
 import { AgentBuilder } from './agent-builder/service.js';
 import { AgentRuntime } from './shared-files/agent-runtime.js';
-import { agentOssPublisher } from './shared-files/agent-oss.js';
+import { agentOssPublisher, agentReleaseOssPublisher } from './shared-files/agent-oss.js';
 import { agentDraftObjects } from './agent-builder/drafts.js';
 import { ClaudeBoxClient } from './execution/claude-box.js';
 import { createPreviewProxy } from './projects/preview-proxy.js';
@@ -135,9 +135,10 @@ else await publish();
 const agentCredentials = new AgentHarnessCredentials(secretCrypto);
 if (process.env.COCELL_AGENT_BUILD_SPOOL && !process.env.COCELL_AGENT_RELEASE_RECORDS)
   throw new Error('Agent Builder requires the read-only Publisher records mount');
-const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills, process.env.COCELL_AGENT_RELEASE_RECORDS);
-await agents.init();
 const agentOss = skillImportOssConfig();
+const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills,
+  process.env.COCELL_AGENT_RELEASE_RECORDS, agentReleaseOssPublisher(agentOss));
+await agents.init();
 const agentBuilder = new AgentBuilder(agents, {
   catalog: skills, oss: agentOss && { ...agentOss, prefix: process.env.COCELL_AGENT_BUILD_OSS_PREFIX },
   gitlabOrigin: process.env.COCELL_AGENT_BUILD_GITLAB_ORIGIN,

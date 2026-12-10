@@ -32,4 +32,5 @@ export function installAgentBuilderRoutes(app: Hono, builder: AgentBuilder) {
   });
   app.get(root + '/drafts/:id/builds', async c => c.json(await builder.builds(z.uuid().parse(c.req.param('id')))));
   app.get(root + '/builds/:id', async c => c.json(await builder.getBuild(z.uuid().parse(c.req.param('id')))));
+  app.post(root + '/builds/:id/cancel', async c => c.json(await builder.cancelBuild(z.uuid().parse(c.req.param('id')))));
 }

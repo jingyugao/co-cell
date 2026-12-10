@@ -107,6 +107,17 @@ test('build deadline and durable publication recovery', async t => {
     return { job, dir, status, request, old };
   };
   const restarted = new AgentBuilder(profiles, options, spool, undefined, objects);
+  await t.test('cancelled work cannot be resurrected before or after writing a request', async () => {
+    for (const prepared of [false, true]) {
+      const job = await builder.build(draft.id, draft.version);
+      if (prepared) await builder.reconcile();
+      const cancelled = await builder.cancelBuild(job.id);
+      assert.equal(cancelled.status, 'cancelled');
+      await restarted.reconcile();
+      assert.deepEqual(await restarted.build(draft.id, draft.version, job.id), cancelled);
+      await assert.rejects(stat(join(spool, job.id)), { code: 'ENOENT' });
+    }
+  });
   await t.test('fresh progress does not extend the input deadline or change a retried result', async () => {
     const expired = await submit();
     await builder.reconcile();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
@@ -48,9 +48,15 @@ export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, cr
     assert.equal(await runtime.install(handle as unknown as SandboxHandle, 'project', AbortSignal.timeout(30_000)), profile.revision);
     assert.deepEqual(written, ['models.json']);
     assert.equal(await readFile(join(home, 'workspace/.cocell/codex/config.toml'), 'utf8'), configs.codexConfig);
+    const assets = join(shared, 'harness/versions', harnessRevision, 'assets');
+    const hasNative = await stat(join(assets, 'native')).then(info => info.isDirectory(), () => false);
     for (const name of ['sol', 'terra']) {
-      const source = join(shared, 'harness/versions', harnessRevision, 'assets/native/codex', name + '.config.toml');
-      assert.equal(await readFile(join(home, 'workspace/.cocell/codex', name + '.config.toml'), 'utf8'), await readFile(source, 'utf8'));
+      const filename = name + '.config.toml';
+      const source = await readFile(join(assets, hasNative ? 'native' : 'draft', 'codex', filename), 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return readFile(join(assets, 'codex-profiles', filename), 'utf8');
+      });
+      assert.equal(await readFile(join(home, 'workspace/.cocell/codex', filename), 'utf8'), source);
     }
     assert.equal(await readFile(join(home, 'workspace/.cocell/claude/settings.json'), 'utf8'), configs.claudeSettings);
     const rulesPath = '/home/agent/workspace/.cocell/codex/AGENTS.md';

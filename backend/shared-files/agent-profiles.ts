@@ -14,6 +14,7 @@ import { HttpError } from '../../util/errors.js';
 import { anthropicBaseUrl } from '../models/service.js';
 import { requireHarnessRelease } from './harness.js';
 import type { AgentReleaseManifest } from '../../protocol/agent-builder.js';
+import type { AgentReleasePublisher } from './agent-oss.js';
 
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
 const exists = async (path: string) =>
@@ -79,9 +80,11 @@ export class AgentProfiles {
     private credentials?: AgentHarnessCredentials,
     private skills?: Pick<SkillCatalog, 'get' | 'snapshot' | 'registerPackage'>,
     private records?: string,
+    private publishReleaseObjects?: AgentReleasePublisher,
   ) {
     this.root = join(shared, 'agents');
   }
+  get releaseOssConfigured() { return Boolean(this.records && this.publishReleaseObjects); }
   lock<T>(key: string, action: () => Promise<T>): Promise<T> {
     return this.coordinator.run('agents:' + key, action);
   }
@@ -94,7 +97,7 @@ export class AgentProfiles {
     return join(this.root, 'profiles', id + '.json');
   }
   private async readRecord(id: string): Promise<AgentRecord> {
-    const sealed = await this.sealedRecord(id);
+    const sealed = await this.availableRelease(id);
     if (sealed) {
       const { name, description, harnessRevision } = sealed.manifest;
       return { id, name, description, revision: sealed.revision, release: { digest: 'sha256:' + sealed.revision, harnessRevision },
@@ -131,12 +134,18 @@ export class AgentProfiles {
       throw new Error('受保护的 Agent Release 与内容 ID 不符');
     return { bytes, revision, manifest };
   }
+  private releaseReceipt(revision: string) { return join(this.root, 'published-releases', revision); }
+  private async availableRelease(id: string) {
+    const sealed = await this.sealedRecord(id);
+    if (sealed?.manifest.builder === 'docker' && !await exists(this.releaseReceipt(sealed.revision))) return;
+    return sealed;
+  }
   async hasSealedRelease(revision?: string) {
     if (!this.records) return false;
     return Boolean(revision && (await this.sealedRecord(releaseId(revision)))?.revision === revision);
   }
   async releaseManifest(id: string) {
-    const sealed = await this.sealedRecord(id);
+    const sealed = await this.availableRelease(id);
     if (sealed) return sealed.bytes;
     const { release, revision } = await this.readRecord(id);
     if (!release) throw new HttpError(404, '此 Agent 没有构建 Release');
@@ -169,7 +178,19 @@ export class AgentProfiles {
     const revision = digest(JSON.stringify(manifest));
     // Keep project storage compatible with the existing CHAR(36) Agent identifier.
     const id = releaseId(revision);
-    if (!await this.hasSealedRelease(revision)) throw new HttpError(409, '发布者未确认固定的 Agent Release');
+    const sealed = await this.sealedRecord(id);
+    if (sealed?.revision !== revision) throw new HttpError(409, '发布者未确认固定的 Agent Release');
+    if (contents.builder === 'docker') {
+      if (!this.releaseOssConfigured) throw new HttpError(503, 'Agent Release OSS 尚未配置');
+      const receipt = this.releaseReceipt(revision);
+      if (!await exists(receipt)) {
+        await this.publishReleaseObjects!({ revision, manifest: sealed.bytes, harnessRevision,
+          bundle: join(this.records!, '.bundles', harnessRevision + '.tar.gz') });
+        await writeFile(receipt, '', { flag: 'wx', mode: 0o600 }).catch(error => {
+          if (error.code !== 'EEXIST') throw error;
+        });
+      }
+    }
     return this.get(id);
   }
   private skillCatalog() {
@@ -206,7 +227,7 @@ export class AgentProfiles {
   }
   async runtime(revision: string): Promise<StoredAgentHarnesses | undefined> {
     if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error('Invalid Agent revision');
-    const sealed = await this.sealedRecord(releaseId(revision));
+    const sealed = await this.availableRelease(releaseId(revision));
     if (sealed) {
       const bytes = await readFile(join(this.records!, releaseId(revision), 'runtime.json'));
       if (sealed.revision !== revision || digest(bytes) !== sealed.manifest.runtimeDigest) throw new Error('Agent Release 运行配置摘要不符');
@@ -262,7 +283,10 @@ export class AgentProfiles {
   private async profileIds() {
     const names = await readdir(join(this.root, 'profiles'));
     const ids = names.filter(name => name.endsWith('.json') && validId.test(name.slice(0, -5))).map(name => name.slice(0, -5));
-    if (this.records) ids.push(...(await readdir(this.records)).filter(id => validId.test(id)));
+    if (this.records) {
+      const releases = (await readdir(this.records)).filter(id => validId.test(id));
+      for (const id of releases) if (await this.availableRelease(id)) ids.push(id);
+    }
     return [...new Set(ids)].sort();
   }
   async list(): Promise<AgentProfile[]> {
@@ -281,6 +305,7 @@ export class AgentProfiles {
   async init() {
     await mkdir(join(this.root, 'profiles'), { recursive: true });
     await mkdir(join(this.root, 'versions'), { recursive: true });
+    await mkdir(join(this.root, 'published-releases'), { recursive: true, mode: 0o700 });
     await this.lock('default', async () => {
       if (await exists(this.record('default'))) return;
       const revision = (await readFile(join(this.shared, 'harness/current'), 'utf8').catch(error => {

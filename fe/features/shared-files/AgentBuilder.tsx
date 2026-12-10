@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { parse as parseYaml } from 'yaml';
 import type { AgentBuild, AgentBuildDraft, AgentBuilderOptions, AgentDraftSummary } from '../../../protocol/agent-builder';
 import type { AgentProfile } from '../../../protocol/agent-profile-types';
 import { parseAgentfile } from '../../../util/agentfile';
@@ -41,9 +42,12 @@ function TreeEntries({ nodes, selected, disabled, onSelect }: {
 }
 
 function initialFiles(options?: AgentBuilderOptions) {
+  const base = options?.bases[0]?.name;
+  const docker = base && options?.dockerBuilds;
   return {
-    Agentfile: options?.bases[0] ? `FROM ${options.bases[0].name}\n` : '# FROM <Harness>\n',
-    'agent.yaml': 'name: 我的 Agent\ndescription: ""\nmodels: {}\n# 通过 models.codex 和 models.claude-code 选择可用模型\nmultiAgent: false\n',
+    Agentfile: docker ? 'FROM scratch AS release\nCOPY AGENTS.md /AGENTS.md\n' : base ? `FROM ${base}\n` : '# FROM <Harness>\n',
+    'agent.yaml': 'name: 我的 Agent\ndescription: ""\nmodels: {}\n# 通过 models.codex 和 models.claude-code 选择可用模型\nmultiAgent: false\n' +
+      (docker ? `build:\n  mode: docker\n  base: ${JSON.stringify(base)}\n` : ''),
     'AGENTS.md': '',
     'codex/sol.config.toml': solProfile,
     'codex/terra.config.toml': terraProfile,
@@ -217,7 +221,13 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
   }
   let agentfileError = '';
   if (draft) {
-    try { parseAgentfile(files.Agentfile ?? ''); }
+    try {
+      const docker = parseYaml(files['agent.yaml'] ?? '', { maxAliasCount: 0 })?.build?.mode === 'docker';
+      if (docker) {
+        if (!options?.dockerBuilds) throw new Error('Docker 构建 Worker 或 Release OSS 尚未配置');
+        if (!files.Agentfile?.trim()) throw new Error('Docker 构建需要 Draft 根目录的 Agentfile');
+      } else parseAgentfile(files.Agentfile ?? '');
+    }
     catch (reason) { agentfileError = errorMessage(reason); }
   }
   const canSave = !busy && options?.draftStorageConfigured === true;
@@ -288,6 +298,12 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
           <button type="button" className="secondary-button" disabled={busy} onClick={() => void run(async () => {
             setOptions(await api<AgentBuilderOptions>(root + '/options', { signal: AbortSignal.timeout(20_000) }));
           })}>刷新构建服务状态</button>
+          {active && <button type="button" className="secondary-button" disabled={busy} onClick={() => void run(async () => {
+            const next = await api<AgentBuild>(`${root}/builds/${active.id}/cancel`, {
+              method: 'POST', signal: AbortSignal.timeout(20_000),
+            });
+            setBuilds(previous => previous.map(item => item.id === next.id ? next : item));
+          })}>取消构建</button>}
           <button type="button" className="primary-button" disabled={busy || dirty || !draft || Boolean(active) ||
             !options?.configured || !options.fileDrafts || Boolean(agentfileError)} onClick={build}>构建并验证</button>
         </div>
@@ -297,14 +313,14 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
       {options && <details>
         <summary>可用 Harness、模型与 Marketplace</summary>
         <ul className="agent-options">
-          {options.bases.map(base => <li key={base.name}><code>FROM {base.name}</code> · <code>{base.digest}</code></li>)}
+          {options.bases.map(base => <li key={base.name}><code>{base.name}</code> · <code>{base.digest}</code></li>)}
           {Object.entries(options.models).map(([kind, models]) => <li key={kind}>{kind} · {models.join('、')}</li>)}
           {options.marketplaces.length > 0 && <li>Marketplace · {options.marketplaces.join('、')}</li>}
         </ul>
       </details>}
       {builds.map(item => <article key={item.id}>
         <div className="agent-section-heading"><strong>{new Date(item.createdAt).toLocaleString()}</strong>
-          <span>{({ queued: '排队中', running: '构建中', failed: '失败', succeeded: '已完成' } as const)[item.status]}</span></div>
+          <span>{({ queued: '排队中', running: '构建中', failed: '失败', succeeded: '已完成', cancelled: '已取消' } as const)[item.status]}</span></div>
         {item.error && <p role="alert">{item.error}</p>}
         <pre aria-label="构建日志">{item.logs.join('\n') || '等待日志…'}</pre>
         {item.release && <a href={`/api/agents/${item.release.id}/release`} target="_blank" rel="noreferrer">Release {item.release.digest}</a>}

@@ -5,9 +5,12 @@ import type { RemoteArchiveRef } from '../../protocol/remote-archive-types.js';
 const hmac = (key: string | Buffer, value: string) => createHmac('sha256', key).update(value).digest();
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
-export function signedOssRequest(method:'GET'|'PUT'|'DELETE', bucket:string, objectKey:string, region:string, endpoint:string, accessKey:string, secretKey:string, body?:Buffer,
+type OssFileBody = { stream: ReadableStream<Uint8Array>; sha256: string; size: number };
+
+export function signedOssRequest(method:'GET'|'PUT'|'DELETE', bucket:string, objectKey:string, region:string, endpoint:string, accessKey:string, secretKey:string, body?:Buffer | OssFileBody,
   signal = AbortSignal.timeout(method === 'GET' ? 300_000 : 30_000)) {
-  const payloadHash = body ? createHash('sha256').update(body).digest('hex') : 'UNSIGNED-PAYLOAD';
+  const file = body && !Buffer.isBuffer(body) ? body : undefined;
+  const payloadHash = file?.sha256 ?? (Buffer.isBuffer(body) ? createHash('sha256').update(body).digest('hex') : 'UNSIGNED-PAYLOAD');
   const origin = new URL(endpoint);
   if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash)
     throw new Error('OSS endpoint is invalid');
@@ -21,8 +24,10 @@ export function signedOssRequest(method:'GET'|'PUT'|'DELETE', bucket:string, obj
   const canonical = [method, uri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
   const signingKey = hmac(hmac(hmac(hmac(`AWS4${secretKey}`, date), region), 's3'), 'aws4_request');
   const signature = createHmac('sha256', signingKey).update(['AWS4-HMAC-SHA256', now, scope, sha256(canonical)].join('\n')).digest('hex');
-  return fetch(new URL(uri, origin), { method, ...(body ? { body: Uint8Array.from(body) } : {}), headers: {
-    ...headers, authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  const payload = file ? { body: file.stream, duplex: 'half' as const } : Buffer.isBuffer(body) ? { body: Uint8Array.from(body) } : {};
+  return fetch(new URL(uri, origin), { method, ...payload, headers: {
+    ...headers, ...(file ? { 'content-length': String(file.size) } : {}),
+    authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
   }, redirect: 'error', signal });
 }
 

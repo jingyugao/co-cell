@@ -51,13 +51,15 @@ def trusted_path(path, include_file=False):
 SCRIPT_DIR = Path(__file__).absolute().parent
 if __name__ == '__main__' and in_initial_root_namespace():
     trusted_path(os.path.realpath(sys.executable), include_file=True)
-    for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'agent_modules.py', 'harness_release.py', 'claude_plugins.py'):
+    for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'agent_docker_build.py', 'agent_modules.py',
+                     'harness_release.py', 'claude_plugins.py'):
         trusted_path(SCRIPT_DIR / filename, include_file=True)
 sys.path.append(str(SCRIPT_DIR))
 
 import harness_release as release
 from claude_plugins import open_directory, plugin_tree
 from agent_modules import assemble_modules, module_metadata, verify_inputs, verify_platform
+import agent_docker_build as docker_build
 
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 SHA = re.compile(r'(?:sha256:)?[0-9a-f]{64}\Z')
@@ -218,7 +220,8 @@ def base_digest(entry):
 def heartbeat(spool_fd, config):
     bases = [{'name': name, 'digest': base_digest(value)} for name, value in config['bases'].items()]
     write_atomic(spool_fd, 'worker.json', {'bases': bases, 'marketplaces': list(config.get('marketplaces', {})), 'fileDrafts': True,
-        'moduleImports': True,
+        'moduleImports': True, 'dockerBuilds': 'docker' in config and 'records' in config and
+        docker_build.socket_available(config['docker']),
         'seenAt': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')})
 
 
@@ -414,7 +417,7 @@ def require_protected_storage(shared):
             raise ValueError('shared release directories must be root-owned and protected')
 
 
-def frozen_draft(root, request, builtin_skills):
+def frozen_draft(root, request, builtin_skills, context=None):
     if 'draftFiles' not in request and 'draftDigest' not in request:
         return  # Jobs submitted before file drafts.
     files, digest = request.get('draftFiles'), request.get('draftDigest')
@@ -426,7 +429,7 @@ def frozen_draft(root, request, builtin_skills):
     assets = root / 'assets'
     if (assets / 'skills').is_dir() and any(path.name.lower() in builtin_skills for path in (assets / 'skills').iterdir()):
         raise ValueError('base user assets shadow a built-in skill')
-    snapshot = assets / 'draft'
+    snapshot = context if context is not None else assets / 'draft'
     snapshot.mkdir()
     total, skills = 0, set()
     for path, content in files.items():
@@ -447,6 +450,8 @@ def frozen_draft(root, request, builtin_skills):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open('xb') as output:
             output.write(data)
+        if context is not None:
+            continue
         if first == 'skills':
             if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', parts[1]):
                 raise ValueError('invalid draft skill name')
@@ -455,6 +460,8 @@ def frozen_draft(root, request, builtin_skills):
             raise ValueError('Claude settings must be a JSON object')
         if path in {'codex/config.toml', 'codex/sol.config.toml', 'codex/terra.config.toml'}:
             tomllib.loads(content)
+    if context is not None:
+        return
     for name in skills:
         source = snapshot / 'skills' / name
         if not (source / 'SKILL.md').is_file():
@@ -489,6 +496,12 @@ def build(config, request, log, budget, commit):
     steps = request.get('steps')
     if not isinstance(steps, list) or len(steps) > 64 or type(request.get('multiAgent')) is not bool:
         raise ValueError('invalid build request')
+    docker = request.get('docker')
+    if 'docker' in request and (
+            not isinstance(docker, dict) or set(docker) - {'mode', 'base', 'secrets'} or docker.get('mode') != 'docker'
+            or docker.get('base') != base_name or steps or 'draftFiles' not in request
+            or 'docker' not in config or 'records' not in config):
+        raise ValueError('invalid or unavailable Docker build')
     shared = Path(config['shared'])
     require_protected_storage(shared)
     with tempfile.TemporaryDirectory(prefix='cocell-agent-build-') as temp:
@@ -520,8 +533,14 @@ def build(config, request, log, budget, commit):
         builtin_skills = {'co-cell'}
         if builtin_dir.is_dir():
             builtin_skills.update(path.name.lower() for path in builtin_dir.iterdir())
-        frozen_draft(root, request, builtin_skills)
+        context = temp / 'context' if docker else None
+        frozen_draft(root, request, builtin_skills, context)
         imports, modules = [], []
+        if docker and (context / 'imports.yaml').is_file():
+            # Module imports are trusted by digest independently of Docker's output.
+            draft_assets = root / 'assets/draft'
+            draft_assets.mkdir(exist_ok=True)
+            shutil.copyfile(context / 'imports.yaml', draft_assets / 'imports.yaml')
         imports_path = root / 'assets/draft/imports.yaml'
         if imports_path.is_file() or 'modules' in request:
             if not imports_path.is_file():
@@ -540,6 +559,57 @@ def build(config, request, log, budget, commit):
         pins = []
         market_snapshots = {}
         version = None
+
+        def claim_claude_plugin(source):
+            name, market = plugin_id(source)
+            new_path = 'plugins/' + market + '/' + name
+            if name in names:
+                raise ValueError('duplicate plugin name')
+            if len(names) >= 64:
+                raise ValueError('too many plugins')
+            if any(new_path == old or new_path.startswith(old + '/') or old.startswith(new_path + '/') for old in plugin_paths):
+                raise ValueError('overlapping plugin paths')
+            return name, market, new_path
+
+        def install_claude_plugin(source, fd, plugin_version):
+            nonlocal version
+            name, market, new_path = claim_claude_plugin(source)
+            if not isinstance(plugin_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}', plugin_version):
+                raise ValueError('invalid installed plugin version')
+            target = root / new_path
+            digest = plugin_tree(fd, target)
+            validate_plugin(unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2)), name, target)
+            if version is None:
+                version = claude_version(root, home, budget)
+            names.add(name)
+            plugin_paths.add(new_path)
+            catalog.setdefault(market, []).append({'name': name, 'source': './' + name})
+            claude.setdefault('plugins', []).append({'id': name, 'marketplace': market, 'path': new_path,
+                                                    'digest': digest, 'enabled': True})
+            pins.append({'kind': 'plugin', 'source': source, 'digest': digest, 'version': plugin_version})
+
+        if docker:
+            archive, secrets = docker_build.run_buildkit(config['docker'], context, temp, docker, log, budget,
+                                                         read_regular, lambda line: failure_reason(ValueError(line)))
+            export = temp / 'export'
+            docker_build.extract_export(archive, export, secrets)
+            normalized = temp / 'docker-normalized.tar.gz'
+            release.pack_tree(export, normalized)
+            export_digest = release.file_hash(normalized).hexdigest()
+            pins.append({'kind': 'docker', 'source': 'release', 'digest': 'sha256:' + export_digest})
+            log('Verified BuildKit export sha256:' + export_digest)
+            docker_build.apply_assets(export, root, builtin_skills)
+            plugins = export / 'plugins'
+            if plugins.is_dir():
+                if not request.get('models', {}).get('claude-code'):
+                    raise ValueError('Docker Claude plugin export requires Claude Code')
+                for market_dir in sorted(plugins.iterdir()):
+                    for plugin in sorted(market_dir.iterdir()):
+                        versions = sorted(plugin.iterdir())
+                        if len(versions) != 1 or not versions[0].is_dir():
+                            raise ValueError('Docker Claude plugin requires one installed version')
+                        with open_directory(versions[0]) as fd:
+                            install_claude_plugin(plugin.name + '@' + market_dir.name, fd, versions[0].name)
         for index, step in enumerate(steps):
             budget.remaining()
             if not isinstance(step, dict):
@@ -548,16 +618,7 @@ def build(config, request, log, budget, commit):
             if not isinstance(source, str) or len(source) > 4096:
                 raise ValueError('invalid source')
             if kind == 'plugin':
-                name, market = plugin_id(source)
-                if name in names:
-                    raise ValueError('duplicate plugin name')
-                if len(names) >= 64:
-                    raise ValueError('too many plugins')
-                new_path = 'plugins/' + market + '/' + name
-                if any(new_path == old or new_path.startswith(old + '/') or old.startswith(new_path + '/') for old in plugin_paths):
-                    raise ValueError('overlapping plugin paths')
-                names.add(name)
-                plugin_paths.add(new_path)
+                name, market, _ = claim_claude_plugin(source)
                 if market not in market_snapshots:
                     source_market = config.get('marketplaces', {}).get(market)
                     if not source_market:
@@ -590,18 +651,9 @@ def build(config, request, log, budget, commit):
                 plugin_version = records[0].get('version')
                 if not isinstance(plugin_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}', plugin_version):
                     raise ValueError('invalid installed plugin version')
-                target = root / 'plugins' / market / name
-                target.parent.mkdir(parents=True, exist_ok=True)
+                # Reject any replaced ancestor inside the unprivileged install HOME before using its path.
                 with open_directory(home, ('.claude', 'plugins', 'cache', market, name, plugin_version)) as fd:
-                    digest = plugin_tree(fd, target)
-                plugin_manifest = unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2))
-                validate_plugin(plugin_manifest, name, target)
-                if version is None:
-                    version = claude_version(root, home, budget)
-                declaration = {'id': name, 'marketplace': market, 'path': new_path, 'digest': digest, 'enabled': True}
-                claude.setdefault('plugins', []).append(declaration)
-                catalog.setdefault(market, []).append({'name': name, 'source': './' + name})
-                pins.append({'kind': kind, 'source': source, 'digest': digest, 'version': plugin_version})
+                    install_claude_plugin(source, fd, plugin_version)
             elif kind == 'instructions':
                 content = step.get('content')
                 if not isinstance(content, str):
@@ -744,6 +796,8 @@ def build(config, request, log, budget, commit):
             release.pack_tree(candidate, verified)
             if release.file_hash(verified).hexdigest() != digest:
                 raise ValueError('release content does not match its digest')
+            if docker:
+                store_bundle(Path(config['records']), verified, digest)
             return commit(digest, pins, candidate.stat().st_ino, install, assembly)
         release.publish(str(output), digest, shared, select_current=False, commit=verify_and_commit)
 
@@ -787,6 +841,10 @@ def publication(config, request, job_fd, digest, pins, assembly=None):
         manifest['draftDigest'] = request['draftDigest']
     if assembly is not None:
         manifest['assembly'] = assembly
+    if 'docker' in request:
+        if meta['agentfile'] != request.get('draftFiles', {}).get('Agentfile'):
+            raise ValueError('publication Agentfile differs from the frozen Docker input')
+        manifest['builder'] = 'docker'
     manifest['runtimeDigest'] = hashlib.sha256(runtime).hexdigest()
     encoded = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
     revision = hashlib.sha256(encoded).hexdigest()
@@ -818,6 +876,30 @@ def seal_record(record):
     if (read_regular(destination / 'release.json', 2 * 1024**2) != manifest or
             read_regular(destination / 'runtime.json', 2 * 1024**2) != runtime):
         raise ValueError('protected Agent Release conflicts with the verified publication')
+
+
+def store_bundle(records, archive, digest):
+    directory = records / '.bundles'
+    destination = directory / (digest + '.tar.gz')
+    if not destination.exists():
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.bundle-') as staged:
+            with archive.open('rb') as source:
+                shutil.copyfileobj(source, staged)
+            staged.flush()
+            if release.file_hash(Path(staged.name)).hexdigest() != digest:
+                raise ValueError('protected Agent archive digest mismatch')
+            os.fchown(staged.fileno(), -1, records.stat().st_gid)
+            os.fchmod(staged.fileno(), 0o440)
+            try:
+                os.link(staged.name, destination, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            else:
+                return
+    info = destination.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222
+            or release.file_hash(destination).hexdigest() != digest):
+        raise ValueError('protected Agent archive digest mismatch')
 
 
 def process_job(spool_fd, name, config):
@@ -938,7 +1020,8 @@ def process_job(spool_fd, name, config):
                 if not try_publication_lock(fd):
                     return  # The API is reconciling this request. Revisit if it exits without a decision.
                 # The API owns the terminal record after it atomically moves the input to cancelled.json.
-                if stat_at(job_fd, 'cancelled.json') is None and (stat_at(job_fd, 'request.json') or stat_at(job_fd, 'status.json')):
+                if (stat_at(job_fd, 'cancelled.json') is None and stat_at(job_fd, 'stopped.json') is None
+                        and (stat_at(job_fd, 'request.json') or stat_at(job_fd, 'status.json'))):
                     write_atomic(job_fd, 'status.json', {'state': 'failed', 'logs': status['logs'],
                                                          'error': failure_reason(error)})
     finally:
@@ -992,6 +1075,18 @@ def main():
     require_protected_storage(Path(config['shared']))
     if 'records' in config:
         (Path(config['records']) / '.receipts').mkdir(mode=0o755, exist_ok=True)
+    if 'docker' in config:
+        docker_build.validate_config(config['docker'])
+        if 'records' not in config:
+            raise ValueError('Docker build worker requires protected Release records')
+        if in_initial_root_namespace():
+            for path in config['docker'].get('secrets', {}).values():
+                trusted_path(Path(path), include_file=True)
+        bundles = Path(config['records']) / '.bundles'
+        bundles.mkdir(mode=0o750, exist_ok=True)
+        if in_initial_root_namespace():
+            trusted_path(bundles)
+        os.chown(bundles, -1, bundles.parent.stat().st_gid)
     spool_fd = os.open(config['spool'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         while True:

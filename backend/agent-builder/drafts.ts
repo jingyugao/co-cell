@@ -11,11 +11,18 @@ const maxDraftBytes = 5 * 1024 * 1024;
 const maxStoredBytes = 2 * maxDraftBytes + 512 * 512;
 const model = z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/);
 export const modelSelection = z.object({ codex: model.optional(), 'claude-code': model.optional() }).strict();
+const dockerBuild = z.object({
+  mode: z.literal('docker'),
+  base: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/),
+  secrets: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/)).max(8)
+    .refine(ids => new Set(ids).size === ids.length).optional(),
+}).strict();
 const metadata = z.object({
   name: z.string().trim().min(1).max(100),
   description: z.string().trim().max(500).default(''),
   models: modelSelection.default({}),
   multiAgent: z.boolean().default(false),
+  build: z.union([dockerBuild, z.object({ mode: z.literal('legacy') }).strict()]).optional(),
 }).strict();
 
 export const draftFilesInput = z.record(z.string(), z.string());
@@ -57,7 +64,7 @@ export const draftDigest = (bytes: Buffer) => createHash('sha256').update(bytes)
 
 export function draftMetadata(files: Record<string, string>) {
   try { return metadata.parse(parseYaml(files['agent.yaml'] ?? '', { maxAliasCount: 0 })); }
-  catch { throw new HttpError(422, 'agent.yaml 需要有效的 name，可选 description、models 和 multiAgent'); }
+  catch { throw new HttpError(422, 'agent.yaml 需要有效的 name，可选 description、models、multiAgent 和 build'); }
 }
 
 export function legacyDraftFiles({ name, description, models, multiAgent, agentfile, files }: AgentDraftInput) {
@@ -111,6 +118,7 @@ export const builtinPaths = [
   ...productFiles.map(path => 'deploy/box-wrap/' + path),
   'deploy/scripts/cellbox/harness_release.py', 'deploy/scripts/cellbox/agent_build_worker.py',
   'deploy/scripts/cellbox/agent_build_worker_install.py', 'deploy/scripts/cellbox/claude_plugins.py',
+  'deploy/scripts/cellbox/agent_docker_build.py', 'deploy/box-wrap/AgentBuilder.Dockerfile', 'deploy/box-wrap/agent-build-cli.mjs',
   'deploy/scripts/cellbox/agent_modules.py', 'deploy/scripts/cellbox/agent_module_pack.py',
   'protocol/harness-types.ts', 'protocol/agent-builder.ts', 'protocol/agent-profile-types.ts',
   'util/tool-working-directory.mjs', 'util/tool-runtime-identity.mjs', 'util/dynamic-tool-config.mjs',

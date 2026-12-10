@@ -307,17 +307,22 @@ async function up(server?: string) {
 
 async function projectCommand(args: string[]) {
   const { values, positionals: [action, ...selectors] } = parseArgs({ args, allowPositionals: true,
-    options: { server: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
-  const usage = 'cocell project list [--json]\ncocell project overview [PROJECT ...] [--json]\ncocell project current|status [PROJECT] [--json]\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
+    options: { server: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      session: { type: 'string' }, message: { type: 'string' }, 'request-id': { type: 'string' }, 'message-id': { type: 'string' },
+      generation: { type: 'string' }, summary: { type: 'string' }, activity: { type: 'string' }, blocker: { type: 'string', multiple: true },
+      target: { type: 'string' }, document: { type: 'string' }, 'handoff-id': { type: 'string' } } });
+  const usage = 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
   if (values.help || !action) { console.log(usage); return; }
-  if (!['list', 'overview', 'current', 'status'].includes(action) || action === 'list' && selectors.length ||
-    (action === 'current' || action === 'status') && selectors.length > 1) throw new Error(usage);
+  const single = ['current', 'status', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
+  if (!['list', 'overview', ...single].includes(action) || action === 'list' && selectors.length ||
+    single.includes(action) && selectors.length > 1) throw new Error(usage);
   const identity = await readIdentity();
   const origin = serverOrigin(values.server ?? process.env.COCELL_SERVER_URL ?? identity?.server);
-  const request = async <T>(path: string): Promise<T> => {
+  const request = async <T>(path: string, body?: unknown): Promise<T> => {
     const token = process.env.COCELL_ACCESS_TOKEN;
     const response = await fetch(origin + path, { redirect: 'error', signal: AbortSignal.timeout(30_000),
-      headers: { accept: 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+      headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}) } });
     if (!response.ok) {
       const result = await response.json().catch(() => null) as { error?: string } | null;
       throw new Error(`CoCell 请求失败 HTTP ${response.status}${result?.error ? `: ${result.error}` : ''}`);
@@ -332,7 +337,7 @@ async function projectCommand(args: string[]) {
     if (matches.length !== 1) throw new Error(matches.length ? `项目名称不唯一: ${input}` : `项目不存在: ${input}`);
     return matches[0].id;
   };
-  if ((action === 'current' || action === 'status') && !selectors.length) {
+  if (single.includes(action) && !selectors.length) {
     if (!identity || identity.server !== origin) throw new Error('当前目录没有可信的项目绑定，请显式指定项目');
     const cwd = await directory(process.cwd());
     const matches = new Set<string>();
@@ -349,7 +354,28 @@ async function projectCommand(args: string[]) {
   }
   let output: unknown;
   if (action === 'list') output = projects.map(({ id, name, status, runtimeType, workingDirectory }) => ({ id, name, status, runtimeType, workingDirectory }));
-  else {
+  else if (single.includes(action) && action !== 'current' && action !== 'status') {
+    const id = select(selectors[0]);
+    const base = `/api/projects/${encodeURIComponent(id)}`;
+    const required = (value: string | undefined, flag: string) => { if (!value?.trim()) throw new Error(`需要 ${flag}`); return value; };
+    const caller = () => {
+      if (values.session) return values.session;
+      if (!process.env.COCELL_PROJECT_ID || !process.env.COCELL_SESSION_ID) throw new Error('无法识别调用 Session；请设置 COCELL_PROJECT_ID 和 COCELL_SESSION_ID，或显式指定 --session');
+      if (process.env.COCELL_PROJECT_ID !== id) throw new Error('调用 Session 不属于目标项目');
+      return process.env.COCELL_SESSION_ID;
+    };
+    const version = () => { const number = Number(required(values.generation, '--generation')); if (!Number.isSafeInteger(number) || number < 1) throw new Error('generation 无效'); return number; };
+    if (action === 'assign') output = await request(base + '/coordinator', { sessionId: caller() });
+    else if (action === 'join') output = await request(base + '/join', { sessionId: caller() });
+    else if (action === 'send') {
+      const requestId = values['request-id'] ?? randomUUID();
+      output = await request(base + '/messages', { message: required(values.message, '--message'), requestId, messageId: values['message-id'] ?? requestId });
+    } else if (action === 'result') output = await request(base + '/messages/' + encodeURIComponent(required(values['request-id'], '--request-id')));
+    else if (action === 'report') output = await request(base + '/report', { sessionId: caller(), generation: version(), summary: required(values.summary, '--summary'), activity: required(values.activity, '--activity'), blockers: values.blocker ?? [], ...(values['request-id'] ? { requestId: values['request-id'] } : {}) });
+    else if (action === 'handoff') output = await request(base + '/handoff', { targetSessionId: required(values.target, '--target'), documentRef: required(values.document, '--document') });
+    else if (action === 'complete') output = await request(base + '/handoff/complete', { sessionId: caller(), generation: version(), handoffId: required(values['handoff-id'], '--handoff-id') });
+    else output = await request(base + '/coordinator/resume', {});
+  } else {
     const ids = [...new Set(selectors.map(select))];
     const query = new URLSearchParams();
     ids.forEach(id => query.append('id', id));

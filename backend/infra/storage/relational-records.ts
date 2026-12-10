@@ -39,7 +39,7 @@ export const PROJECT_COLUMNS = `id,name,type,week_of,requirement_url,requirement
  sandbox_last_active_at,sandbox_paused_at,sandbox_reclaimed_at,sandbox_artifacts_cleaned_at,sandbox_create_json,image_catalog_id,image_name,image_category,image_version_id,image_version,
  template_id,revision_id,image_reference,image_migration_required,
  sandbox_operation_json,sandbox_backup_json,latest_backup_json,remote_archives_json,pending_sandbox_cleanup_json,
- pending_volume_cleanup_json,archive_cleanup_source_id,lifecycle_history_json,removed_at,completed_at,archived_at,created_at,updated_at,agent_profile_id,workspace_id,runtime_id`;
+ pending_volume_cleanup_json,archive_cleanup_source_id,lifecycle_history_json,removed_at,completed_at,archived_at,created_at,updated_at,agent_profile_id,workspace_id,runtime_id,coordinator_json`;
 export function projectValues(project: Project): unknown[] {
   // image_version_id retains the selector; revision_id stores its concrete resolved revision.
   return [project.id, project.name, project.type ?? 1, project.weekOf ?? null, project.requirementUrl,
@@ -57,7 +57,7 @@ export function projectValues(project: Project): unknown[] {
       template: s.template, image: s.image, workingDirectory: s.workingDirectory, creation: s.creation,
     }))), json(project.pendingVolumeCleanup), project.archiveCleanupSourceId ?? null, json(project.lifecycleHistory),
     date(project.removedAt), date(project.completedAt), date(project.archivedAt), date(project.createdAt), date(project.updatedAt),
-    project.agentProfileId === 'default' ? null : project.agentProfileId ?? null, project.workspaceId ?? null, project.runtimeId ?? null];
+    project.agentProfileId === 'default' ? null : project.agentProfileId ?? null, project.workspaceId ?? null, project.runtimeId ?? null, json(project.coordinator)];
 }
 export function projectFromRow(row: Record<string, unknown>): Project {
   const mounts = fromJson<SandboxMount[]>(row.mounts_json, []);
@@ -106,6 +106,7 @@ export function projectFromRow(row: Record<string, unknown>): Project {
     pendingSandboxCleanup: fromJson(row.pending_sandbox_cleanup_json, []), pendingVolumeCleanup: fromJson(row.pending_volume_cleanup_json, []),
     ...(row.archive_cleanup_source_id ? { archiveCleanupSourceId: String(row.archive_cleanup_source_id) } : {}),
     lifecycleHistory: fromJson(row.lifecycle_history_json, []),
+    ...(row.coordinator_json ? { coordinator: fromJson<Project['coordinator']>(row.coordinator_json, undefined) } : {}),
     createdAt: iso(row.created_at)!, updatedAt: iso(row.updated_at)!,
   };
 }

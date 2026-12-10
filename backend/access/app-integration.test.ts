@@ -76,6 +76,9 @@ test('project overview requires operator authentication', async () => {
     { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) },
     undefined, undefined, { token, publicUrl, projects: () => [] });
   assert.equal((await app.request(`${publicUrl}/api/projects/overview`)).status, 401);
+  assert.equal((await app.request(`${publicUrl}/api/projects/project/messages`, { method: 'POST' })).status, 401);
+  assert.equal((await app.request(`${publicUrl}/api/projects/project/report`, { method: 'POST' })).status, 401);
+  assert.equal((await app.request(`${publicUrl}/api/projects/project/handoff/complete`, { method: 'POST' })).status, 401);
   const response = await app.request(`${publicUrl}/api/projects/overview`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), []);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Project, Session } from '../../../protocol/types.js';
 import { createWebStateStore, MySqlWebStateStore } from './web-state.js';
-import { projectFromRow, SESSION_COLUMNS, sessionFromRow, sessionValues } from './relational-records.js';
+import { PROJECT_COLUMNS, projectFromRow, projectValues, SESSION_COLUMNS, sessionFromRow, sessionValues } from './relational-records.js';
 
 test('metadata storage requires MYSQL_URL and rejects invalid URLs without exposing credentials', () => {
   for (const value of [undefined, '', ' \t\n']) {
@@ -118,6 +118,14 @@ test('baseline project writes merge the latest row and retain the latest image s
   assert.equal(projectFromRow({ ...stored, image_version_id: 'revision-1' }).imageSelection?.selectionPolicy, undefined);
   assert.equal(statements[0], 'begin');
   assert.deepEqual(statements.slice(-2), ['commit', 'release']);
+});
+
+test('project coordinator state survives a relational project round trip', () => {
+  const coordinator = { coordinatorSessionId: 'session', generation: 1, reports: [], messages: [], participants: [] };
+  const project: Project = { id: 'project', name: 'test', requirementUrl: null, executionMode: 'sandbox', workingDirectory: '/workspace', createdAt: now, updatedAt: now, coordinator };
+  const columns = PROJECT_COLUMNS.split(',').map(value => value.trim());
+  const row = Object.fromEntries(columns.map((column, index) => [column, projectValues(project)[index]]));
+  assert.deepEqual(projectFromRow(row).coordinator, coordinator);
 });
 
 test('project mutation uses the latest locked row, skips no-op writes, and rolls back callback failures', async () => {

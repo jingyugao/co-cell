@@ -125,7 +125,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       remote_archives_json JSON NULL,pending_sandbox_cleanup_json JSON NULL,pending_volume_cleanup_json JSON NULL,
       archive_cleanup_source_id VARCHAR(200) NULL,lifecycle_history_json JSON NULL,removed_at DATETIME(3) NULL,completed_at DATETIME(3) NULL,
       archived_at DATETIME(3) NULL,created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,agent_profile_id CHAR(36) NULL,
-      workspace_id CHAR(64) NULL UNIQUE,runtime_id CHAR(36) NULL,
+      workspace_id CHAR(64) NULL UNIQUE,runtime_id CHAR(36) NULL,coordinator_json JSON NULL,
       UNIQUE KEY projects_current_box (current_box_id),INDEX projects_status_updated(status,updated_at),INDEX projects_type_week(type,week_of)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
     await this.pool.query(`CREATE TABLE IF NOT EXISTS app_server_events (
@@ -140,9 +140,9 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     if (projectStatus.length && !projectStatus[0].COLUMN_TYPE.includes("'deleting'"))
       await this.pool.query("ALTER TABLE projects MODIFY COLUMN status ENUM('active','completed','archived','deleting') NOT NULL DEFAULT 'active'");
     const [projectColumns] = await this.pool.query<Array<RowDataPacket & { COLUMN_NAME: string }>>(
-      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='projects' AND COLUMN_NAME IN ('sandbox_create_json','agent_profile_id','workspace_id','runtime_id')");
+      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='projects' AND COLUMN_NAME IN ('sandbox_create_json','agent_profile_id','workspace_id','runtime_id','coordinator_json')");
     for (const [name, definition] of [['sandbox_create_json', 'JSON NULL'], ['agent_profile_id', 'CHAR(36) NULL'],
-      ['workspace_id', 'CHAR(64) NULL UNIQUE'], ['runtime_id', 'CHAR(36) NULL']]) {
+      ['workspace_id', 'CHAR(64) NULL UNIQUE'], ['runtime_id', 'CHAR(36) NULL'], ['coordinator_json', 'JSON NULL']]) {
       if (projectColumns.some(column => column.COLUMN_NAME === name)) continue;
       try { await this.pool.query(`ALTER TABLE projects ADD COLUMN ${name} ${definition}`); }
       catch (error) {

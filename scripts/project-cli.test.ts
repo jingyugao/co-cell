@@ -21,6 +21,7 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
   const projects = [{ id, workspaceId, runtimeId, name: 'one', status: 'active', runtimeType: 'wsl', workingDirectory: workspace },
     { id: 'second', name: 'duplicate', status: 'active', workingDirectory: '/other' },
     { id: 'third', name: 'duplicate', status: 'active', workingDirectory: '/other2' }];
+  const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
   const server = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer test-token') { res.writeHead(401).end(); return; }
     res.setHeader('content-type', 'application/json');
@@ -29,6 +30,12 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     if (url.pathname === '/api/projects/overview') {
       const ids = url.searchParams.getAll('id');
       return res.end(JSON.stringify(projects.filter(project => !ids.length || ids.includes(project.id)).map(project => ({ ...project, sessions: [] }))));
+    }
+    if (req.method === 'POST' && url.pathname.startsWith(`/api/projects/${id}/`)) {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => { const value = JSON.parse(body); writes.push({ path: url.pathname, body: value }); res.end(JSON.stringify(value)); });
+      return;
     }
     res.writeHead(404).end();
   });
@@ -49,6 +56,15 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     await writeFile(join(config, 'identity.json'), JSON.stringify({ runtimeId, credential: 'a'.repeat(43), server: origin }), { mode: 0o600 });
     await writeFile(join(config, 'workspaces', `${workspaceId}-${id}`), JSON.stringify({ workspaceId, projectId: id, path: workspace }), { mode: 0o600 });
     assert.equal(JSON.parse((await runAt(['status', '--json'])).stdout).id, id);
+    const sessionId = '7c777b12-8a4e-4f11-b28a-27fb63a489ad';
+    await run(['assign', id, '--session', sessionId, '--json']);
+    assert.equal(writes.at(-1)?.body.sessionId, sessionId);
+    const requestId = 'd9c16f7a-1d18-49c5-a261-4d280135eaef';
+    const receipt = JSON.parse((await run(['send', id, '--message', 'hello', '--request-id', requestId, '--json'])).stdout);
+    assert.equal(receipt.messageId, requestId);
+    await assert.rejects(run(['report', id, '--generation', '1', '--summary', 's', '--activity', 'working']), /无法识别调用 Session/);
+    await run(['report', id, '--session', sessionId, '--generation', '1', '--summary', 's', '--activity', 'working', '--request-id', requestId, '--json']);
+    assert.equal(writes.at(-1)?.body.generation, 1);
     const other = '0b649537-89e8-4731-a8e3-9a240bde40dc';
     projects.push({ id: other, workspaceId: 'b'.repeat(64), runtimeId, name: 'another', status: 'active', runtimeType: 'wsl', workingDirectory: workspace });
     await writeFile(join(config, 'workspaces', `${'b'.repeat(64)}-${other}`), JSON.stringify({ workspaceId: 'b'.repeat(64), projectId: other, path: workspace }), { mode: 0o600 });

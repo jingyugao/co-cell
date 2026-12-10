@@ -13,7 +13,10 @@ test('Claude runtime defaults come from settings and session overrides do not wr
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(adapter, `#!${process.execPath}
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+const nativeId = '${randomUUID()}';
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'session/set_config_option' && params.configId === 'model') {
@@ -21,7 +24,15 @@ createInterface({ input: process.stdin }).on('line', line => {
       alias: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL, endpoint: process.env.ANTHROPIC_BASE_URL,
       customOption: process.env.ANTHROPIC_CUSTOM_MODEL_OPTION }) + '\\n');
   }
-  const result = method === 'session/new' ? { sessionId: '${randomUUID()}' } : {};
+  if (method === 'session/prompt') {
+    const project = join(process.env.CLAUDE_CONFIG_DIR, 'projects', params.cwd?.replace(/[^a-zA-Z0-9]/g, '-') || ${JSON.stringify(cwd.replace(/[^a-zA-Z0-9]/g, '-'))});
+    mkdirSync(project, { recursive: true });
+    const path = join(project, nativeId + '.jsonl');
+    const parentUuid = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').trim().split('\\n').at(-1)).uuid : undefined;
+    appendFileSync(path, JSON.stringify({ type: 'user', uuid: randomUUID(), parentUuid, cwd: ${JSON.stringify(cwd)}, sessionId: nativeId,
+      timestamp: new Date().toISOString(), message: { content: params.prompt[0].text } }) + '\\n');
+  }
+  const result = method === 'session/new' ? { sessionId: nativeId } : {};
   if (id) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
 });
 `, { mode: 0o700 });

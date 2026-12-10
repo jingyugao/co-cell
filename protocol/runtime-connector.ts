@@ -91,13 +91,22 @@ export type ClaudeWriterState = z.infer<typeof claudeWriterState>;
 export const nativeConversationDiscovery = operation.extend({ cursor });
 export interface NativeConversationCandidate { nativeId: string; title: string; updatedAt: string }
 export interface NativeConversationPage { conversations: NativeConversationCandidate[]; nextCursor?: string | null }
+
+// Claude pagination is opt-in via this cursor prefix, preserving old v1 peers.
+export const claudeHistoryCursorPrefix = 'cocell-page-v1:';
+
+// Optional v1 history transport for a single page too large for one frame.
+// Each cursor is opaque, short-lived and scoped to the same session.
+export const claudeHistoryFragment = z.object({ nativeId: z.uuid().nullable(), fragment: z.string().max(700_000),
+  nextFragment: z.string().max(4096).nullable() });
 export const executionOperation = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('claude-defaults'), agentKind: z.literal('claude-code') }),
   z.strictObject({ action: z.literal('codex-models'), agentKind: z.literal('codex') }),
   nativeConversationDiscovery.extend({ action: z.literal('discover') }),
   nativeConversationImport.extend({ action: z.literal('import'), sessionId: z.uuid() }),
   conversation.extend({ action: z.literal('history'), cursor, limit: z.number().int().min(1).max(20).optional() }),
-  conversation.extend({ action: z.literal('claude-writer'), agentKind: z.literal('claude-code'), mode: claudeWriterMode }),
+  conversation.extend({ action: z.literal('claude-writer'), agentKind: z.literal('claude-code'), mode: claudeWriterMode,
+    confirmUnanchored: z.literal(true).optional() }),
   mutation.extend({ action: z.literal('submit'), prompt: z.string().min(1).max(200_000), claudeConfig: claudeConfig.optional(),
     codexModel: z.string().min(1).max(200).optional() }),
   mutation.extend({ action: z.literal('stop') }),

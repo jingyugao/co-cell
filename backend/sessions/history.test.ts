@@ -60,6 +60,59 @@ async function fixture() {
   } };
 }
 
+test('Sandbox Claude GET and SSE expose a cursor and older history preserves steer positions', async () => {
+  const f = await fixture();
+  const stateDirectory = join(f.directory, 'claude-acp');
+  const id = randomUUID();
+  const turns: Turn[] = Array.from({ length: 21 }, (_, index) => ({
+    id: randomUUID(), prompt: `Turn ${index}`, status: 'completed', images: [], items: [answer],
+    startedAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+  }));
+  const steer = turns[0];
+  // A single older turn may be larger than a Connector history fragment.
+  steer.items = [{ ...answer, text: '中'.repeat(360_000) }];
+  steer.additionalUserInputs = ['Steered'];
+  steer.additionalUserInputPositions = [{ beforeItemIndex: 0, itemId: randomUUID() }];
+  let host: Awaited<ReturnType<typeof startClaudeAcpHost>> | undefined;
+  try {
+    await mkdir(stateDirectory);
+    await writeFile(join(stateDirectory, `${id}.json`), JSON.stringify({ id, cwd: defaults.workingDirectory,
+      threadId: randomUUID(), turns }));
+    host = await startClaudeAcpHost({ directory: stateDirectory, workspace: f.directory, port: 0 });
+    const url = `http://127.0.0.1:${host.port}`;
+    const client = new ClaudeBoxClient(async () => ({ url, headers: {} }));
+    f.runtime.querySandbox = async sandbox => ({ ...sandbox, status: 'ready' });
+    const now = turns[0].startedAt;
+    await f.state.saveSession({ id, title: 'Fixture', threadId: id, agentKind: 'claude-code', settings: defaults,
+      status: 'completed', startedAt: now, createdAt: now, updatedAt: now, archivedAt: null, turns: [],
+      sandbox: { id: 'test-sandbox', template: 'test', status: 'ready', workingDirectory: defaults.workingDirectory } });
+    const manager = await f.start();
+    manager.setClaudeRuntime(client);
+    const app = new Hono();
+    installSessionsRoutes(app, manager, {} as AppConfig);
+    const path = `/api/sessions/${id}`;
+    const latest = await (await app.request(path)).json();
+    assert.equal(latest.historyNextCursor, `before:${turns[1].id}`);
+    assert.deepEqual(latest.turns, turns.slice(1));
+    assert.equal(latest.turnCount, 21);
+    const page = await app.request(`${path}/turns?cursor=${encodeURIComponent(latest.historyNextCursor)}`);
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), { turns: [steer], nextCursor: null });
+    const events = await app.request(`${path}/events`);
+    const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const deadline = setTimeout(() => { void reader.cancel(); }, 8000);
+    try {
+      let buffer = '';
+      while (!buffer.includes(latest.historyNextCursor)) {
+        const { done, value } = await reader.read();
+        assert.ok(!done, 'SSE closed before the paged state');
+        buffer += value;
+      }
+    } finally { clearTimeout(deadline); await reader.cancel(); }
+    assert.deepEqual((await client.snapshot('test-sandbox', id))?.snapshot.turns, turns);
+  } finally { await f.close(); await host?.close(); }
+});
+
 test('Claude GET and SSE project incomplete and completed notifications from the Box snapshot', async () => {
   const f = await fixture();
   const stateDirectory = join(f.directory, 'claude-acp');

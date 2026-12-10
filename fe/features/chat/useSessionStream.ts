@@ -437,14 +437,14 @@ export class HostHistoryCoordinator {
   close() { this.closed = true; this.active?.abort(); this.manual?.abort(); clearTimeout(this.timer); }
 }
 
-export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, hostHistory = false, onState, onError }: {
+export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, pagedHistory = false, onState, onError }: {
   selected: string | null;
   enabled: boolean;
   historyReady?: boolean;
   native?: boolean;
   /** The native WebSocket hook owns the quiet-boundary bootstrap history read. */
   nativeHistoryManaged?: boolean;
-  hostHistory?: boolean;
+  pagedHistory?: boolean;
   onState: () => Promise<void>;
   onError: (error: string) => void;
 }) {
@@ -470,7 +470,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   // identity; otherwise a state event can cause a disconnect/reconnect loop.
   const onStateRef = useRef(onState);
   const onErrorRef = useRef(onError);
-  const hostCoordinator = useRef<HostHistoryCoordinator | null>(null);
+  const historyCoordinator = useRef<HostHistoryCoordinator | null>(null);
   useEffect(() => { onStateRef.current = onState; }, [onState]);
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
   useEffect(() => {
@@ -488,11 +488,11 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     const historyRead = new AbortController();
     let historyKey: string | null = null;
     let workspaceKey: string | null = null;
-    const coordinator = hostHistory ? new HostHistoryCoordinator(() => sessionRef.current, setSession,
+    const coordinator = pagedHistory ? new HostHistoryCoordinator(() => sessionRef.current, setSession,
       (cursor, signal) => api<SessionTurnPage>(`/api/sessions/${encodeURIComponent(selected)}/turns?cursor=${encodeURIComponent(cursor)}`,
         { signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) }),
       error => onErrorRef.current(errorMessage(error))) : null;
-    if (coordinator) hostCoordinator.current = coordinator;
+    if (coordinator) historyCoordinator.current = coordinator;
     const source = new EventSource(`/api/sessions/${selected}/events`);
     source.onopen = () => { if (alive) setConnected(true); };
     source.onerror = () => { if (alive) setConnected(false); };
@@ -509,7 +509,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
           turnChanged = nextKey !== historyKey;
           // Reading native history updates sandbox metadata and emits state.
           // Only a turn transition should trigger another history read.
-          refreshHistory = !hostHistory && historyReadyRef.current && data.type === 'state' && nextKey !== historyKey && data.session.status !== 'running';
+          refreshHistory = !pagedHistory && historyReadyRef.current && data.type === 'state' && nextKey !== historyKey && data.session.status !== 'running';
           historyKey = nextKey;
           const nextWorkspaceKey = JSON.stringify([nextKey, data.session.title, data.session.archivedAt,
             data.session.sandbox?.id, data.session.sandbox?.status]);
@@ -518,11 +518,11 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         }
         if (turnChanged) ++revision;
         const eventRevision = revision;
-        if (hostHistory && (data.type === 'state' || data.type === 'snapshot')) {
+        if (pagedHistory && (data.type === 'state' || data.type === 'snapshot')) {
           coordinator?.accept(data.session);
         } else setSession(current => data.type === 'state' || data.type === 'snapshot'
           ? mergeSession(current, canonicalHistory.current === selected
-            ? { ...data.session, historyError: current?.historyError } : data.session, hostHistory) : applyStream(current, data));
+            ? { ...data.session, historyError: current?.historyError } : data.session, pagedHistory) : applyStream(current, data));
         if (refreshWorkspace) void onStateRef.current().catch(() => {});
         if (refreshHistory) {
           // Native history now includes the completed call and its block costs.
@@ -535,8 +535,8 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         }
       } catch { onErrorRef.current('会话事件解析失败，请刷新页面重试。'); }
     };
-    return () => { alive = false; historyRead.abort(); coordinator?.close(); if (hostCoordinator.current === coordinator) hostCoordinator.current = null; source.close(); };
-  }, [selected, enabled, native, nativeHistoryManaged, hostHistory]);
+    return () => { alive = false; historyRead.abort(); coordinator?.close(); if (historyCoordinator.current === coordinator) historyCoordinator.current = null; source.close(); };
+  }, [selected, enabled, native, nativeHistoryManaged, pagedHistory]);
 
   // Open the conversation immediately through SSE, but defer native history
   // reads while the project's runtime is still being created or resumed.
@@ -544,18 +544,18 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     if (!enabled || !selected || !historyReady || nativeHistoryManaged) return;
     let alive = true;
     const controller = new AbortController();
-    const acceptInitial = hostHistory ? hostCoordinator.current?.beginInitialRead() : undefined;
+    const acceptInitial = pagedHistory ? historyCoordinator.current?.beginInitialRead() : undefined;
     setLoadingHistory(true);
     api<Session>(`/api/sessions/${selected}`, { signal: controller.signal })
       .then(value => { if (alive) {
         markPageLoad('historyReadyMs', selected); canonicalHistory.current = selected;
         if (acceptInitial) acceptInitial(value);
-        else setSession(current => mergeSession(current, value, hostHistory));
+        else setSession(current => mergeSession(current, value, pagedHistory));
       } })
       .catch(error => { if (alive) { pageLoadFailure('history', 'failed', selected); onErrorRef.current(errorMessage(error)); } })
       .finally(() => { if (alive) setLoadingHistory(false); });
     return () => { alive = false; controller.abort(); };
-  }, [selected, enabled, historyReady, nativeHistoryManaged, hostHistory]);
+  }, [selected, enabled, historyReady, nativeHistoryManaged, pagedHistory]);
 
   const loadOlder = async (beforeMerge?: () => void) => {
     const cursor = session?.historyNextCursor;
@@ -564,7 +564,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
-      if (hostHistory && hostCoordinator.current) return await hostCoordinator.current.loadOlder(beforeMerge);
+      if (pagedHistory && historyCoordinator.current) return await historyCoordinator.current.loadOlder(beforeMerge);
       const page = await api<SessionTurnPage>(
         `/api/sessions/${encodeURIComponent(id)}/turns?cursor=${encodeURIComponent(cursor)}`);
       if (native) page.turns = page.turns.map(turn => turn.nativeTurnId ? { ...turn, id: turn.nativeTurnId } : turn);
@@ -572,7 +572,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       beforeMerge?.();
       setSession(current => {
         if (current?.id !== id) return current;
-        return { ...mergeSession(current, { ...current, turns: page.turns }, hostHistory), historyNextCursor: page.nextCursor };
+        return { ...mergeSession(current, { ...current, turns: page.turns }, pagedHistory), historyNextCursor: page.nextCursor };
       });
       return true;
     } catch (error) { if (selectedRef.current === id) onErrorRef.current(errorMessage(error)); return false; }
@@ -582,9 +582,9 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   const updateSession = useCallback((value: Session | null | ((current: Session | null) => Session | null)) => {
     setSession(current => {
       const next = typeof value === 'function' ? value(current) : value;
-      return next && next !== current ? mergeSession(current, next, hostHistory) : next;
+      return next && next !== current ? mergeSession(current, next, pagedHistory) : next;
     });
-  }, [hostHistory]);
+  }, [pagedHistory]);
 
   return { session, setSession: updateSession, connected, loadOlder, loadingOlder, loadingHistory };
 }

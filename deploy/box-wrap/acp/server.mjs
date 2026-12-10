@@ -755,7 +755,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       }
       const pageLimit = url.searchParams.get('limit');
       const cursor = url.searchParams.get('cursor');
-      if (local && cursor?.startsWith('fragment:')) {
+      if (pageLimit !== null && cursor?.startsWith('fragment:')) {
         const match = /^fragment:([0-9a-f-]{36}):(\d+)$/.exec(cursor);
         const entry = match && historyFragments.get(match[1]);
         const offset = match && Number(match[2]);
@@ -786,14 +786,14 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       const notifications = unmappedClaudeNotifications(base, native);
       const writer = local && state.threadId ? await writerState(state) : undefined;
       const version = versions.get(id);
-      const etag = native.length || writer
+      const etag = native.length || writer || pageLimit !== null
         ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify([base, native, writer, pageLimit, cursor])).digest('hex') + '"'
         : version;
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
-      const snapshot = publicState(state, notifications, base, writer, !local || pageLimit === null);
+      const snapshot = publicState(state, notifications, base, writer, pageLimit === null);
       if (local && history?.title) snapshot.title = history.title;
-      if (local && pageLimit !== null) {
+      if (pageLimit !== null) {
         const limit = Number(pageLimit);
         if (!Number.isInteger(limit) || limit < 1 || limit > 20 || (cursor && !cursor.startsWith('before:')))
           throw failure(400, '历史分页参数无效');
@@ -814,6 +814,10 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         // An observed terminal can append many records while a web turn is
         // still running. Keep its live state and pending questions visible.
         if (!cursor) {
+          if (!local) {
+            snapshot.turnCount = allTurns.length;
+            snapshot.hasQueuedAnswers = allTurns.some(turn => turn.userInputRequests?.some(request => request.deliveryStatus === 'queued'));
+          }
           snapshot.historyRevision = createHash('sha256').update(JSON.stringify(allTurns.slice(0, start))).digest('hex');
           const ids = new Set(snapshot.turns.map(turn => turn.id));
           for (const turn of allTurns) if (turn.status === 'running' && !ids.has(turn.id)) snapshot.turns.push(turn);
@@ -831,7 +835,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
             nextFragment: `fragment:${key}:${512 * 1024}` };
         }
       }
-      return local && pageLimit !== null ? structuredClone(snapshot) : snapshot;
+      return pageLimit !== null ? structuredClone(snapshot) : snapshot;
     }
     if (req.method === 'PUT' && group === 'sessions' && !action) {
       return locked(id, async () => {

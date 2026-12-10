@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { constants as bufferConstants } from 'node:buffer';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
 import type { Session, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
@@ -10,8 +11,17 @@ export const CLAUDE_HOST_PORT = 4501;
 export const sandboxClaudeDefault = { model: 'Claude 默认', modelEntryId: 'claude-runtime-default' };
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
 export type ClaudeBoxTransport = (box: string, path: string, options: RequestInit) => Promise<Response | undefined>;
-interface Snapshot { threadId: string | null; turns: Turn[] }
+interface Snapshot {
+  threadId: string | null;
+  turns: Turn[];
+  nextCursor?: string | null;
+  historyRevision?: string;
+  turnCount?: number;
+  hasQueuedAnswers?: boolean;
+}
 const bindingSchema = z.object({ threadId: z.guid().nullable() });
+const snapshotFragment = bindingSchema.extend({ fragment: z.string().max(700_000).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  nextFragment: z.string().max(4096).nullable() });
 export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
 
 export function claudeModelRequest(selected: ModelSelection) {
@@ -77,12 +87,45 @@ export class ClaudeBoxClient {
     return result.data;
   }
 
-  async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
-    const response = await this.request(box, '/sessions/' + encodeURIComponent(session),
+  async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal,
+    page?: { limit: number; cursor?: string }): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
+    const path = '/sessions/' + encodeURIComponent(session);
+    const query = page ? `?limit=${page.limit}` : '';
+    const response = await this.request(box, path + query + (page?.cursor ? `&cursor=${encodeURIComponent(page.cursor)}` : ''),
       { signal, ...(etag ? { headers: { 'If-None-Match': etag } } : {}) });
     if (response.status === 304) return undefined;
-    const snapshot = await response.json();
+    let snapshot = await response.json();
+    if (page && snapshot?.fragment !== undefined) {
+      const parsed = snapshotFragment.safeParse(snapshot);
+      if (!parsed.success) throw new HttpError(502, 'Claude 历史分片无效');
+      const threadId = parsed.data.threadId;
+      let fragment = parsed.data;
+      const chunks: Buffer[] = [];
+      const visited = new Set<string>();
+      let total = 0;
+      const deadline = AbortSignal.timeout(20_000);
+      const fragmentSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      for (;;) {
+        fragmentSignal.throwIfAborted();
+        const bytes = Buffer.from(fragment.fragment, 'base64');
+        total += bytes.length;
+        if (total > bufferConstants.MAX_LENGTH) throw new HttpError(502, 'Claude 历史分片过大');
+        chunks.push(bytes);
+        const cursor = fragment.nextFragment;
+        if (!cursor) break;
+        if (visited.has(cursor)) throw new HttpError(502, 'Claude 历史分片循环');
+        visited.add(cursor);
+        const next = await this.request(box, path + query + `&cursor=${encodeURIComponent(cursor)}`, { signal: fragmentSignal });
+        const chunk = snapshotFragment.safeParse(await next.json());
+        if (!chunk.success || chunk.data.threadId !== threadId) throw new HttpError(502, 'Claude 历史分片无效');
+        fragment = chunk.data;
+      }
+      try { snapshot = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      catch { throw new HttpError(502, 'Claude 历史分片无效'); }
+      if (snapshot?.threadId !== threadId) throw new HttpError(502, 'Claude 历史分片绑定不一致');
+    }
     if (!Array.isArray(snapshot.turns)) throw new HttpError(502, 'Claude 会话快照无效');
+    if (page?.cursor && snapshot.nextCursor === undefined) throw new HttpError(409, 'Claude 历史分页位置已变化，请重新加载');
     return { snapshot, etag: response.headers.get('etag') ?? undefined };
   }
 

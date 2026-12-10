@@ -48,6 +48,10 @@ export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, cr
     assert.equal(await runtime.install(handle as unknown as SandboxHandle, 'project', AbortSignal.timeout(30_000)), profile.revision);
     assert.deepEqual(written, ['models.json']);
     assert.equal(await readFile(join(home, 'workspace/.cocell/codex/config.toml'), 'utf8'), configs.codexConfig);
+    for (const name of ['sol', 'terra']) {
+      const source = join(shared, 'harness/versions', harnessRevision, 'assets/native/codex', name + '.config.toml');
+      assert.equal(await readFile(join(home, 'workspace/.cocell/codex', name + '.config.toml'), 'utf8'), await readFile(source, 'utf8'));
+    }
     assert.equal(await readFile(join(home, 'workspace/.cocell/claude/settings.json'), 'utf8'), configs.claudeSettings);
     const rulesPath = '/home/agent/workspace/.cocell/codex/AGENTS.md';
     const released = `${guestShared}/harness/versions/${harnessRevision}/assets`;

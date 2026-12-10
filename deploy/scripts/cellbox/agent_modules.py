@@ -25,7 +25,8 @@ platform_exports = {
 }
 platform_files = ('agent.yaml', 'harness-entry.mjs', 'bin/co-cell', 'hooks/codex-exec-link.mjs',
                   'product/cocell/skills/co-cell/SKILL.md')
-native_paths = {'codex': 'codex/config.toml', 'claude-code': 'claude/settings.json'}
+native_paths = {'codex': 'codex/config.toml', 'codex-sol': 'codex/sol.config.toml',
+                'codex-terra': 'codex/terra.config.toml', 'claude-code': 'claude/settings.json'}
 
 
 def sha(data):
@@ -208,9 +209,11 @@ class NativeFiles:
     def add_config(self, engine, path, source):
         if engine not in native_paths:
             raise ValueError('unknown native module config engine')
-        if engine == 'codex':
+        if engine.startswith('codex'):
             value = tomllib.loads(path.read_text(encoding='utf-8'))
-            reserved = {'model', 'model_provider', 'model_providers'}
+            reserved = {'model_provider', 'model_providers'}
+            if engine == 'codex':
+                reserved.add('model')
         else:
             value = json_object(path.read_bytes())
             reserved = {'model', 'modelOverrides', 'availableModels'}
@@ -226,7 +229,7 @@ class NativeFiles:
         self.inputs[engine].append(source)
 
     def add_hook(self, engine, path, source):
-        if engine not in native_paths:
+        if engine not in {'codex', 'claude-code'}:
             raise ValueError('unknown native module hook engine')
         value = json_object(path.read_bytes())
         if value.keys() != {'hooks'}:
@@ -271,6 +274,11 @@ class NativeFiles:
             data = ''.join(toml_value(key) + ' = ' + toml_value(value) + '\n' for key, value in self.config['codex'].items())
             tomllib.loads(data)
             emit(native_paths['codex'], data.encode(), self.inputs['codex'])
+        for engine in ('codex-sol', 'codex-terra'):
+            if self.inputs[engine]:
+                data = ''.join(toml_value(key) + ' = ' + toml_value(value) + '\n' for key, value in self.config[engine].items())
+                tomllib.loads(data)
+                emit(native_paths[engine], data.encode(), self.inputs[engine])
         if self.hooks['codex']:
             emit('codex/hooks.json', json.dumps({'hooks': self.hooks['codex']}, ensure_ascii=False).encode() + b'\n',
                  self.hook_inputs['codex'])

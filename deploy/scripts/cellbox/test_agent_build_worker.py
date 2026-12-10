@@ -117,7 +117,9 @@ class AgentBuildWorkerTest(unittest.TestCase):
             platform = artifact('cocell', base)
             team = artifact('team', business)
             with patch.object(worker, 'sandbox', side_effect=sandbox):
-                result = run([platform, team], {'codex/config.toml': 'model_reasoning_effort = "medium"\n'})
+                result = run([platform, team], {'codex/config.toml': 'model_reasoning_effort = "medium"\n',
+                    'codex/sol.config.toml': (worker.release.PRODUCT / 'codex/sol.config.toml').read_text(),
+                    'codex/terra.config.toml': (worker.release.PRODUCT / 'codex/terra.config.toml').read_text()})
                 self.assertEqual(result['state'], 'succeeded', result)
                 output = versions / result['harnessRevision']
                 self.assertEqual(subprocess.check_output([output / 'agent-cli/example-greet'], text=True).strip(),
@@ -127,6 +129,10 @@ class AgentBuildWorkerTest(unittest.TestCase):
                 codex = worker.tomllib.loads((output / 'assets/native/codex/config.toml').read_text())
                 self.assertFalse(codex['mcp_servers']['example-fixture']['enabled'])
                 self.assertEqual(codex['model_reasoning_effort'], 'medium')
+                for profile, model, effort in [('sol', 'gpt-6.2-sol', 'xhigh'), ('terra', 'gpt-6.1-terra', 'high')]:
+                    path = output / f'assets/native/codex/{profile}.config.toml'
+                    self.assertEqual(worker.tomllib.loads(path.read_text()), {'model': model, 'model_reasoning_effort': effort})
+                    self.assertTrue(any(item['path'] == f'codex/{profile}.config.toml' for item in result['assembly']['configs']))
                 self.assertEqual(result['assembly']['modules'][1]['alias'], 'team')
                 self.assertEqual(result['assembly']['modules'][1]['digest'], team['source'].split('@')[1])
                 self.assertTrue((output / 'plugins/cocell-module-team/example-business/.claude-plugin/plugin.json').is_file())

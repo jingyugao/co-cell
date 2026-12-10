@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentBuild, AgentBuildDraft, AgentBuilderOptions, AgentDraftSummary } from '../../../protocol/agent-builder';
 import type { AgentProfile } from '../../../protocol/agent-profile-types';
 import { parseAgentfile } from '../../../util/agentfile';
+import solProfile from '../../../deploy/box-wrap/codex/sol.config.toml?raw';
+import terraProfile from '../../../deploy/box-wrap/codex/terra.config.toml?raw';
 import { api, ApiError, errorMessage } from '../../lib/api';
 import './AgentBuilder.css';
 
@@ -43,6 +45,8 @@ function initialFiles(options?: AgentBuilderOptions) {
     Agentfile: options?.bases[0] ? `FROM ${options.bases[0].name}\n` : '# FROM <Harness>\n',
     'agent.yaml': 'name: 我的 Agent\ndescription: ""\nmodels: {}\n# 通过 models.codex 和 models.claude-code 选择可用模型\nmultiAgent: false\n',
     'AGENTS.md': '',
+    'codex/sol.config.toml': solProfile,
+    'codex/terra.config.toml': terraProfile,
   };
 }
 

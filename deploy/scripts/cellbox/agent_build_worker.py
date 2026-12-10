@@ -433,7 +433,7 @@ def frozen_draft(root, request, builtin_skills):
         parts = relative_path(path).parts
         first = parts[0]
         if (len(path.encode()) > 256 or any(p.lower() == '.git' for p in parts) or re.search(r'[%:\x00-\x1f\x7f]', path)
-                or (path not in {'Agentfile', 'AGENTS.md', 'agent.yaml', 'imports.yaml', 'module.yaml', 'codex/config.toml', 'claude/settings.json'}
+                or (path not in {'Agentfile', 'AGENTS.md', 'agent.yaml', 'imports.yaml', 'module.yaml', 'codex/config.toml', 'codex/sol.config.toml', 'codex/terra.config.toml', 'claude/settings.json'}
                     and (first not in {'docs', 'skills', 'plugins', 'hooks', 'cli'} or len(parts) < 2))
                 or (first == 'skills' and (len(parts) < 3 or parts[1].lower() in builtin_skills))):
             raise ValueError('invalid or reserved draft path')
@@ -453,7 +453,7 @@ def frozen_draft(root, request, builtin_skills):
             skills.add(parts[1])
         if path == 'claude/settings.json' and not isinstance(unique_json(data), dict):
             raise ValueError('Claude settings must be a JSON object')
-        if path == 'codex/config.toml':
+        if path in {'codex/config.toml', 'codex/sol.config.toml', 'codex/terra.config.toml'}:
             tomllib.loads(content)
     for name in skills:
         source = snapshot / 'skills' / name

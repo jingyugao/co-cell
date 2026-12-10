@@ -131,7 +131,7 @@ def product_assets(root, assets):
         with (root / "agent.yaml").open("xb") as target:
             target.write(manifest_data)
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "project-cli.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
@@ -148,6 +148,10 @@ def product_assets(root, assets):
                          ("setup", "product/cocell/install-retain-hooks.mjs")):
         script(root / "protected" / name, 'root=${0%/*}/..\nexec "$root/bin/node" "$root/' + target + '" "$@"')
     shutil.copytree(PRODUCT / "skills", root / "product/cocell/skills")
+    for name in ("sol.config.toml", "terra.config.toml"):
+        target = root / "assets/codex-profiles" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PRODUCT / "codex" / name, target)
     if assets is None:
         return
     for name in ("AGENTS.md", "docs", "skills", "cli"):

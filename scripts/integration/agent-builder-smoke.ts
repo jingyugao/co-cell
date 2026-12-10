@@ -176,6 +176,10 @@ try {
     claudeSettings: await readFile(join(versionRoot, 'assets/native/claude/settings.json'), 'utf8'),
     codexHooks: await readFile(join(versionRoot, 'assets/native/codex/hooks.json'), 'utf8'),
   };
+  const sol = await readFile(join(versionRoot, 'assets/native/codex/sol.config.toml'), 'utf8');
+  const terra = await readFile(join(versionRoot, 'assets/native/codex/terra.config.toml'), 'utf8');
+  assert.match(sol, /"?model"? = "gpt-6\.2-sol"\s+"?model_reasoning_effort"? = "xhigh"/);
+  assert.match(terra, /"?model"? = "gpt-6\.1-terra"\s+"?model_reasoning_effort"? = "high"/);
   assert.match(native.codexConfig, /example-fixture/);
   assert.match(native.codexConfig, /model_reasoning_effort.*high/);
   assert.equal(await readFile(join(versionRoot, 'assets/AGENTS.md'), 'utf8'), rules);

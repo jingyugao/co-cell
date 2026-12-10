@@ -91,6 +91,30 @@ test('failed Agent installation does not select the staged runtime', async () =>
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('coordinator skill specifies routing cases and passes profiles to actual Codex commands', async () => {
+  const skill = await readFile(new URL('./skills/co-cell/SKILL.md', import.meta.url), 'utf8');
+  for (const phrase of [
+    /simple, read-only, or mechanical tasks; use `sol`/,
+    /complex integration, difficult debugging, and tasks whose complexity is uncertain/,
+    /model explicitly requested by the user or already selected for its CoCell Session first/,
+    /codex exec --profile terra/,
+    /codex --profile sol/,
+    /--model MODEL/,
+  ]) assert.match(skill, phrase);
+});
+
+test('CLI preserves the managed provider while letting explicit profiles and models select the model', () => {
+  const entry = { provider: 'cocell_agent_fixture', model: 'managed-default', endpoint: 'https://example.invalid/v1' };
+  for (const args of [['exec', '--profile', 'terra'], ['--profile=sol', 'exec'], ['exec', '-p', 'terra'],
+    ['exec', '--model', 'custom-model'], ['exec', '-m', 'custom-model']]) {
+    const settings = codexAgentArgs(entry, '/tmp', args);
+    assert(!settings.includes('model="managed-default"'), args.join(' '));
+    assert(settings.includes('model_provider="cocell_agent_fixture"'));
+  }
+  assert(codexAgentArgs(entry, '/tmp', ['exec', '--', '--profile']).includes('model="managed-default"'));
+  assert(codexAgentArgs(entry, '/tmp', ['exec']).includes('model="managed-default"'));
+});
+
 test('external model metadata reaches App Server without replacing built-in models', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-model-catalog-'));
   const workspace = join(root, 'workspace'), sharedDirectory = join(root, 'shared');

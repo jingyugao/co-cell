@@ -26,7 +26,7 @@ const moduleDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const assembly = z.object({
   modules: z.array(z.object({ alias: z.string().max(48), name: z.string().max(64), version: z.string().max(64),
     source: z.string().max(512), digest: moduleDigest })).min(1).max(8),
-  configs: z.array(z.object({ path: z.string().max(64), digest: moduleDigest, sources: z.array(z.string().max(64)).max(9) })).max(4),
+  configs: z.array(z.object({ path: z.string().max(64), digest: moduleDigest, sources: z.array(z.string().max(64)).max(9) })).max(6),
 });
 const pin = z.object({ kind: z.enum(['plugin', 'instructions', 'skill']), source: z.string().min(1).max(2048),
   digest: z.string().regex(/^sha256:[0-9a-f]{64}$/), version: z.string().max(256).optional() });

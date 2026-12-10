@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { STATUS_CODES, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
-import { clientFrame, connectorClose, connectorExecution, connectorV1 as v1, readsHostWorkspace, type HostExecutionOperation,
+import { clientFrame, connectorClose, connectorExecution, connectorV1 as v1, readsClaudeBackground, readsHostWorkspace, type HostExecutionOperation,
   type HostRuntimeSummary } from '../../protocol/runtime-connector.js';
 import { ConnectorError, HostRuntimeStore } from './store.js';
 
@@ -10,7 +10,7 @@ export function runtimeBearer(header?: string) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header ?? '')?.[1] ?? '';
 }
 type PendingRequest = { resolve(value: unknown): void; reject(error: Error): void; disconnected(): void };
-type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest> };
+type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; backgroundTasks: boolean; engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest> };
 type Audit = (event: string, metadata: { runtimeId?: string; generation?: number; projectId?: string; code?: string; requestId?: string; action?: string }) => void;
 export interface GatewayPeer {
   dispatch(projectId: string, operation: HostExecutionOperation, signal?: AbortSignal): Promise<unknown>;
@@ -57,7 +57,8 @@ export class HostGateway {
         socket.off('error', onError);
         const execution = request.headers[v1.executionHeader] === '1';
         const models = execution && request.headers[v1.modelsHeader] === '1';
-        const connection = this.accept(ws, token, execution, models).catch(() => { ws.terminate(); this.audit('runtime.connection_failed', {}); });
+        const backgroundTasks = execution && request.headers[v1.backgroundTasksHeader] === '1';
+        const connection = this.accept(ws, token, execution, models, backgroundTasks).catch(() => { ws.terminate(); this.audit('runtime.connection_failed', {}); });
         this.connections.add(connection);
         void connection.finally(() => this.connections.delete(connection));
       });
@@ -65,7 +66,7 @@ export class HostGateway {
     finally { clearTimeout(deadline); }
   }
 
-  private async accept(ws: WebSocket, token: string, execution: boolean, models: boolean) {
+  private async accept(ws: WebSocket, token: string, execution: boolean, models: boolean, backgroundTasks: boolean) {
     let binding: Connection | undefined;
     let pending = false;
     const deadline = setTimeout(() => ws.close(connectorClose.HEARTBEAT_TIMEOUT, 'HEARTBEAT_TIMEOUT'), v1.timeoutMs);
@@ -104,7 +105,7 @@ export class HostGateway {
     });
     try {
       const identity = await this.store.connect(token);
-      binding = { ...identity, ws, models, pending: new Map() };
+      binding = { ...identity, ws, models, backgroundTasks, pending: new Map() };
       if (ws.readyState === WebSocket.OPEN) {
         const previous = this.current.get(identity.runtimeId);
         if (previous && previous.generation >= identity.generation) ws.close(connectorClose.STALE_GENERATION, 'STALE_GENERATION');
@@ -134,6 +135,8 @@ export class HostGateway {
     const binding = this.current.get(runtimeId);
     if (this.closing || !binding || binding.generation !== generation || binding.ws.readyState !== WebSocket.OPEN) throw offline();
     if (!binding.engines?.includes(operation.agentKind)) throw new ConnectorError(409, 'ENGINE_UNAVAILABLE', '当前 Connector 未提供此执行引擎');
+    if (readsClaudeBackground(operation.action) && !binding.backgroundTasks)
+      throw new ConnectorError(409, 'BACKGROUND_TASKS_UNSUPPORTED', '请升级 Host Connector 后查看后台任务');
     if (!binding.models && (operation.action === 'claude-defaults' || operation.action === 'codex-models'
       || 'claudeConfig' in operation && operation.claudeConfig || 'codexModel' in operation && operation.codexModel))
       throw new ConnectorError(409, 'MODELS_UNSUPPORTED', '请升级 Host Connector 后选择模型');

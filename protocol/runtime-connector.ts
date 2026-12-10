@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { claudeBackgroundLogQuery, claudeBackgroundTaskId } from './claude-background-tasks.ts';
 
 export const connectorV1 = {
   register: '/api/connector/v1/register',
@@ -8,6 +9,7 @@ export const connectorV1 = {
   workspaceProjectIdHeader: 'x-cocell-workspace-project-id',
   executionHeader: 'x-cocell-connector-execution',
   modelsHeader: 'x-cocell-connector-models',
+  backgroundTasksHeader: 'x-cocell-connector-background-tasks',
   pairingCodes: '/api/runtimes/pairing-codes',
   heartbeatMs: 10_000,
   timeoutMs: 30_000,
@@ -105,6 +107,9 @@ export const executionOperation = z.discriminatedUnion('action', [
   nativeConversationDiscovery.extend({ action: z.literal('discover') }),
   nativeConversationImport.extend({ action: z.literal('import'), sessionId: z.uuid() }),
   conversation.extend({ action: z.literal('history'), cursor, limit: z.number().int().min(1).max(20).optional() }),
+  conversation.extend({ action: z.literal('claude-background-tasks'), agentKind: z.literal('claude-code'), nativeId: z.uuid().optional() }),
+  conversation.extend({ action: z.literal('claude-background-log'), agentKind: z.literal('claude-code'), nativeId: z.uuid().optional(),
+    taskId: claudeBackgroundTaskId, ...claudeBackgroundLogQuery.shape }),
   conversation.extend({ action: z.literal('claude-writer'), agentKind: z.literal('claude-code'), mode: claudeWriterMode,
     confirmUnanchored: z.literal(true).optional() }),
   mutation.extend({ action: z.literal('submit'), prompt: z.string().min(1).max(200_000), claudeConfig: claudeConfig.optional(),
@@ -115,8 +120,10 @@ export const executionOperation = z.discriminatedUnion('action', [
 ]).refine(value => (!('claudeConfig' in value && value.claudeConfig) || value.agentKind === 'claude-code')
   && (!('codexModel' in value && value.codexModel) || value.agentKind === 'codex'));
 export type HostExecutionOperation = z.infer<typeof executionOperation>;
+export const readsClaudeBackground = (action: HostExecutionOperation['action']) =>
+  action === 'claude-background-tasks' || action === 'claude-background-log';
 export const readsHostWorkspace = ({ action }: HostExecutionOperation) =>
-  action === 'discover' || action === 'history' || action === 'claude-defaults' || action === 'codex-models';
+  action === 'discover' || action === 'history' || action === 'claude-defaults' || action === 'codex-models' || readsClaudeBackground(action);
 export const executionEnvelope = z.strictObject({ projectId: z.uuid(), operation: executionOperation });
 export const executionResult = z.strictObject({ type: z.literal('executionResult'), generation: z.number().int().positive(), id: z.uuid() });
 export const clientFrame = z.union([heartbeatFrame,

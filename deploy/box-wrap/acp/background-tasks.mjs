@@ -1,0 +1,260 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { createClaudeTaskHistoryReader } from './native-history.mjs';
+import { observeClaudeWriters } from './native-writer.mjs';
+
+const exec = promisify(execFile);
+const logBytes = 16 * 1024;
+const taskLimit = 40;
+const idPattern = /^[a-z0-9][a-z0-9_-]{0,95}$/i;
+const nativeIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const active = status => status === 'running' || status === 'waiting';
+const terminal = status => ['completed', 'failed', 'stopped', 'cancelled'].includes(status);
+const statuses = new Map([
+  ['working', 'running'], ['running', 'running'], ['blocked', 'waiting'],
+  ['waiting', 'waiting'],
+  ['completed', 'completed'], ['done', 'completed'], ['failed', 'failed'], ['error', 'failed'],
+  ['stopped', 'stopped'], ['killed', 'stopped'], ['cancelled', 'cancelled'], ['canceled', 'cancelled'],
+]);
+const statusOf = value => statuses.get(value?.toLowerCase());
+const text = value => typeof value === 'string' ? value.trim().slice(0, 512) || undefined : undefined;
+const date = value => {
+  const ms = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : undefined;
+};
+const hash = value => createHash('sha256').update(value).digest('base64url');
+const slug = cwd => cwd.replace(/[^a-zA-Z0-9]/g, '-');
+const within = (root, path) => {
+  const route = relative(root, path);
+  return !isAbsolute(route) && route !== '..' && !route.startsWith('..' + sep);
+};
+
+function cliJob(row, daemonReachable) {
+  const status = statusOf(text(row.state)) ?? 'unknown';
+  const reachable = Number.isSafeInteger(row.pid) && row.pid > 0 || daemonReachable;
+  return { id: row.id, sessionId: typeof row.sessionId === 'string' && nativeIdPattern.test(row.sessionId) ? row.sessionId : undefined,
+    name: text(row.name), action: text(row.waitingFor) ?? text(row.detail) ?? (row.status === 'busy' ? '正在处理' : undefined),
+    summary: text(row.summary), startedAt: date(row.startedAt), lastActivityAt: date(row.lastActivityAt ?? row.updatedAt),
+    status: active(status) && !reachable ? 'unknown' : status };
+}
+
+function taskFiles(configDirectory, workspace, task) {
+  const { cwd, sessionId, id, outputFile, outputCwd } = task;
+  const candidates = [...new Set([cwd, outputCwd, workspace].filter(path => path && within(workspace, path)))];
+  const subagents = candidates.map(path => join(configDirectory, 'projects', slug(path), sessionId, 'subagents', 'agent-' + id + '.jsonl'));
+  const tempRoots = [tmpdir(), join(configDirectory, 'tmp'), process.env.CLAUDE_CODE_TMPDIR].filter(Boolean);
+  const taskDirectories = [...new Set([sessionId, ...candidates.map(path => join(slug(path), sessionId))])];
+  const tempOutputs = tempRoots.flatMap(root => taskDirectories.map(prefix =>
+    join(root, 'claude-' + process.getuid(), prefix, 'tasks', id + '.output')));
+  const output = outputFile && resolve(outputCwd ?? cwd, outputFile);
+  return [...new Set([...(tempOutputs.includes(output) ? [output] : []), ...tempOutputs, ...subagents])];
+}
+
+// Validate the opened file as well as its path. A transcript may contain arbitrary
+// filenames, and Claude's own subagent .output symlinks use the known JSONL fallback.
+async function openOutput(paths) {
+  for (const path of paths) {
+    let file;
+    try {
+      if (await realpath(path) !== path) continue;
+      file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const stat = await file.stat({ bigint: true });
+      if (stat.isFile() && stat.size <= BigInt(Number.MAX_SAFE_INTEGER) &&
+          (process.platform !== 'linux' || await realpath('/proc/self/fd/' + file.fd) === path)) return { file, stat };
+    } catch { /* The native output can be missing or inaccessible. */ }
+    await file?.close();
+  }
+}
+
+async function readBytes(file, size, start) {
+  const bytes = Buffer.alloc(size);
+  for (let offset = 0; offset < size;) {
+    const { bytesRead } = await file.read(bytes, offset, size - offset, start + offset);
+    if (!bytesRead) throw new Error('Claude output changed while reading');
+    offset += bytesRead;
+  }
+  return bytes;
+}
+
+const isContinuation = byte => (byte & 0xc0) === 0x80;
+
+async function filePage({ file, stat }, key, cursor) {
+  try {
+    const size = Number(stat.size);
+    const cursorAt = async offset => {
+      const anchor = await readBytes(file, Math.min(256, offset), Math.max(0, offset - 256));
+      const identity = `${key}:${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${offset}:${hash(anchor)}`;
+      return `file.${offset}.${hash(identity)}`;
+    };
+    const offset = Number(/^file\.(\d+)\.[\w-]+$/.exec(cursor ?? '')?.[1]);
+    const append = Number.isSafeInteger(offset) && offset <= size && await cursorAt(offset) === cursor;
+    const start = append ? offset : Math.max(0, size - logBytes);
+    let end = Math.min(size, start + logBytes);
+    const paged = end < size;
+    const bytes = await readBytes(file, Math.min(size, end + 4) - start, start);
+    // Complete a code point at a page boundary, and avoid consuming a partial
+    // code point just appended by the writer. The next read can finish it.
+    if (end < size) while (end < start + bytes.length && isContinuation(bytes[end - start])) end++;
+    if (end === size && bytes.length) {
+      let last = bytes.length - 1;
+      while (last > 0 && isContinuation(bytes[last])) last--;
+      const lead = bytes[last];
+      const width = lead >= 0xf0 && lead <= 0xf4 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc2 ? 2 : 1;
+      if (lead <= 0xf4 && bytes.length - last < width) end = Math.max(start, start + last);
+    }
+    let first = 0;
+    if (!append && start > 0) while (first < end - start && isContinuation(bytes[first])) first++;
+    return { status: 'available', text: bytes.subarray(first, end - start).toString('utf8'),
+      cursor: await cursorAt(end), reset: !append, hasMore: paged && end < size };
+  } finally { await file.close(); }
+}
+
+export function createClaudeBackgroundTasks({ workspace, configDirectory, command, env }) {
+  const readHistory = createClaudeTaskHistoryReader(configDirectory);
+  const recent = new Map();
+  const tails = new Map();
+  let cached, pending;
+
+  async function run(args, signal, timeout = 4000) {
+    if (!workspace) throw new Error('Claude workspace unavailable');
+    return (await exec(command ?? 'claude', args, {
+      cwd: workspace, env: { ...env(), DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1' },
+      signal, timeout, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
+    })).stdout;
+  }
+
+  async function jobs() {
+    if (pending) return pending;
+    if (cached && Date.now() - cached.at < 1500) return cached;
+    pending = (async () => {
+      let rows;
+      const observedAt = Date.now();
+      try {
+        const data = JSON.parse(await run(['agents', '--json', '--all']));
+        if (!Array.isArray(data)) throw new Error('Invalid Claude agents response');
+        const root = await realpath(workspace);
+        const inScope = [];
+        for (const row of data) {
+          if (row?.kind !== 'background' || typeof row.id !== 'string' || !idPattern.test(row.id) ||
+              typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || !within(root, resolve(row.cwd))) continue;
+          const cwd = await realpath(row.cwd).catch(error => error.code === 'ENOENT' ? resolve(row.cwd) : undefined);
+          if (!cwd || !within(root, cwd)) continue;
+          inScope.push(row);
+        }
+        // PTY-backed shell jobs can be working without a CLI-reported PID.
+        const daemonReachable = inScope.some(row => active(statusOf(text(row.state))) && !row.pid)
+          && await run(['daemon', 'status'], undefined, 1500).then(() => true, () => false);
+        rows = new Map();
+        for (const row of inScope) {
+          const job = cliJob(row, daemonReachable);
+          const previous = recent.get(job.id)?.task;
+          job.lastActivityAt ??= previous && (job.status !== previous.status || job.action !== previous.action) ?
+            date(observedAt) : previous?.lastActivityAt ?? job.startedAt;
+          rows.set(job.id, job);
+        }
+        // Retain recent observations briefly when a job disappears without a terminal state.
+        const newest = [...rows.values()].sort(order).slice(0, taskLimit);
+        rows = new Map(newest.map(row => [row.id, row]));
+        for (const row of newest) { recent.delete(row.id); recent.set(row.id, { seen: observedAt, task: row }); }
+      } catch { rows = undefined; }
+      for (const [id, value] of recent) if (observedAt - value.seen > 5 * 60_000) recent.delete(id);
+      while (recent.size > taskLimit) recent.delete(recent.keys().next().value);
+      const tasks = [...recent.values()].map(({ task }) => rows?.get(task.id) ?? {
+        ...task, status: terminal(task.status) ? task.status : 'unknown',
+      });
+      return { at: Date.now(), status: rows ? 'available' : 'unavailable', tasks, current: rows };
+    })().then(result => cached = result).finally(() => { pending = undefined; });
+    return pending;
+  }
+
+  function order(a, b) {
+    return Number(active(b.status)) - Number(active(a.status)) ||
+      (b.lastActivityAt ?? b.startedAt ?? '').localeCompare(a.lastActivityAt ?? a.startedAt ?? '');
+  }
+
+  async function inspect(state) {
+    const history = state?.threadId && state.cwd ? readHistory(state.cwd, state.threadId).catch(error =>
+      error.code === 'ENOENT' && !state.importSource ? [] : null) : [];
+    const [observed, native] = await Promise.all([jobs(), history]);
+    const entries = new Map(observed.tasks.map(task => [task.id, { task, cli: true, current: observed.current?.has(task.id) }]));
+    const bySession = new Map();
+    for (const entry of entries.values()) {
+      const id = entry.task.sessionId;
+      if (id) bySession.set(id, bySession.has(id) ? null : entry);
+    }
+    let writer;
+    for (const item of native ?? []) {
+      const entry = entries.get(item.id) ?? bySession.get(item.childSessionId ?? item.id);
+      const previous = entry?.task;
+      const reported = statusOf(item.status);
+      const activity = date(item.lastActivityAt);
+      let status = previous?.status ?? 'unknown';
+      if (terminal(reported) && (status === 'unknown' || (activity ?? '') >= (previous?.lastActivityAt ?? ''))) status = reported;
+      if (!entry && !terminal(reported) && item.startedAt) {
+        writer ??= await observeClaudeWriters(configDirectory, item.sessionId).catch(() => false);
+        if (writer) status = reported === 'waiting' ? 'waiting' : 'running';
+      }
+      const task = { id: previous?.id ?? item.id, sessionId: previous?.sessionId ?? item.childSessionId ?? item.sessionId,
+        status, name: previous?.name ?? item.description, action: previous?.action ?? (active(status) ? item.description : undefined),
+        startedAt: previous?.startedAt ?? date(item.startedAt),
+        lastActivityAt: [previous?.lastActivityAt, activity].filter(Boolean).sort().at(-1),
+        summary: item.summary ?? previous?.summary };
+      entries.set(task.id, { ...entry, task, native: item });
+    }
+    return { status: observed.status, historyUnavailable: native === null || undefined, entries };
+  }
+
+  return {
+    async list(state) {
+      const { entries, ...result } = await inspect(state);
+      const newest = [...entries.values()].sort((a, b) => order(a.task, b.task)).slice(0, taskLimit);
+      const tasks = await Promise.all(newest.map(async ({ task, native }) => {
+        if (!native || terminal(task.status)) return task;
+        const output = await openOutput(taskFiles(configDirectory, workspace, native));
+        if (!output) return task;
+        await output.file.close();
+        const modified = output.stat.mtime.toISOString();
+        return modified > (task.lastActivityAt ?? '') ? { ...task, lastActivityAt: modified } : task;
+      }));
+      tasks.sort(order);
+      return { ...result, tasks };
+    },
+    async logs(state, webId, id, cursor, signal) {
+      const { entries, status, historyUnavailable } = await inspect(state);
+      signal.throwIfAborted();
+      const entry = entries.get(id);
+      if (!entry) return status === 'unavailable' || historyUnavailable ? { status: 'unavailable' } : undefined;
+      const key = webId + ':' + id;
+      if (entry.native) {
+        const output = await openOutput(taskFiles(configDirectory, workspace, entry.native));
+        if (output) return filePage(output, key, cursor).catch(() => ({ status: 'unavailable' }));
+      }
+      if (!entry.cli) return { status: 'missing' };
+      if (!entry.current) return { status: 'unavailable' };
+      try {
+        // Claude's CLI exposes a recent terminal window. Cache only bounded
+        // windows behind opaque cursors so append-only responses omit old bytes.
+        const tail = (await run(['logs', id], signal)).slice(-logBytes).replace(/^[\uDC00-\uDFFF]/, '');
+        const saved = tails.get(cursor);
+        const before = saved?.key === key ? saved.tail : undefined;
+        let offset = before !== undefined && tail.startsWith(before) ? before.length : -1;
+        if (offset < 0 && before) {
+          const anchor = before.slice(-256);
+          const index = tail.lastIndexOf(anchor);
+          const overlap = index + anchor.length;
+          if (index >= 0 && before.endsWith(tail.slice(0, overlap))) offset = overlap;
+        }
+        const next = tail === before ? cursor : 'cli.' + randomUUID();
+        tails.delete(next);
+        tails.set(next, { key, tail });
+        if (tails.size > 128) tails.delete(tails.keys().next().value);
+        return { status: 'available', text: tail.slice(Math.max(offset, 0)), reset: offset < 0, cursor: next };
+      } catch (error) { return { status: error.killed || error.code === 'ENOENT' ? 'unavailable' : 'missing' }; }
+    },
+  };
+}

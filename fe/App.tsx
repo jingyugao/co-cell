@@ -23,6 +23,7 @@ import { api, ApiError, errorMessage as message } from './lib/api';
 import { completePageLoad, markPageLoad, pageLoadFailure, setPageLoadSession } from './lib/page-load';
 import { readRoute, resolveSelection, routeUrl, type Page, type Selection } from './lib/navigation';
 import ConversationHistory from './features/chat/ConversationHistory';
+import ClaudeBackgroundTasks from './features/chat/ClaudeBackgroundTasks';
 import type { FileSelection } from './features/chat/Markdown';
 import { SubagentHistoryButton, useSubagentConversations } from './features/chat/SubagentConversations';
 import SettingsModal from './features/chat/SettingsModal';
@@ -451,6 +452,9 @@ export default function App() {
   const sandboxBlocked = sandboxNotReady && !waking && !(project && canAutoResumeProject(project));
   const environmentPending = sandboxNotReady && (waking || resumingProject === project?.id || sandboxView?.state === 'processing' || !entry.error && entry.pending);
   const running = session?.status === 'running';
+  const lastTaskNotification = session?.agentKind === 'claude-code'
+    ? session.turns.filter(turn => turn.turnOrigin === 'task_notification').at(-1) : undefined;
+  const taskRevision = JSON.stringify([streamConnected, session?.status, lastTaskNotification?.id, lastTaskNotification?.completedAt]);
   const subagentSessionId = page === 'chat' && !watchMode && session?.id === selected
     && session?.threadId ? session.id : null;
   const subagentHistory = useSubagentConversations(subagentSessionId, running, !sandboxNotReady);
@@ -888,6 +892,8 @@ export default function App() {
         onManage={() => navigate('projects', { sessionId: null, projectId: project.id }, false, true)} />
       : <main className='main-pane'>
 	      <header className='topbar'><button className='icon-button mobile-only' aria-label='打开导航' onClick={() => setSidebar(true)}><Icon name='menu' /></button><div className='breadcrumbs'><span title={project ? projectDisplayName(project) : undefined}>{project ? projectDisplayName(project) : (settings ? basename(settings.workingDirectory) : 'CoCell')}</span><span className='slash'>/</span><strong>{session?.title || '新建会话'}</strong></div><div className='topbar-actions'>
+        {session?.id === selected && session?.agentKind === 'claude-code' &&
+          <ClaudeBackgroundTasks key={'background:' + session.id} sessionId={session.id} revision={taskRevision} />}
         {subagentSessionId && session && <SubagentHistoryButton key={subagentSessionId} sessionId={subagentSessionId}
           history={subagentHistory} ready={!sandboxNotReady}
           projectId={session.settings.executionMode === 'sandbox' ? session.projectId : undefined}

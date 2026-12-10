@@ -3,6 +3,7 @@ import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../
 import type { Session, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
+import { claudeBackgroundLog, claudeBackgroundPath, claudeBackgroundTasks, type ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 
 /** Reserved for the project-local ACP host. Browser previews must never route to this port. */
 export const CLAUDE_HOST_PORT = 4501;
@@ -59,6 +60,13 @@ export class ClaudeBoxClient {
       if (!(error instanceof HttpError) || error.status !== 404 || !this.readLegacyDefaults) throw error;
       return (await this.readLegacyDefaults(box, signal)).model;
     }
+  }
+
+  async backgroundTasks(box: string, session: string, signal: AbortSignal, log?: ClaudeBackgroundLogRequest) {
+    const response = await this.request(box, claudeBackgroundPath(session, log), { signal });
+    const result = (log ? claudeBackgroundLog : claudeBackgroundTasks).safeParse(await response.json());
+    if (!result.success) throw new HttpError(502, 'Claude 后台任务响应无效');
+    return result.data;
   }
 
   async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal): Promise<{snapshot: Snapshot; etag?: string} | undefined> {

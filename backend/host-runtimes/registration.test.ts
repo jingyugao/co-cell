@@ -148,7 +148,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const { credential } = await (await f.pair(await f.code())).json();
   const workspace = await (await f.workspace(credential, '/repo/models')).json() as WorkspaceRegistration;
   const ws = new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
-    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1', [v1.modelsHeader]: '1' } });
+    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1', [v1.modelsHeader]: '1', [v1.backgroundTasksHeader]: '1' } });
   const { generation } = JSON.parse((await once(ws, 'message'))[0].toString());
   ws.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['codex', 'claude-code'],
     workspace: { workspaceId: workspace.workspaceId, projectId: workspace.projectId, path: workspace.path } }));
@@ -161,6 +161,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   let historyRevision = '1'.repeat(64);
   let holdFragment = false;
   let requestedFragment = false;
+  const backgroundReads: any[] = [];
   const fragmentCursor = 'fragment:00000000-0000-4000-8000-000000000001:524288';
   const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
   const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
@@ -175,9 +176,12 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       return;
     }
     if (operation.action === 'submit') submitted.push(operation);
+    if (operation.action.startsWith('claude-background-')) backgroundReads.push(operation);
     if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
+      : operation.action === 'claude-background-tasks' ? { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] }
+      : operation.action === 'claude-background-log' ? { status: 'available', text: 'increment', cursor: 'next', reset: false }
       : operation.action === 'import' ? { nativeId, ...(operation.agentKind === 'claude-code' && { title: '<local-command-caveat>bad title' }) } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
       : operation.action === 'claude-writer' ? { claudeWriter: writer }
       : { nativeId, turns: operation.agentKind === 'claude-code' ? operation.cursor?.endsWith('before:first') ? [olderTurn] : claudeTurns : [],
@@ -206,6 +210,14 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       assert.deepEqual((await handoff.json()).claudeWriter, { mode: 'terminal', owner: 'idle' });
       const refreshed = await (await f.request(path, 'GET', operator)).json();
       assert.deepEqual(refreshed.claudeWriter, writer);
+      assert.deepEqual(await (await f.request(path + '/background-tasks', 'GET', operator)).json(),
+        { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] });
+      assert.deepEqual(await (await f.request(path + '/background-tasks/job-1/logs?cursor=prior', 'GET', operator)).json(),
+        { status: 'available', text: 'increment', cursor: 'next', reset: false });
+      assert.deepEqual(backgroundReads.map(({ action, taskId, cursor, nativeId }) => [action, taskId, cursor, nativeId]), [
+        ['claude-background-tasks', undefined, undefined, ids['claude-code']],
+        ['claude-background-log', 'job-1', 'prior', ids['claude-code']],
+      ]);
       assert.equal(refreshed.title, 'real first question');
       assert.equal(f.db.prepare('SELECT title FROM sessions WHERE id=?').get(session.id)?.title, 'real first question');
       const controller = new AbortController();
@@ -339,6 +351,8 @@ test('Gateway addresses an authorized Workspace and fences in-flight operations 
     return once(socket, 'message');
   };
   await announce(ws, first.generation, workspace);
+  await assert.rejects(f.gateway.dispatch(workspace.projectId, { action: 'claude-background-tasks', agentKind: 'claude-code',
+    sessionId: '77c913e5-df9d-4872-99e7-1d122e44e04b' }), { code: 'BACKGROUND_TASKS_UNSUPPORTED' });
   await assert.rejects(f.gateway.dispatch(other.projectId, { action: 'discover', agentKind: 'codex' }), { code: 'RUNTIME_OFFLINE' });
 
   const nextFrame = once(ws, 'message');

@@ -27,6 +27,7 @@ import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
 import { projectOverview } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
+import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import { runTurn } from '../execution/runner.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
@@ -1557,6 +1558,21 @@ export class SessionManager {
       if (!result) throw new HttpError(404, '压缩内容尚未保存或已不可用，请稍后重试');
       return result;
     } finally { read.release(); }
+  }
+
+  async backgroundTasks(id: string, signal: AbortSignal, log?: ClaudeBackgroundLogRequest) {
+    if (this.deleting.has(id)) throw new HttpError(409, '会话正在删除');
+    const stored = await this.state.getSession(id);
+    if (!stored) throw new HttpError(404, '会话不存在');
+    const session = await this.refreshSessionSandbox(stored);
+    if (session.agentKind !== 'claude-code') throw new HttpError(404, '此会话没有 Claude 后台任务');
+    signal.throwIfAborted();
+    if (this.registeredHostSession(session)) return this.requireRegisteredHost().backgroundTasks(session, signal, log);
+    if (session.settings.executionMode !== 'sandbox' || !session.sandbox || !this.claude)
+      throw new HttpError(503, 'Claude 运行环境暂不可用');
+    const box = await querySandbox(this.sandbox, session.sandbox, true);
+    if (box.status !== 'ready') throw new HttpError(503, 'Claude Sandbox 当前不可用');
+    return this.claude.backgroundTasks(box.id, session.id, signal, log);
   }
 
   async subagents(id: string): Promise<SubagentConversation[]> {

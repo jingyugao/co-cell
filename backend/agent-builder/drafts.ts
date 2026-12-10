@@ -104,7 +104,7 @@ const productFiles = [
   'codex/sol.config.toml', 'codex/terra.config.toml',
   'tool-client.mjs', 'tools/cocell-proxy', 'api-resource-client.mjs', 'protected-tool.mjs', 'oss-archive-restore.mjs',
   'install-retain-hooks.mjs', 'hooks/codex-exec-link.mjs', 'skills/co-cell/SKILL.md',
-  'acp/host.mjs', 'acp/server.mjs', 'acp/native-history.mjs', 'acp/native-writer.mjs', 'acp/model-settings.mjs', 'acp/questions.mjs',
+  'acp/host.mjs', 'acp/server.mjs', 'acp/native-history.mjs', 'acp/native-writer.mjs', 'acp/model-settings.mjs', 'acp/questions.mjs', 'acp/background-tasks.mjs',
 ];
 
 export const builtinPaths = [

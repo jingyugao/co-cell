@@ -210,7 +210,7 @@ def pack(artifacts, node, output, assets=None):
                    'root=${0%/*}/..\nexec "$root/bin/node" "$root/agent-cli.mjs" ' + kind + ' "$@"')
         for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs",
                      "acp/host.mjs", "acp/server.mjs", "acp/native-history.mjs", "acp/native-writer.mjs", "acp/model-settings.mjs",
-                     "acp/questions.mjs", "hooks/codex-exec-link.mjs"):
+                     "acp/questions.mjs", "acp/background-tasks.mjs", "hooks/codex-exec-link.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)
         (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$PATH:$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { readClaudeModelSettings } from './model-settings.mjs';
 import { createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 import { observeClaudeWriters } from './native-writer.mjs';
+import { createClaudeBackgroundTasks } from './background-tasks.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -29,6 +30,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
   const readNotifications = createClaudeNotificationReader(configDirectory);
   const readHistory = createClaudeHistoryReader(configDirectory);
+  const background = createClaudeBackgroundTasks({ workspace, configDirectory, command: claude,
+    env: () => workerEnv(undefined, true) });
   const authorization = local ? Buffer.from('Bearer ' + localToken) : undefined;
   if (local && (!/^[!-~]{32,}$/.test(localToken) || !workspace || await realpath(workspace) !== workspace))
     throw new Error('A capability token and canonical local workspace are required');
@@ -649,6 +652,26 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'cursor')) throw failure(400, '请求格式无效');
       return nativeConversations(body.cursor);
     }
+    const backgroundPath = /^\/sessions\/([^/]+)\/background-tasks(?:\/([a-z0-9][a-z0-9_-]{0,95})\/logs)?$/i.exec(url.pathname);
+    if (req.method === 'GET' && backgroundPath) {
+      const [, id, taskId] = backgroundPath;
+      ensureId(id);
+      if (!workspace) throw failure(503, 'Claude 工作目录暂不可用');
+      const state = sessions.get(id);
+      const nativeId = url.searchParams.get('nativeId');
+      if (nativeId && nativeId !== state?.threadId) throw failure(409, 'Claude 原生会话绑定不匹配', 'BINDING_CONFLICT');
+      if (!taskId) return background.list(state);
+      const cursor = url.searchParams.get('cursor');
+      if (cursor?.length > 128) throw failure(400, '日志游标无效');
+      const controller = new AbortController();
+      const disconnect = () => controller.abort();
+      res.once('close', disconnect);
+      try {
+        const result = await background.logs(state, id, taskId, cursor, controller.signal);
+        if (!result) throw failure(404, '后台任务不存在');
+        return result;
+      } finally { res.off('close', disconnect); }
+    }
     const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|binding|import|writer))?$/.exec(url.pathname);
     if (!match) throw failure(404, '未找到');
     const [, group, id, action] = match;
@@ -1003,9 +1026,10 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   }
   server = createServer((req, res) => {
     void handle(req, res).then(value => {
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value));
     }).catch(error => {
+      if (res.destroyed) return;
       res.writeHead(error.status ?? 500, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify({ error: error.status ? error.message : 'Claude 运行时请求失败', code: error.code }));
     });

@@ -11,11 +11,11 @@ function transcriptPath(configDirectory, cwd, sessionId) {
   return join(configDirectory, 'projects', project, sessionId + '.jsonl');
 }
 
-async function readTranscript(path, project, cached) {
+async function readTranscript(path, project, cached, limit = Number.MAX_SAFE_INTEGER) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat({ bigint: true });
-    if (!info.isFile() || info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('原生会话历史不可读取或过大');
+    if (!info.isFile() || info.size > BigInt(limit)) throw new Error('原生会话历史不可读取或过大');
     const version = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
     if (cached?.version === version) return cached;
     // Read only the size observed at open, even if Claude keeps appending.
@@ -208,6 +208,87 @@ function notificationPrompt(content) {
   return ['后台任务通知', task, labels[status]].filter(Boolean).join(' · ');
 }
 
+function notificationFields(header) {
+  const field = name => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i').exec(header)?.[1]?.trim() || undefined;
+  return { id: field('task-id'), status: field('status'), outputFile: field('output-file'),
+    summary: field('summary'), result: field('result') };
+}
+
+function launchedTask(record, tools) {
+  const result = record.toolUseResult;
+  for (const part of contentParts(record) ?? []) {
+    if (part?.type !== 'tool_result' || part.is_error) continue;
+    const tool = tools.get(part.tool_use_id);
+    const header = typeof part.content === 'string' ? part.content :
+      Array.isArray(part.content) ? part.content.find(value => value?.type === 'text')?.text : undefined;
+    const output = typeof header === 'string' ? header.slice(0, 4096) : '';
+    const agentId = tool && /^(?:\*\*Async agent\*\*|Async agent) launched successfully[.\s]/.test(output)
+      ? /^agentId:\s*([a-z0-9_-]+)\b/im.exec(output)?.[1] : undefined;
+    const id = result?.backgroundTaskId ?? (result?.isAsync === true ? result.agentId : agentId);
+    if (id) return { id, description: result?.description ?? tool,
+      outputFile: result?.outputFile ?? result?.output_file ?? /^output_file:[ \t]*(.+)$/m.exec(output)?.[1]?.trim() };
+  }
+}
+
+/** Task metadata from the same verified transcript as conversation history. */
+export function createClaudeTaskHistoryReader(configDirectory) {
+  const cache = new Map();
+  return async (cwd, sessionId) => {
+    const path = transcriptPath(configDirectory, cwd, sessionId);
+    const entry = await readTranscript(path, bytes => {
+      const tasks = new Map(), tools = new Map();
+      for (const record of transcriptRecords(bytes, cwd, sessionId, true)) {
+        if (record.isSidechain || record.sessionId !== sessionId) continue;
+        const event = record.type === 'system' ? record.subtype : record.type;
+        let item;
+        if (record.type === 'assistant') {
+          for (const part of contentParts(record) ?? []) {
+            if (part?.type !== 'tool_use' || !['Agent', 'Task', 'Bash'].includes(part.name) || typeof part.id !== 'string') continue;
+            const description = part.input?.description;
+            tools.set(part.id, typeof description === 'string' ? description.slice(0, 512) : part.name);
+            if (tools.size > 500) tools.delete(tools.keys().next().value);
+          }
+        } else if (event === 'task_started' || event === 'task_progress' || event === 'task_notification') {
+          item = { id: record.task_id ?? record.taskId, description: record.description, status: record.status,
+            outputFile: record.output_file ?? record.outputFile, summary: record.summary, sessionId: record.task_session_id ?? record.taskSessionId };
+        } else if (record.type === 'user' && record.turnOrigin === 'task_notification') {
+          const header = contentParts(record)?.find(part => part?.type === 'text')?.text;
+          if (typeof header === 'string' && header.startsWith('<task-notification>')) item = notificationFields(header);
+        } else if (record.type === 'user') item = launchedTask(record, tools);
+        if (typeof item?.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,95}$/i.test(item.id)) continue;
+        const task = tasks.get(item.id) ?? { id: item.id, sessionId, cwd };
+        const terminal = event === 'task_notification' || record.turnOrigin === 'task_notification';
+        if (validTimestamp(record.timestamp)) {
+          if (event === 'task_started' && task.status && !['running', 'waiting'].includes(task.status)) {
+            delete task.startedAt;
+            delete task.status;
+            delete task.summary;
+          }
+          if (!terminal && !task.startedAt) task.startedAt = record.timestamp;
+          task.lastActivityAt = record.timestamp;
+        }
+        if (typeof item.description === 'string') task.description = item.description.slice(0, 512);
+        if (typeof item.status === 'string') task.status = item.status;
+        if (typeof (item.summary ?? item.result) === 'string') task.summary = (item.summary ?? item.result).slice(0, 512);
+        if (idPattern.test(item.sessionId ?? '')) task.childSessionId = item.sessionId;
+        if (typeof record.cwd === 'string' && isAbsolute(record.cwd)) task.cwd = record.cwd;
+        if (typeof item.outputFile === 'string' && item.outputFile.length <= 4096) {
+          task.outputFile = item.outputFile;
+          task.outputCwd = task.cwd;
+        }
+        tasks.delete(task.id);
+        tasks.set(task.id, task);
+        if (tasks.size > 100) tasks.delete(tasks.keys().next().value);
+      }
+      return [...tasks.values()];
+    }, cache.get(path), 64 * 1024 * 1024);
+    cache.delete(path);
+    cache.set(path, entry);
+    if (cache.size > 16) cache.delete(cache.keys().next().value);
+    return entry.value;
+  };
+}
+
 function projectNotifications(records) {
   const nodes = new Map();
   const inputs = [];
@@ -253,7 +334,7 @@ function projectNotifications(records) {
       for (const part of text) messages.get(key).add(part);
     }
     const header = input.content?.find(part => part?.type === 'text')?.text ?? '';
-    const field = name => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i').exec(header)?.[1]?.trim() || undefined;
+    const { summary, result, outputFile } = notificationFields(header);
     const reports = [];
     for (const node of branch) for (const part of node.content ?? []) {
       if (part?.type === 'tool_result') {
@@ -262,8 +343,8 @@ function projectNotifications(records) {
       }
     }
     turns.push({ id: input.id, turnOrigin: 'task_notification', prompt: input.prompt, images: [], status: 'completed',
-      taskNotification: { reporting: end?.terminal ? 'completed' : 'incomplete', summary: field('summary'), result: field('result'), report: reports.join('\n\n') || undefined },
-      outputFile: field('output-file'),
+      taskNotification: { reporting: end?.terminal ? 'completed' : 'incomplete', summary, result, report: reports.join('\n\n') || undefined },
+      outputFile,
       items: [...messages].map(([id, parts]) => ({ id, type: 'agent_message', text: [...parts].join('\n\n') })),
       startedAt: input.timestamp, ...(end?.terminal && validTimestamp(end.timestamp) ? { completedAt: end.timestamp } : {}) });
   }

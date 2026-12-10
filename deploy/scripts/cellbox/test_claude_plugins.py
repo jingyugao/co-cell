@@ -47,6 +47,8 @@ class ClaudePluginReleaseTest(unittest.TestCase):
                                      (release.PRODUCT / "project-cli.mjs").read_bytes())
                     self.assertEqual(bundle.extractfile("acp/native-writer.mjs").read(),
                                      (release.PRODUCT / "acp/native-writer.mjs").read_bytes())
+                    self.assertEqual(bundle.extractfile("acp/background-tasks.mjs").read(),
+                                     (release.PRODUCT / "acp/background-tasks.mjs").read_bytes())
                     path = declaration["path"]
                     self.assertTrue(bundle.getmember(path + "/empty").isdir())
                     self.assertEqual(bundle.getmember(path + "/worker").mode, 0o755)

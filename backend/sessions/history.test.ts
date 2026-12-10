@@ -94,7 +94,10 @@ test('Claude GET and SSE project incomplete and completed notifications from the
     const first = lines.slice(0, 13).join('\n') + '\n';
     await writeFile(transcript, first);
     // An unusable adapter proves reads only need the persisted files.
-    host = await startClaudeAcpHost({ directory: stateDirectory, port: 0, command: join(f.directory, 'no-adapter') });
+    const claude = join(f.directory, 'fake-claude');
+    await writeFile(claude, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+    host = await startClaudeAcpHost({ directory: stateDirectory, workspace: f.directory, claude, port: 0,
+      command: join(f.directory, 'no-adapter') });
     const boxUrl = `http://127.0.0.1:${host.port}`;
     const client = new ClaudeBoxClient(async () => ({ url: boxUrl, headers: {} }));
     f.runtime.querySandbox = async sandbox => ({ ...sandbox, status: 'ready' });
@@ -104,6 +107,11 @@ test('Claude GET and SSE project incomplete and completed notifications from the
     const app = new Hono();
     installSessionsRoutes(app, manager, {} as AppConfig);
     const path = '/api/sessions/' + webId;
+    const tasks = await app.request(path + '/background-tasks');
+    assert.equal(tasks.status, 200);
+    assert.equal(tasks.headers.get('cache-control'), 'no-store');
+    assert.equal((await tasks.json()).tasks.find((task: { id: string }) => task.id === 'fixture-first')?.status, 'completed');
+    assert.deepEqual(await (await app.request(path + '/background-tasks/fixture-first/logs')).json(), { status: 'missing' });
     const initial = (await client.snapshot('test-sandbox', webId))!;
     assert.ok(initial.etag);
     assert.deepEqual(initial.snapshot.turns.filter(turn => turn.turnOrigin !== 'task_notification'), acpTurns);

@@ -215,6 +215,36 @@ test('Claude history crosses the connector limit in bounded fragments without lo
   }
 });
 
+test('Claude background jobs traverse the connector without creating a writer binding', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-claude-jobs-'));
+  const directory = join(root, 'connector'), fake = join(root, 'claude');
+  const job = { kind: 'background', id: 'host-job', cwd: root, state: 'working', pid: process.pid };
+  await writeFile(fake, '#!/bin/sh\nif [ "$1" = agents ]; then\nprintf "%s\\n" ' + "'" + JSON.stringify([job]) + "'\n" +
+    'elif [ "$1" = logs ] && [ "$2" = host-job ]; then\nprintf "Host output\\n"\nelse\nexit 1\nfi\n', { mode: 0o700 });
+  const connector = Reflect.construct(ConnectorExecution, [directory, undefined, '/does-not-exist', fake]) as ConnectorExecution;
+  try {
+    const workspace = { workspaceId: 'a'.repeat(64), projectId: randomUUID(), path: root };
+    const session = { id: randomUUID(), projectId: workspace.projectId, agentKind: 'claude-code' } as Session;
+    const gateway = { dispatch: (_projectId: string, operation: Parameters<ConnectorExecution['execute']>[1], signal: AbortSignal) =>
+      connector.execute(workspace, operation, signal) } as unknown as HostGateway;
+    const runtime = new RegisteredHostExecution(gateway);
+    const signal = new AbortController().signal;
+    assert.deepEqual(await runtime.backgroundTasks(session, signal), {
+      status: 'available', tasks: [{ id: 'host-job', status: 'running' }],
+    });
+    const page = await runtime.backgroundTasks(session, signal, { taskId: 'host-job' });
+    assert.ok('cursor' in page);
+    assert.equal(page.text, 'Host output\n');
+    const delta = await runtime.backgroundTasks(session, signal, { taskId: 'host-job', cursor: page.cursor });
+    assert.ok('cursor' in delta);
+    assert.equal(delta.text, '');
+    await assert.rejects(runtime.backgroundTasks({ ...session, threadId: randomUUID() }, signal), { code: 'BINDING_CONFLICT' });
+  } finally {
+    await connector.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('Claude pagination is opt-in and an old connector response remains readable', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-claude-version-'));
   const connector = Reflect.construct(ConnectorExecution, [root, undefined, process.execPath, process.execPath]) as ConnectorExecution;

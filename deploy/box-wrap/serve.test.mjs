@@ -116,9 +116,10 @@ if (modes === 'codex') {
       socket.on('message', raw => messages.push(JSON.parse(raw.toString())));
       socket.send(JSON.stringify({ type: 'connected', protocolVersion: 2, generation, capabilities: ['codex-ws', 'claude-http'] }));
     });
-    await writeFile(home + '/credential', JSON.stringify({
+    const credential = JSON.stringify({
       url: 'http://127.0.0.1:' + gateway.address().port, boxId, boxGeneration: 1, credential: token,
-    }));
+    });
+    await writeFile(home + '/credential', credential);
 
     const help = await start('', 'co-cell', ['--help']).exit;
     assert.equal(help.code, 0, help.logs);
@@ -135,7 +136,7 @@ if (modes === 'codex') {
     assert.equal(agents.code, 0, agents.logs);
     assert.match(agents.logs, /^tool\ncocell_tool\nagents\n--cocell-working-directory=\/home\/agent\/workspace\n--help\n/);
     const ready = home + '/ready';
-    const instance = start(ready);
+    const instance = start(ready, '/release/co-cell', ['serve'], '');
     t.after(() => instance.child.kill('SIGTERM'));
     await until(() => existsSync(appStartup), 'fake App Server listening');
     assert.equal(attempts, 0);
@@ -191,6 +192,7 @@ if (modes === 'codex') {
 
     // An unbound restart can become ready without the Gateway.
     await writeConfig('normal');
+    await rm(home + '/credential');
     const unbound = start(home + '/unbound-ready', 'co-cell', ['serve'], '');
     t.after(() => unbound.child.kill('SIGTERM'));
     await until(() => existsSync(home + '/unbound-ready'), 'unbound restart');
@@ -210,6 +212,7 @@ if (modes === 'codex') {
 
     // Interrupt a bound workload while the Gateway is unavailable.
     await writeConfig('normal');
+    await writeFile(home + '/credential', credential);
     await rm(appStartup);
     await new Promise(resolve => gateway.close(resolve));
     const offline = start(home + '/offline-ready');

@@ -20,8 +20,8 @@ if (builtin === 'serve') {
   } else {
     try {
       const { runHarness } = await import(process.env.COCELL_HARNESS_BIN ? '../../harness-entry.mjs' : './harness-entry.mjs');
-      const { runBoxConnector, hasBoxConnector } = await import('./cellbox-connector.mjs');
-      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector });
+      const { runBoxConnector, hasBoxConnector, readBoxCredential } = await import('./cellbox-connector.mjs');
+      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential });
     } catch {
       // Startup errors may include native arguments, provider settings or credentials.
       console.error('co-cell serve: Harness startup or shutdown failed');

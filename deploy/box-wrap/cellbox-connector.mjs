@@ -17,13 +17,14 @@ export async function hasBoxConnector(boxId, sharedDirectory) {
 }
 
 export async function readBoxCredential(boxId, sharedDirectory, signal) {
-  if (!await hasBoxConnector(boxId, sharedDirectory)) return;
+  if (boxId && !await hasBoxConnector(boxId, sharedDirectory)) return;
   // Guest reads the private, Box-scoped slot. Credentials are captured in
   // memory and are never passed in argv, printed in logs or stored in the workspace.
   const { stdout } = await exec('/opt/cellbox/bin/cellbox-container-agent', ['tool', 'cocell_tool', '@connector'],
     { timeout: 5_000, maxBuffer: 4096, signal });
   const config = JSON.parse(stdout);
-  if (config?.boxId === boxId && /^[a-zA-Z0-9_-]{43}$/.test(config.credential)
+  const matchesBox = boxId ? config?.boxId === boxId : await hasBoxConnector(config?.boxId, sharedDirectory);
+  if (matchesBox && /^[a-zA-Z0-9_-]{43}$/.test(config.credential)
     && Number.isSafeInteger(config.boxGeneration) && config.boxGeneration > 0) return config;
 }
 

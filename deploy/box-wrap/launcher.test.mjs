@@ -91,16 +91,15 @@ test('failed Agent installation does not select the staged runtime', async () =>
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('coordinator skill specifies routing cases and passes profiles to actual Codex commands', async () => {
+test('coordinator skill defaults to Sol and preserves explicit model selection', async () => {
   const skill = await readFile(new URL('./skills/co-cell/SKILL.md', import.meta.url), 'utf8');
   for (const phrase of [
-    /simple, read-only, or mechanical tasks; use `sol`/,
-    /complex integration, difficult debugging, and tasks whose complexity is uncertain/,
-    /model explicitly requested by the user or already selected for its CoCell Session first/,
-    /codex exec --profile terra/,
-    /codex --profile sol/,
-    /--model MODEL/,
+    /All three use the Sol profile/,
+    /Pass `--profile sol` to `codex exec`/,
+    /Pass `--model MODEL` only for an explicit user selection/,
+    /Continue existing CoCell Sessions with their selected model/,
   ]) assert.match(skill, phrase);
+  assert.doesNotMatch(skill, /--profile terra/);
 });
 
 test('CLI preserves the managed provider while letting explicit profiles and models select the model', () => {

@@ -29,14 +29,14 @@ async function selectedAssets() {
   return join(release, 'assets');
 }
 
-export async function runHarness({ runBoxConnector, hasBoxConnector }) {
+export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential }) {
   const shutdown = new AbortController();
   const abort = () => shutdown.abort();
   process.on('SIGTERM', abort);
   process.on('SIGINT', abort);
   const lock = createServer(socket => socket.destroy());
   const readyFile = process.env.CELLBOX_WORKLOAD_READY_FILE;
-  const boxId = process.env.CELLBOX_BOX_ID;
+  const assignedBoxId = process.env.CELLBOX_BOX_ID;
   const log = message => console.error(`co-cell serve: ${message}`);
   try {
     // The kernel releases the name on exit, including after a crash. Acquire
@@ -78,9 +78,12 @@ export async function runHarness({ runBoxConnector, hasBoxConnector }) {
         const { signal, sharedDirectory } = options;
         await waitForAppServer(signal);
         if (signal.aborted) return;
+        // Older mounted Guests bind the protected slot but omit the Box ID from the workload environment.
+        const legacyBox = assignedBoxId ? undefined : await readBoxCredential(undefined, sharedDirectory, signal).catch(() => undefined);
+        const boxId = assignedBoxId || legacyBox?.boxId;
         // A pre-provisioned Box needs an authenticated Gateway heartbeat for
         // readiness. Unbound Boxes still poll for credentials after local readiness.
-        if (!await hasBoxConnector(boxId, sharedDirectory)) {
+        if (!legacyBox && !await hasBoxConnector(boxId, sharedDirectory)) {
           await markReady(signal);
           return runBoxConnector({ ...options, boxId });
         }

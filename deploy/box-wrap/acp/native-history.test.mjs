@@ -7,7 +7,38 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { startClaudeAcpHost } from './server.mjs';
-import { mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { createClaudeHistoryReader, mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+
+test('multi-cwd notifications and unfinished reports retain their native branches', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-notice-fixture-'));
+  const cwd = '/home/agent/workspace', sessionId = '10000000-0000-4000-8000-000000000002';
+  const project = join(root, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  try {
+    await mkdir(project, { recursive: true });
+    const output = join(root, 'task-3.output');
+    const fixture = (await readFile(new URL('./fixtures/task-notifications-multi-cwd.jsonl', import.meta.url), 'utf8'))
+      .replace('<status>cancelled</status>', `<output-file>${output}</output-file><status>cancelled</status>`);
+    await writeFile(join(project, sessionId + '.jsonl'), fixture);
+    const read = createClaudeHistoryReader(root);
+    const history = await read(cwd, sessionId);
+    assert.deepEqual(history.turns.map(turn => [turn.prompt, turn.items.map(item => item.text)]),
+      [['Question', ['Ordinary answer']], ['Next question', ['Next answer']]]);
+    assert.deepEqual(history.notifications.map(turn => [turn.prompt, turn.taskNotification.reporting, turn.taskNotification.summary, turn.taskNotification.result, turn.taskNotification.report, turn.items.map(item => item.text)]), [
+      ['后台任务通知 · task-1 · 已完成', 'incomplete', 'Job finished', 'Result inline', 'Detailed report', ['Checking the report', 'More progress']],
+      ['后台任务通知 · task-2 · 失败', 'incomplete', 'Job failed', undefined, undefined, []],
+      ['后台任务通知 · task-3 · 已取消', 'incomplete', undefined, undefined, undefined, []],
+    ]);
+    const visible = unmappedClaudeNotifications([{ id: 'web', items: [{ id: 'agent_message_chunk:msg_check', type: 'agent_message' }] }], history.notifications);
+    assert.equal(visible.length, 3);
+    assert.deepEqual(visible[0].items.map(item => item.text), ['More progress']);
+    await writeFile(output, 'Report without a Claude reply');
+    const refreshed = await read(cwd, sessionId);
+    assert.equal(refreshed.notifications[2].taskNotification.report, 'Report without a Claude reply');
+    assert.equal(refreshed.notifications[2].taskNotification.reporting, 'incomplete');
+    await writeFile(join(project, sessionId + '.jsonl'), fixture.replace(sessionId, '10000000-0000-4000-8000-000000000099'));
+    await assert.rejects(readClaudeNativeHistory(root, cwd, sessionId), /ID 不匹配/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test('same content and time cannot prove web and terminal turns are identical', () => {
   const turn = (id, startedAt) => ({ id, startedAt, prompt: 'same question', items: [] });
@@ -181,7 +212,7 @@ test('local Claude direct import merges notifications read-only and hands off a 
     const first = notification('before', '03', rows.at(-1).uuid);
     rows.push(...first);
     await writeFile(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
-    await writeFile(join(project, wrongId + '.jsonl'), JSON.stringify({ ...rows[0], cwd: root, sessionId: wrongId }) + '\n');
+    await writeFile(join(project, wrongId + '.jsonl'), JSON.stringify({ ...rows[0], cwd: root }) + '\n');
     const before = createHash('sha256').update(await readFile(transcript)).digest('hex');
     await writeFile(adapter, `#!${process.execPath}
 import { createInterface } from 'node:readline';

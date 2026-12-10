@@ -38,6 +38,22 @@ test('manual older request cannot advance past a newer unresolved gap', async ()
 const pendingQuestion = { id: 'question', questions: [{ title: 'Continue?' }], createdAt: now,
   blocking: true, status: 'pending' as const };
 
+test('Claude notification reporting and report update on a later snapshot', async () => {
+  const initial: Turn = { ...turn('notice', now), turnOrigin: 'task_notification', items: [],
+    taskNotification: { reporting: 'incomplete' } };
+  const current: Session = { ...base, agentKind: 'claude-code', turns: [initial] };
+  const updated: Turn = { ...initial, taskNotification: { reporting: 'completed', report: 'Report' },
+    items: [{ id: 'reply', type: 'agent_message', text: 'Finished' }] };
+  const merged = await reconcileHostHistory(current, { ...current, turns: [updated] }, async () => { throw new Error('unexpected page'); });
+  assert.equal(merged.turns[0].taskNotification?.reporting, 'completed');
+  assert.equal(merged.turns[0].taskNotification?.report, 'Report');
+  assert.deepEqual(merged.turns[0].items, updated.items);
+  const stale = await reconcileHostHistory(merged, current, async () => { throw new Error('unexpected page'); });
+  assert.equal(stale.turns[0].taskNotification?.reporting, 'completed');
+  assert.equal(stale.turns[0].taskNotification?.report, 'Report');
+  assert.deepEqual(stale.turns[0].items, updated.items);
+});
+
 test('a Claude revision refreshes loaded older turns even when the first page overlaps', async t => {
   const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
   const source = { ...turn('question-owner', now), userInputRequests: [{ ...pendingQuestion, blocking: false, status: 'queued' as const }] };

@@ -675,7 +675,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
             try {
               const record = JSON.parse(line);
               if (record.sessionId && record.sessionId !== state.threadId) throw failure(409, '原生会话标识不匹配');
-              if (record.sessionId === state.threadId && record.cwd === state.cwd) { matching = true; break; }
+              if (record.sessionId === state.threadId) { matching = true; break; }
             } catch (error) { if (error.status) throw error; }
           }
           if (!matching) throw failure(409, '原生会话历史不可验证');

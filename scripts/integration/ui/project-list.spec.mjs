@@ -329,6 +329,8 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
       userInputRequests: [revised ? { ...request, status: 'answered', deliveryStatus: 'accepted' } : request] };
     return route.fulfill({ json: { nextCursor: revised ? null : 'before:older', turns: revised ? [earliest, older, {
       ...turn('notice', '迟到的后台任务通知', '2026-01-01T12:00:00Z'), turnOrigin: 'task_notification',
+      taskNotification: { reporting: 'incomplete', summary: '后台任务已完成', report: '任务详细报告' },
+      items: [{ id: 'partial-reply', type: 'agent_message', text: '正在查看报告' }],
     }] : [older] } });
   });
   await page.goto('/sessions/old-session');
@@ -342,6 +344,10 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
     { ...session, historyRevision: '2'.repeat(64) });
   await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('已回答');
   await expect(page.getByText('迟到的后台任务通知')).toBeVisible();
+  await expect(page.getByText('摘要：后台任务已完成')).toBeVisible();
+  await expect(page.getByText('任务详细报告')).toBeVisible();
+  await expect(page.getByText('正在查看报告')).toBeVisible();
+  await expect(page.getByText('汇报未完成')).toBeVisible();
   await expect(button(page, '加载更早消息')).toBeVisible();
   await expect(page.getByText('尚未加载的历史')).toHaveCount(0);
   await button(page, '加载更早消息').click();

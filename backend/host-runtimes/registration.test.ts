@@ -222,6 +222,22 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           }
         };
         await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
+        await t.test('SSE forwards a notification and its later incomplete report', async () => {
+          const notice = { id: 'notice', prompt: '后台任务通知', images: [], status: 'completed', items: [],
+            startedAt: '2026-01-01T00:00:02Z', turnOrigin: 'task_notification',
+            taskNotification: { reporting: 'incomplete', report: '' } };
+          claudeTurns.push(notice);
+          const waitFor = async (value: string) => {
+            for (;;) {
+              const event = await reader.read();
+              if (event.done) throw new Error('SSE ended before the notification update');
+              if (new TextDecoder().decode(event.value).includes(value)) return;
+            }
+          };
+          await Promise.race([waitFor('后台任务通知'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE notification timed out')), 4000))]);
+          notice.taskNotification.report = 'notification report';
+          await Promise.race([waitFor('notification report'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE report timed out')), 4000))]);
+        });
         claudeNextCursor = 'before:changed';
         const cursorUpdate = async () => {
           for (;;) {

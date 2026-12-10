@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -41,13 +41,10 @@ function* transcriptRecords(bytes, cwd, sessionId, allowPartial = false) {
       throw new Error('原生会话历史格式无效');
     }
     if (record.sessionId && record.sessionId !== sessionId) throw new Error('原生会话 ID 不匹配');
-    if (record.cwd && record.sessionId === sessionId) {
-      if (record.cwd !== cwd) throw new Error('原生会话不属于此工作目录');
-      verified = true;
-    }
+    if (record.sessionId === sessionId) verified = true;
     yield record;
   }
-  if (!verified) throw new Error('原生会话历史与工作目录无法验证');
+  if (!verified) throw new Error('原生会话历史身份无法验证');
 }
 
 function contentParts(record) {
@@ -186,9 +183,8 @@ function importHistory(records, modifiedAt, itemSources) {
     else item.result = { content: [{ type: 'text', text: result.output }] };
     item.status = result.status;
   }
-  if (!turns.length) throw new Error('原生会话历史与工作目录无法验证');
-  if (incomplete) turns[0].items.unshift({ id: 'native-history-incomplete', type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' });
-  return { turns, title: turns[0].prompt.slice(0, 100), updatedAt: modifiedAt };
+  if (incomplete && turns.length) turns[0].items.unshift({ id: 'native-history-incomplete', type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' });
+  return { turns, title: turns[0]?.prompt.slice(0, 100), updatedAt: modifiedAt };
 }
 
 function descendsFrom(parents, node, ancestor) {
@@ -207,77 +203,108 @@ function notificationPrompt(content) {
   if (typeof header !== 'string' || !header.startsWith('<task-notification>')) return '后台任务通知';
   const metadata = header.slice(0, 1024).split(/<(?:summary|result)>/, 1)[0];
   const task = /<task-id>([a-z0-9_-]{1,32})<\/task-id>/i.exec(metadata)?.[1];
-  const status = /<status>(completed|failed|stopped|killed)<\/status>/.exec(metadata)?.[1];
-  const labels = { completed: '已完成', failed: '失败', stopped: '已停止', killed: '已终止' };
+  const status = /<status>(completed|failed|stopped|killed|cancelled|canceled)<\/status>/i.exec(metadata)?.[1]?.toLowerCase();
+  const labels = { completed: '已完成', failed: '失败', stopped: '已停止', killed: '已终止', cancelled: '已取消', canceled: '已取消' };
   return ['后台任务通知', task, labels[status]].filter(Boolean).join(' · ');
 }
 
-function completedNotifications(records) {
+function projectNotifications(records) {
   const nodes = new Map();
-  const terminal = [];
+  const inputs = [];
   for (const record of records) {
     if (record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
     const content = contentParts(record);
     const notification = record.type === 'user' && record.turnOrigin === 'task_notification';
     const input = record.type === 'user' && (notification || content?.some(part => part && part.type !== 'tool_result'));
     const assistant = record.type === 'assistant';
-    const node = { id: record.uuid, parent: record.parentUuid, input,
+    const node = { id: record.uuid, parent: record.parentUuid ?? record.logicalParentUuid, input, content,
       timestamp: record.timestamp, messageId: assistant ? record.message?.id : undefined,
       text: assistant ? content?.filter(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim()).map(part => part.text) : undefined,
+      terminal: assistant && record.message?.stop_reason === 'end_turn',
       prompt: notification && validTimestamp(record.timestamp) ? notificationPrompt(content) : undefined };
     nodes.set(node.id, node);
-    if (assistant && record.message?.stop_reason === 'end_turn' && validTimestamp(node.timestamp)) terminal.push(node);
+    if (node.prompt) inputs.push(node);
   }
-  // Resolve ownership through tool results and attachments. A new user input ends
-  // the search, even when its parent belongs to a previous notification.
-  const owners = new Map();
-  const endings = new Map();
-  for (const end of terminal) {
+  // A new user input is a boundary. Follow native parents, including tool results.
+  const owners = new Map(), endings = new Map();
+  for (const node of nodes.values()) {
+    let current = node;
     const path = new Set();
-    let node = end;
-    while (node && !node.input && !owners.has(node.id) && !path.has(node.id)) {
-      path.add(node.id);
-      node = nodes.get(node.parent);
+    while (current && !current.input && !owners.has(current.id) && !path.has(current.id)) {
+      path.add(current.id); current = nodes.get(current.parent);
     }
-    const owner = node?.input ? node : owners.get(node?.id);
+    const owner = current?.input ? current : owners.get(current?.id);
     for (const id of path) owners.set(id, owner);
-    if (owner?.prompt) endings.set(owner, end);
+    if (owner?.prompt) {
+      const previous = endings.get(owner);
+      if (!previous?.terminal || node.terminal) endings.set(owner, node);
+    }
   }
   const turns = [];
-  for (const [input, end] of endings) {
-    const replies = [];
-    // Only project the branch that reached end_turn.
-    for (let node = end; node !== input; node = nodes.get(node.parent)) {
-      if (typeof node.messageId === 'string' && node.messageId && node.text?.length) replies.push(node);
-    }
+  for (const input of inputs) {
+    const end = endings.get(input), branch = [];
+    for (let node = end; node && node !== input; node = nodes.get(node.parent)) branch.push(node);
+    branch.reverse();
     const messages = new Map();
-    for (const { messageId, text } of replies.reverse()) {
-      if (!messages.has(messageId)) messages.set(messageId, new Set());
-      for (const part of text) messages.get(messageId).add(part);
+    for (const { id, messageId, text } of branch) {
+      if (!text?.length) continue;
+      const key = typeof messageId === 'string' && messageId ? 'agent_message_chunk:' + messageId : 'native-notification:' + id;
+      if (!messages.has(key)) messages.set(key, new Set());
+      for (const part of text) messages.get(key).add(part);
     }
-    if (!messages.size) continue;
+    const header = input.content?.find(part => part?.type === 'text')?.text ?? '';
+    const field = name => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i').exec(header)?.[1]?.trim() || undefined;
+    const reports = [];
+    for (const node of branch) for (const part of node.content ?? []) {
+      if (part?.type === 'tool_result') {
+        const text = typeof part.content === 'string' ? part.content : part.content?.filter(p => p?.type === 'text').map(p => p.text).join('\n');
+        if (text && !reports.includes(text)) reports.push(text);
+      }
+    }
     turns.push({ id: input.id, turnOrigin: 'task_notification', prompt: input.prompt, images: [], status: 'completed',
-      items: [...messages].map(([id, parts]) => ({ id: 'agent_message_chunk:' + id, type: 'agent_message', text: [...parts].join('\n\n') })),
-      startedAt: input.timestamp, completedAt: end.timestamp });
+      taskNotification: { reporting: end?.terminal ? 'completed' : 'incomplete', summary: field('summary'), result: field('result'), report: reports.join('\n\n') || undefined },
+      outputFile: field('output-file'),
+      items: [...messages].map(([id, parts]) => ({ id, type: 'agent_message', text: [...parts].join('\n\n') })),
+      startedAt: input.timestamp, ...(end?.terminal && validTimestamp(end.timestamp) ? { completedAt: end.timestamp } : {}) });
   }
   return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+}
+
+// A notification can arrive before Claude reads its output. Recheck that file
+// independently of transcript caching so its eventual contents update the SSE.
+function createNotificationHydrator() {
+  const cache = new Map();
+  return async (cwd, notifications) => Promise.all(notifications.map(async ({ outputFile, ...turn }) => {
+    if (!outputFile) return turn;
+    const path = isAbsolute(outputFile) ? outputFile : resolve(cwd, outputFile);
+    try {
+      const entry = await readTranscript(path, bytes => bytes.toString('utf8'), cache.get(path));
+      cache.delete(path); cache.set(path, entry);
+      if (cache.size > 16) cache.delete(cache.keys().next().value);
+      const report = turn.taskNotification.report;
+      if (entry.value && entry.value !== report) turn.taskNotification = { ...turn.taskNotification,
+        report: [report, entry.value].filter(Boolean).join('\n\n') };
+    } catch { /* The output can be absent, inaccessible, or removed. */ }
+    return turn;
+  }));
 }
 
 /** Cache the projection by file identity and change time, never the raw transcript. */
 export function createClaudeNotificationReader(configDirectory) {
   const cache = new Map();
   const pending = new Map();
+  const hydrate = createNotificationHydrator();
   return async (cwd, sessionId) => {
     const path = transcriptPath(configDirectory, cwd, sessionId);
     const key = JSON.stringify([cwd, sessionId]);
     if (!pending.has(key)) {
       pending.set(key, readTranscript(path,
-        bytes => completedNotifications(transcriptRecords(bytes, cwd, sessionId, true)), cache.get(key))
-        .then(entry => {
+        bytes => projectNotifications(transcriptRecords(bytes, cwd, sessionId, true)), cache.get(key))
+        .then(async entry => {
           cache.delete(key);
           cache.set(key, entry);
           if (cache.size > 16) cache.delete(cache.keys().next().value);
-          return entry.value;
+          return hydrate(cwd, entry.value);
         })
         .finally(() => pending.delete(key)));
     }
@@ -288,19 +315,20 @@ export function createClaudeNotificationReader(configDirectory) {
 /** Cache a full local projection using the same file-identity checks as notifications. */
 export function createClaudeHistoryReader(configDirectory) {
   const cache = new Map(), pending = new Map();
+  const hydrate = createNotificationHydrator();
   return async (cwd, sessionId) => {
     const key = JSON.stringify([cwd, sessionId]);
     if (!pending.has(key)) pending.set(key, readTranscript(transcriptPath(configDirectory, cwd, sessionId), (bytes, modifiedAt) => {
       const records = [...transcriptRecords(bytes, cwd, sessionId, true)];
       const itemSources = new Map();
       const history = importHistory(records, modifiedAt, itemSources);
-      const notifications = completedNotifications(records);
+      const notifications = projectNotifications(records);
       const userRecordIds = new Set(records.filter(record => record.type === 'user' && record.uuid).map(record => record.uuid));
       return { ...history, notifications, userRecordIds, itemSources };
-    }, cache.get(key)).then(entry => {
+    }, cache.get(key)).then(async entry => {
       cache.delete(key); cache.set(key, entry);
       if (cache.size > 16) cache.delete(cache.keys().next().value);
-      return entry.value;
+      return { ...entry.value, notifications: await hydrate(cwd, entry.value.notifications) };
     }).finally(() => pending.delete(key)));
     return pending.get(key);
   };
@@ -385,6 +413,6 @@ export function unmappedClaudeNotifications(turns, notifications) {
       messageIds.add(id);
       return true;
     });
-    return items.length ? [{ ...turn, items }] : [];
+    return [{ ...turn, items }];
   });
 }

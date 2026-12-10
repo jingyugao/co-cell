@@ -152,8 +152,16 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
     // An async reply can be delivered by a later turn after this one ends.
     const userInputRequests = advanceClaudeHistoryAnswers(current, turn);
     const items = extendClaudeHistoryItems(current, turn);
-    return items === current.items && userInputRequests === current.userInputRequests
-      ? current : { ...current, items, userInputRequests };
+    const incomingNotice = turn.taskNotification, currentNotice = current.taskNotification;
+    const taskNotification = incomingNotice && currentNotice ? {
+      ...currentNotice, ...incomingNotice,
+      reporting: currentNotice.reporting === 'completed' ? 'completed' as const : incomingNotice.reporting,
+      summary: incomingNotice.summary ?? currentNotice.summary,
+      result: incomingNotice.result ?? currentNotice.result,
+      report: incomingNotice.report ?? currentNotice.report,
+    } : incomingNotice ?? currentNotice;
+    return items === current.items && userInputRequests === current.userInputRequests && taskNotification === current.taskNotification
+      ? current : { ...current, items, userInputRequests, taskNotification };
   }
   if (!isTerminal(turn.status)) return live ? turn : current;
 

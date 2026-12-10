@@ -84,6 +84,8 @@ export interface Turn {
   /** Kind of the submission that started this native execution. */
   type?: InputRequestType;
   turnOrigin?: 'task_notification';
+  /** Independent native task outcome and whether Claude finished reporting it. */
+  taskNotification?: { reporting: 'incomplete' | 'completed'; summary?: string; result?: string; report?: string };
   segment?: number;
   compactions?: Array<{ segment: number; timestamp: string; beforeItemIndex: number; itemId?: string; summary?: string | null }>;
   nativeTurnId?: string;

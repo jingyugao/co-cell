@@ -4,7 +4,7 @@ import { access, link, mkdir, open, readFile, rename, unlink } from 'node:fs/pro
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { z } from 'zod';
-import { connectorExecution, type executionWorkspace, type HostExecutionOperation } from '../protocol/runtime-connector.ts';
+import { claudeHistoryCursorPrefix, connectorExecution, type executionWorkspace, type HostExecutionOperation } from '../protocol/runtime-connector.ts';
 import { startClaudeAcpHost } from '../deploy/box-wrap/acp/server.mjs';
 import { ConnectorCodex } from './connector-codex.ts';
 
@@ -225,13 +225,20 @@ export class ConnectorExecution {
           ...await (await this.codexClient()).history(workspace.path, binding.nativeId, operation.cursor, operation.limit) };
       }
       try {
-        const snapshot = await this.claudeCall(workspace, path, signal);
+        // Older servers ignore Claude cursors and need the legacy complete
+        // snapshot. Only a peer advertising this prefix can consume pages.
+        const paged = operation.cursor?.startsWith(claudeHistoryCursorPrefix);
+        const cursor = paged ? operation.cursor!.slice(claudeHistoryCursorPrefix.length) : undefined;
+        const query = new URLSearchParams({ limit: String(operation.limit ?? 20), ...(cursor && { cursor }) });
+        const snapshot = await this.claudeCall(workspace, paged ? path + '?' + query : path, signal);
         if (binding && binding.nativeId !== snapshot.threadId) throw conflict();
         if (snapshot.threadId && !binding) {
           await mkdir(directory, { recursive: true, mode: 0o700 });
           await this.bind(directory, { projectId: workspace.projectId, sessionId: operation.sessionId, kind, nativeId: snapshot.threadId });
         }
-        return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: null, claudeWriter: snapshot.claudeWriter };
+        if (snapshot.fragment !== undefined) return { nativeId: snapshot.threadId, fragment: snapshot.fragment, nextFragment: snapshot.nextFragment };
+        return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: snapshot.nextCursor ?? null,
+          claudeWriter: snapshot.claudeWriter, title: snapshot.title, historyRevision: snapshot.historyRevision };
       } catch (error) {
         if (!binding && error instanceof HostOperationError && error.code === 'NATIVE_NOT_FOUND') return { nativeId: null, turns: [], nextCursor: null };
         throw error;
@@ -246,7 +253,7 @@ export class ConnectorExecution {
       signal.throwIfAborted();
       if (operation.action === 'claude-writer') {
         if (!binding) throw new HostOperationError(404, 'NATIVE_NOT_FOUND', 'Claude 原生会话尚未绑定');
-        return this.claudeCall(workspace, path + '/writer', signal, { mode: operation.mode });
+        return this.claudeCall(workspace, path + '/writer', signal, { mode: operation.mode, confirmUnanchored: operation.confirmUnanchored });
       }
       if (operation.action === 'import') {
         const { sourceNativeId, sessionId, requestId } = operation;

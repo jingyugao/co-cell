@@ -64,6 +64,7 @@ class NativeTurnNotReceiving extends HttpError {
 }
 type SubscriptionWatch = {
   timer: ReturnType<typeof setInterval>;
+  controller: AbortController;
   pending?: Promise<void>;
   last?: string;
   completedKey?: string;
@@ -72,6 +73,13 @@ type SubscriptionWatch = {
   snapshot?: Session;
   observation?: { key: string; controller: AbortController; done: Promise<void> };
 };
+
+function stopSubscriptionWatch(watch: SubscriptionWatch | undefined) {
+  if (!watch) return;
+  clearInterval(watch.timer);
+  watch.controller.abort();
+  watch.observation?.controller.abort();
+}
 
 function normalizeExecutionSettings(settings: Settings): Settings {
   // Sandbox is the isolation boundary; Codex inside it uses guidance rather than
@@ -1296,10 +1304,25 @@ export class SessionManager {
   private async readRegisteredHostSession(session: Session, watch?: SubscriptionWatch, signal?: AbortSignal, limit = 20): Promise<Session> {
     try {
       const page = await this.requireRegisteredHost().history(session, undefined, limit, signal);
-      const metadata = { ...session, threadId: page.nativeId };
+      let metadata = { ...session, threadId: page.nativeId };
+      // Repair only the known imported local-command placeholders. A compare-and-swap
+      // preserves titles edited by the user while the native history was loading.
+      if (session.agentKind === 'claude-code' && page.nativeId && this.state.replaceSessionTitle
+        && /^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(session.title)) {
+        const prompt = page.title ?? (!page.nextCursor ? page.turns.find(turn => turn.turnOrigin !== 'task_notification' && turn.prompt.trim())?.prompt : undefined);
+        const title = prompt?.trim().slice(0, 100);
+        if (title && !/^<(?:local-command-|command-name|command-message|command-args)\b/i.test(title)) {
+          try {
+            if (await this.state.replaceSessionTitle(session.id, page.nativeId, session.title, title)) metadata = { ...metadata, title };
+            else metadata = { ...metadata, title: (await this.state.getSession(session.id))?.title ?? session.title };
+          } catch (error) {
+            void this.logger?.write({ event: 'session.title_repair_failed', sessionId: session.id, error });
+          }
+        }
+      }
       const view = session.agentKind === 'claude-code'
         ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeWriter: page.claudeWriter,
-          status: sessionStatusFromTurns(page.turns), historyNextCursor: null }
+          status: sessionStatusFromTurns(page.turns), historyNextCursor: page.nextCursor ?? null, historyRevision: page.historyRevision }
         : this.nativeSessionView(metadata, page);
       if (page.status === 'active') view.status = 'running';
       if (watch) watch.snapshot = view;
@@ -1314,11 +1337,11 @@ export class SessionManager {
     return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
   }
 
-  async changeClaudeWriter(id: string, mode: NonNullable<Session['claudeWriter']>['mode']) {
+  async changeClaudeWriter(id: string, mode: NonNullable<Session['claudeWriter']>['mode'], confirmUnanchored?: true) {
     const session = await this.readMetadata(id);
     if (session.agentKind !== 'claude-code' || !this.registeredHostSession(session))
       throw new HttpError(404, '此会话不支持 Claude WSL 写入交接');
-    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, mode));
+    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, mode, confirmUnanchored));
   }
 
   async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
@@ -1384,9 +1407,9 @@ export class SessionManager {
     }
   }
 
-  async read(id: string): Promise<Session> {
+  async read(id: string, signal?: AbortSignal): Promise<Session> {
     const session = await this.readMetadata(id);
-    if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session);
+    if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session, undefined, signal);
     if (session.agentKind === 'claude-code') return this.readClaudeSession(session);
     if (this.isNativeSession(session)) return this.readNativeSession(session);
     if (session.settings.executionMode === 'sandbox') {
@@ -1437,14 +1460,15 @@ export class SessionManager {
     return this.get(id);
   }
 
-  async olderTurns(id: string, cursor: string): Promise<SessionTurnPage> {
+  async olderTurns(id: string, cursor: string, signal?: AbortSignal): Promise<SessionTurnPage> {
     const session = await this.readMetadata(id);
-    if (this.registeredHostSession(session) && session.agentKind !== 'claude-code') {
-      const page = await this.requireRegisteredHost().history(session, cursor, 20);
+    signal?.throwIfAborted();
+    if (this.registeredHostSession(session)) {
+      const page = await this.requireRegisteredHost().history(session, cursor, 20, signal);
       return { turns: this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
     }
     if (session.agentKind === 'claude-code' || session.settings.executionMode !== 'sandbox' || !session.threadId) throw new HttpError(400, '此会话没有可分页的 Sandbox 历史');
-    const page = await this.readSandboxHistory(session, { cursor, limit: 20 });
+    const page = await this.readSandboxHistory(session, { cursor, limit: 20, signal });
     if (this.isNativeSession(session)) {
       const result = { turns: page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt)), nextCursor: page.nextCursor ?? null };
       await this.applyRecordedReplies({ id, turns: result.turns }, true);
@@ -1597,16 +1621,18 @@ export class SessionManager {
     return estimateSessionCosts(turns, model, rates);
   }
 
-  private async readSandboxHistory(session: Session, options: { cursor?: string; limit?: number } = {}) {
+  private async readSandboxHistory(session: Session, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}) {
     const read = this.projects.beginRead(session.projectId);
+    const signal = options.signal ? AbortSignal.any([read.signal, options.signal]) : read.signal;
     try {
       await this.refreshSessionSandbox(session);
+      signal.throwIfAborted();
       if (session.projectId && !session.sandbox) throw new HttpError(409, '项目环境已切换，请刷新重试');
-      const result = await this.sandbox!.history(structuredClone(session), { ...options, signal: read.signal });
-      read.signal.throwIfAborted();
+      const result = await this.sandbox!.history(structuredClone(session), { ...options, signal });
+      signal.throwIfAborted();
       return result;
     } catch (error) {
-      read.signal.throwIfAborted();
+      signal.throwIfAborted();
       throw error;
     } finally { read.release(); }
   }
@@ -2148,7 +2174,7 @@ export class SessionManager {
     this.historyErrors.delete(id);
     this.userInputAnswers.delete(id);
     this.subscribers.delete(id);
-    clearInterval(this.subscriptionPolls.get(id)?.timer);
+    stopSubscriptionWatch(this.subscriptionPolls.get(id));
     this.subscriptionPolls.delete(id);
     this.writer.forget(id);
     this.writer.forget(`native-input:${id}`);
@@ -2419,6 +2445,7 @@ export class SessionManager {
     callback({ type: 'snapshot', session: this.subscriptionPolls.get(id)?.snapshot ?? this.get(id) });
     if ((this.externalSession(session) || this.coordinator || this.nativeWebSocketEnabled) && !this.subscriptionPolls.has(id)) {
       const poll: SubscriptionWatch = {
+        controller: new AbortController(),
         timer: setInterval(() => {
           if (this.closing || poll.pending) return;
           poll.pending = this.syncSubscriber(id, poll).catch(error => {
@@ -2435,8 +2462,7 @@ export class SessionManager {
       subscribers.delete(callback);
       if (!subscribers.size) {
         this.subscribers.delete(id);
-        clearInterval(this.subscriptionPolls.get(id)?.timer);
-        this.subscriptionPolls.get(id)?.observation?.controller.abort();
+        stopSubscriptionWatch(this.subscriptionPolls.get(id));
         this.subscriptionPolls.delete(id);
       }
     };
@@ -2446,14 +2472,15 @@ export class SessionManager {
   private async syncSubscriber(id: string, watch: SubscriptionWatch) {
     if (this.active.has(id)) { watch.observation?.controller.abort(); return; }
     const stored = await this.state.getSession(id);
-    if (!stored || this.closing || !this.subscribers.has(id) || this.active.has(id)) return;
+    const signal = watch.controller.signal;
+    if (!stored || this.closing || signal.aborted || this.active.has(id)) return;
     const registered = this.registeredHostSession(stored);
     if (registered || stored.agentKind === 'claude-code') {
-      const view = registered ? await this.readRegisteredHostSession(stored, watch)
+      const view = registered ? await this.readRegisteredHostSession(stored, watch, signal)
         : await this.readClaudeSession(stored, watch);
-      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter,
+      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter, view.historyNextCursor, view.historyRevision,
         !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
-      if (this.subscriptionPolls.get(id) === watch && watch.last !== key) {
+      if (!signal.aborted && this.subscriptionPolls.get(id) === watch && watch.last !== key) {
         watch.last = key;
         this.publish(id, { type: 'state', session: view });
       }
@@ -2953,7 +2980,7 @@ export class SessionManager {
   async close() {
     this.closing = true;
     clearInterval(this.recoveryTimer);
-    for (const poll of this.subscriptionPolls.values()) { clearInterval(poll.timer); poll.observation?.controller.abort(); }
+    for (const poll of this.subscriptionPolls.values()) stopSubscriptionWatch(poll);
     await Promise.allSettled([...this.subscriptionPolls.values()].map(poll => poll.pending));
     await Promise.allSettled([...this.subscriptionPolls.values()].map(poll => poll.observation?.done));
     this.subscriptionPolls.clear();

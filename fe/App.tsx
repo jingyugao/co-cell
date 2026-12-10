@@ -396,10 +396,10 @@ export default function App() {
     onState: async () => { await refreshWorkspace(); }, onError: setError,
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
-  const claudeWriter = hostProject ? session?.claudeWriter : undefined;
-  const claudeTerminalOccupied = claudeWriter?.owner === 'terminal' || claudeWriter?.owner === 'conflict';
-  const claudeTerminalHandoff = claudeWriter?.mode === 'terminal' || claudeTerminalOccupied;
-  const claudeWriterBlocked = claudeWriter && (session?.historyError || claudeTerminalHandoff || claudeWriter.owner === 'unknown');
+  const boundHostClaude = hostProject && session?.agentKind === 'claude-code' && Boolean(session.threadId);
+  const claudeTerminal = boundHostClaude ? session?.claudeTerminal : undefined;
+  const claudeTerminalBlocked = boundHostClaude && (session?.historyError || claudeTerminal?.status !== 'idle');
+  const terminateExternal = claudeTerminal?.status === 'occupied' ? claudeTerminal.terminateExternal : undefined;
   const sessionId = session?.id;
   const sessionTitle = session?.title;
   useEffect(() => {
@@ -713,7 +713,7 @@ export default function App() {
     await refreshWorkspace(); return created;
   }
   async function send() {
-    if (!prompt.trim() || busy || claudeWriterBlocked || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || (selected && !selectedSummary && !session)) return;
+    if (!prompt.trim() || busy || claudeTerminalBlocked || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || (selected && !selectedSummary && !session)) return;
     const submittedPrompt = prompt.trim();
     const submittedImages = attachments.map(attachment => attachment.path);
     let target: Session | null = null;
@@ -733,7 +733,8 @@ export default function App() {
     } catch (err) {
       if (!selectionCurrent(target?.id ?? selected)) return;
       const reason = message(err);
-      if (hostProject && target?.agentKind === 'claude-code' && err instanceof ApiError && err.code === 'SESSION_ACTIVE') {
+      if (hostProject && target?.agentKind === 'claude-code' && err instanceof ApiError
+        && (err.code === 'SESSION_ACTIVE' || err.code === 'ACTIVITY_UNKNOWN')) {
         setError(reason);
         return;
       }
@@ -756,22 +757,21 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function stop() { if (!session || (projectReadOnly && !projectDeleting)) return; setBusy(true); try { if (nativeEnabled && !projectDeleting) await native.stop(); else await api(`/api/sessions/${session.id}/stop`, { method: 'POST' }); } catch (err) { setError(message(err)); } finally { setBusy(false); } }
-  async function changeClaudeWriter(mode: NonNullable<Session['claudeWriter']>['mode'], terminateExternal?: string) {
-    if (!session || !claudeWriter || busy || running || archivedSession || projectReadOnly) return;
-    const unanchored = mode === 'cocell' && claudeTerminalHandoff && !claudeWriter.headUuid;
-    if (unanchored && !window.confirm('此会话缺少先前的交接锚点。请核对原生历史。确认以当前原生历史为起点接回网页？')) return;
+  async function reattachClaude() {
+    if (!session || !terminateExternal || busy || running || archivedSession || projectReadOnly) return;
+    if (!window.confirm('结束正在使用此会话的本机 Claude 进程，并在网页继续？')) return;
     const id = session.id;
     setBusy(true); setError('');
     try {
-      const result = await api<Pick<Session, 'claudeWriter'>>(`/api/sessions/${id}/claude-writer`, {
-        method: 'POST', body: JSON.stringify({ mode, terminateExternal, ...(unanchored && { confirmUnanchored: true }) }),
+      const result = await api<Pick<Session, 'claudeTerminal'>>(`/api/sessions/${id}/claude-reattach`, {
+        method: 'POST', body: JSON.stringify({ terminateExternal }),
       });
       if (selectionCurrent(id)) setSession(current => current?.id === id ? { ...current, ...result } : current);
     } catch (err) { if (selectionCurrent(id)) setError(message(err)); }
     finally { setBusy(false); }
   }
   async function watchContinue(prompt = '继续') {
-    if (!session || busy || claudeWriterBlocked || archivedSession || projectReadOnly || localReadOnly) return;
+    if (!session || busy || claudeTerminalBlocked || archivedSession || projectReadOnly || localReadOnly) return;
     setBusy(true); setError('');
     try {
       if (project?.executionMode === 'sandbox') await ensureProjectAwake(project.id);
@@ -928,25 +928,15 @@ export default function App() {
           </li>)}</ol>
         </section>}
         </div>
-        <div className="composer-area">{claudeWriter && session?.threadId && <div className="project-entry-status" role="status">
-          <strong>{session.historyError ? 'Claude 写入状态暂不可用' : {
-            cocell: 'CoCell 持有写入权',
-            terminal: '本机终端正在使用这个会话',
-            conflict: '本机终端正在使用这个会话',
-            unknown: '无法确认 Claude 写入方',
-            idle: claudeWriter.mode === 'terminal' ? '已交给终端，当前空闲' : '网页可写，当前空闲',
-          }[claudeWriter.owner]}</strong>
-          {claudeWriter.mode === 'terminal' && claudeWriter.owner === 'idle' && <code>claude --resume {session.threadId}</code>}
-          {claudeTerminalOccupied && !claudeWriter.terminateExternal && <span>请在本机退出此会话后接回网页</span>}
-          {!session.historyError && <button type="button" disabled={busy || running || archivedSession || projectReadOnly
-            || claudeWriter.owner === 'unknown' || (claudeTerminalOccupied && !claudeWriter.terminateExternal)}
-            onClick={() => void changeClaudeWriter(claudeTerminalHandoff ? 'cocell' : 'terminal', claudeWriter.terminateExternal)}>
-            {claudeTerminalOccupied ? '结束本机 Claude 进程并接回网页' : claudeTerminalHandoff ? '退出终端后接回网页' : '交给终端'}
-          </button>}
+        <div className="composer-area">{claudeTerminalBlocked && <div className="project-entry-status" role="status">
+          <strong>{session?.historyError ? 'Claude 原生历史暂不可用'
+            : claudeTerminal?.status === 'occupied' ? '本机终端正在使用这个会话' : '无法确认 Claude 终端占用状态'}</strong>
+          {terminateExternal && !session?.historyError && <button type="button" disabled={busy || running || archivedSession || projectReadOnly}
+            onClick={() => void reattachClaude()}>结束本机 Claude 进程并接回网页</button>}
         </div>}{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
           {environmentPending ? <><span className="spinner" aria-hidden="true" /><span>{project?.sandboxOperation?.kind === 'resume' || project?.sandbox?.status === 'paused' ? '正在恢复环境' : '正在准备环境'}，可以先输入任务…</span></>
             : <><span>{project && canAutoResumeProject(project) ? '环境已暂停，输入任务时会自动恢复。' : entry.error || '环境暂不可用，请重新读取状态。'}</span>{canResumeProject && <button disabled={entry.pending || Boolean(resumingProject)} onClick={() => void resumeCurrentProject()}>恢复运行</button>}<button onClick={entry.retry}>重新读取状态</button><button onClick={() => navigate('projects')}>项目管理</button></>}
-        </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}>{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => void upload(event.target.files)} /><button className="icon-button" aria-label="添加图片" title={hostProject ? "WSL 会话暂仅支持文字" : "添加图片"} disabled={hostProject || busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session)} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(claudeWriterBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{sandbox ? 'Sandbox · 沙箱内完全访问' : hostProject ? 'WSL' : settings?.sandboxMode === 'read-only' ? '只读沙箱' : settings?.sandboxMode === 'workspace-write' ? '工作区可写' : '完全访问'}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
+        </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}>{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => void upload(event.target.files)} /><button className="icon-button" aria-label="添加图片" title={hostProject ? "WSL 会话暂仅支持文字" : "添加图片"} disabled={hostProject || busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session)} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(claudeTerminalBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{sandbox ? 'Sandbox · 沙箱内完全访问' : hostProject ? 'WSL' : settings?.sandboxMode === 'read-only' ? '只读沙箱' : settings?.sandboxMode === 'workspace-write' ? '工作区可写' : '完全访问'}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
       </section></div>
     </main>}
     {archiveDetail && <ArchiveViewer archiveKey={archiveDetail.key} versionId={archiveDetail.versionId} archiveMeta={archiveDetail.meta} onClose={() => setArchiveDetail(null)} />}

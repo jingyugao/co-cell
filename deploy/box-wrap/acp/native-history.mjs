@@ -82,8 +82,8 @@ export async function readClaudeNativeHistory(configDirectory, cwd, sessionId) {
   return value;
 }
 
-/** Inspect the latest conversational record and its ancestry for a writer handoff. */
-export async function readClaudeConversationHead(configDirectory, cwd, sessionId, ancestor, { capture = false, baseline } = {}) {
+/** Validate the transcript and identify the native input appended by a web turn. */
+export async function readClaudeConversationHead(configDirectory, cwd, sessionId, { capture = false, baseline } = {}) {
   const { value } = await readTranscript(transcriptPath(configDirectory, cwd, sessionId), bytes => {
     const parents = new Map();
     const candidates = new Set();
@@ -96,18 +96,20 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
     for (const record of records) {
       const index = recordCount++;
       if (record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
-      if (appended && index >= (baseline?.recordCount ?? 0) && record.type === 'user' && !record.isMeta
-        && record.turnOrigin !== 'task_notification'
-        && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())) {
-        if (!parents.has(record.uuid)) candidates.add(record.uuid);
-        else candidates.add(undefined);
+      if (appended) {
+        if (index >= (baseline?.recordCount ?? 0) && record.type === 'user' && !record.isMeta
+          && record.turnOrigin !== 'task_notification'
+          && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())) {
+          candidates.add(parents.has(record.uuid) ? undefined : record.uuid);
+        }
+        parents.set(record.uuid, record.parentUuid ?? record.logicalParentUuid);
       }
-      parents.set(record.uuid, record.parentUuid ?? record.logicalParentUuid);
       if (record.type === 'user' || record.type === 'assistant') headUuid = record.uuid;
     }
-    if (!headUuid && !capture) throw new Error('无法确认 Claude 会话父链');
-    const checkpoint = capture ? { size: bytes.length, digest: digest(bytes), recordCount } : undefined;
-    if (!ancestor && !appended) return { headUuid, follows: true, checkpoint };
+    if (!headUuid && !capture) throw new Error('无法确认 Claude 会话记录');
+    if (capture) return { checkpoint: { headUuid, size: bytes.length, digest: digest(bytes), recordCount } };
+    if (!appended) return { headUuid };
+    const ancestor = baseline?.headUuid;
     const seen = new Set();
     let node = headUuid;
     while (node && parents.has(node) && !seen.has(node) && node !== ancestor) {
@@ -117,7 +119,7 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
     const follows = ancestor ? node === ancestor : !node;
     const [candidate] = candidates;
     const nativeTurnId = follows && candidates.size === 1 && seen.has(candidate) ? candidate : undefined;
-    return { headUuid, follows, checkpoint, nativeTurnId };
+    return { headUuid, nativeTurnId };
   });
   return value;
 }

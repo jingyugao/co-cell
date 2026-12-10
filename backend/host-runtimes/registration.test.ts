@@ -165,8 +165,8 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
   const terminateExternal = 'a'.repeat(64);
-  let writer: { mode: string; owner: string; terminateExternal?: string } = { mode: 'cocell', owner: 'idle' };
-  const writerRequests: unknown[] = [];
+  let terminal: { status: string; terminateExternal?: string } = { status: 'idle' };
+  const reattachRequests: unknown[] = [];
   let claudeNextCursor: string | null = 'before:first';
   let holdHistory = false;
   let historyRevision = '1'.repeat(64);
@@ -188,19 +188,19 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     }
     if (operation.action === 'submit') submitted.push(operation);
     if (operation.action.startsWith('claude-background-')) backgroundReads.push(operation);
-    if (operation.action === 'claude-writer') {
-      writerRequests.push(operation.terminateExternal);
-      writer = { mode: operation.mode, owner: 'idle' };
+    if (operation.action === 'claude-reattach') {
+      reattachRequests.push(operation.terminateExternal);
+      terminal = { status: 'idle' };
     }
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
       : operation.action === 'claude-background-tasks' ? { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] }
       : operation.action === 'claude-background-log' ? { status: 'available', text: 'increment', cursor: 'next', reset: false }
       : operation.action === 'import' ? { nativeId, ...(operation.agentKind === 'claude-code' && { title: '<local-command-caveat>bad title' }) } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
-      : operation.action === 'claude-writer' ? { claudeWriter: writer }
+      : operation.action === 'claude-reattach' ? { claudeTerminal: terminal }
       : { nativeId, turns: operation.agentKind === 'claude-code' ? operation.cursor?.endsWith('before:first') ? [olderTurn] : claudeTurns : [],
         nextCursor: operation.agentKind === 'claude-code' && !operation.cursor?.endsWith('before:first') ? claudeNextCursor : null,
-        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined,
+        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeTerminal: operation.agentKind === 'claude-code' ? terminal : undefined,
         historyRevision: operation.agentKind === 'claude-code' ? historyRevision : undefined };
     ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
   });
@@ -218,12 +218,11 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     const claude = session.agentKind === 'claude-code';
     const option = claude ? config.claudeModelOptions[1] : config.modelOptions[2];
     const path = '/api/sessions/' + session.id;
-    const handoff = await f.request(path + '/claude-writer', 'POST', operator, { mode: 'terminal' });
-    assert.equal(handoff.status, claude ? 200 : 404);
+    if (!claude)
+      assert.equal((await f.request(path + '/claude-reattach', 'POST', operator, { terminateExternal })).status, 404);
     if (claude) {
-      assert.deepEqual((await handoff.json()).claudeWriter, { mode: 'terminal', owner: 'idle' });
       const refreshed = await (await f.request(path, 'GET', operator)).json();
-      assert.deepEqual(refreshed.claudeWriter, writer);
+      assert.deepEqual(refreshed.claudeTerminal, terminal);
       assert.deepEqual(await (await f.request(path + '/background-tasks', 'GET', operator)).json(),
         { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] });
       assert.deepEqual(await (await f.request(path + '/background-tasks/job-1/logs?cursor=prior', 'GET', operator)).json(),
@@ -325,15 +324,16 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           } finally { controller.abort(); holdFragment = false; }
         });
       }
-      writer = { mode: 'terminal', owner: 'terminal', terminateExternal };
+      terminal = { status: 'occupied', terminateExternal };
       const occupied = await (await f.request(path, 'GET', operator)).json();
-      assert.deepEqual(occupied.claudeWriter, writer);
-      const reattached = await f.request(path + '/claude-writer', 'POST', operator, {
-        mode: 'cocell', terminateExternal: occupied.claudeWriter.terminateExternal,
+      assert.deepEqual(occupied.claudeTerminal, terminal);
+      assert.equal((await f.request(path + '/claude-reattach', 'POST', operator, {})).status, 400);
+      const reattached = await f.request(path + '/claude-reattach', 'POST', operator, {
+        terminateExternal: occupied.claudeTerminal.terminateExternal,
       });
       assert.equal(reattached.status, 200);
-      assert.deepEqual((await reattached.json()).claudeWriter, { mode: 'cocell', owner: 'idle' });
-      assert.deepEqual(writerRequests, [undefined, terminateExternal]);
+      assert.deepEqual((await reattached.json()).claudeTerminal, { status: 'idle' });
+      assert.deepEqual(reattachRequests, [terminateExternal]);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');
     const rejected = await f.request(path, 'PATCH', operator, { settings: { model: 'hidden', modelEntryId: 'hidden' } });

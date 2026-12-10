@@ -28,7 +28,6 @@ import { ProjectCoordinator } from '../projects/coordinator.js';
 import { projectOverview } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
-import type { ClaudeWriterChange } from '../../protocol/runtime-connector.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import { runTurn } from '../execution/runner.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
@@ -1346,7 +1345,7 @@ export class SessionManager {
         }
       }
       const view = session.agentKind === 'claude-code'
-        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeWriter: page.claudeWriter,
+        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeTerminal: page.claudeTerminal,
           status: sessionStatusFromTurns(page.turns), historyNextCursor: page.nextCursor ?? null, historyRevision: page.historyRevision }
         : this.nativeSessionView(metadata, page);
       if (page.status === 'active') view.status = 'running';
@@ -1362,11 +1361,11 @@ export class SessionManager {
     return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
   }
 
-  async changeClaudeWriter(id: string, change: ClaudeWriterChange) {
+  async reattachClaude(id: string, terminateExternal: string) {
     const session = await this.readMetadata(id);
     if (session.agentKind !== 'claude-code' || !this.registeredHostSession(session))
-      throw new HttpError(404, '此会话不支持 Claude WSL 写入交接');
-    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, change));
+      throw new HttpError(404, '此会话不支持从 WSL 终端接回');
+    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().reattachClaude(current, terminateExternal));
   }
 
   async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
@@ -2601,7 +2600,7 @@ export class SessionManager {
     if (registered || stored.agentKind === 'claude-code') {
       const view = registered ? await this.readRegisteredHostSession(stored, watch, signal)
         : await this.readClaudeSession(stored, watch, signal, true);
-      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter, view.historyNextCursor, view.historyRevision,
+      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeTerminal, view.historyNextCursor, view.historyRevision,
         !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
       if (!signal.aborted && this.subscriptionPolls.get(id) === watch && watch.last !== key) {
         watch.last = key;

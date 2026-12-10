@@ -1,5 +1,5 @@
-import { constants, readFileSync, statSync } from 'node:fs';
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { constants, readFileSync } from 'node:fs';
+import { open, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,8 +12,6 @@ function processIdentity(stat) {
 }
 
 const gone = error => error.code === 'ENOENT' || error.code === 'ESRCH';
-const executableId = ({ dev, ino }) => `${dev}:${ino}`;
-const registryPath = (configDirectory, pid) => join(configDirectory, 'sessions', pid + '.json');
 
 async function readRegistryRow(path) {
   let file;
@@ -30,12 +28,7 @@ async function readRegistryRow(path) {
   } finally { await file?.close(); }
 }
 
-function matchesCli(row, nativeId, pid, start) {
-  return row?.pid === pid && row.sessionId === nativeId && row.entrypoint === 'cli' && String(row.procStart) === start;
-}
-
-/** Find local writers, including SDK processes that cannot be ended as terminal CLIs. */
-export async function findClaudeWriters(configDirectory, nativeId, workerGroups = new Set(), claude) {
+export async function findClaudeWriters(configDirectory, nativeId, workerGroups = new Set()) {
   const registry = join(configDirectory, 'sessions');
   let entries;
   try { entries = await readdir(registry, { withFileTypes: true }); }
@@ -43,10 +36,7 @@ export async function findClaudeWriters(configDirectory, nativeId, workerGroups 
     if (error.code !== 'ENOENT') throw error;
     return [];
   }
-  const cli = claude && await stat(claude, { bigint: true }).then(executableId, () => undefined);
   const writers = [];
-  // WSL uses the local Linux PID namespace. Old entries are common after stale
-  // terminals, so validate liveness and, when available, the process start time.
   for (const entry of entries) {
     if (!entry.isFile() || !/^[1-9][0-9]*\.json$/.test(entry.name)) continue;
     const pid = Number(entry.name.slice(0, -5));
@@ -57,10 +47,9 @@ export async function findClaudeWriters(configDirectory, nativeId, workerGroups 
     if (!identity || workerGroups.has(identity.group)) continue;
     const row = await readRegistryRow(join(registry, entry.name));
     if (row?.pid !== pid || row.sessionId !== nativeId) continue;
-    if (row.procStart !== undefined && String(row.procStart) !== identity.start) continue;
-    const executable = cli && pid !== process.pid && matchesCli(row, nativeId, pid, identity.start)
-      ? await stat(`/proc/${pid}/exe`, { bigint: true }).then(executableId, () => undefined) : undefined;
-    writers.push({ pid, start: identity.start, executable: executable === cli ? executable : undefined });
+    // Read-only task status can use liveness when older rows lack procStart.
+    if (row.procStart == null) writers.push({ pid });
+    else if (String(row.procStart) === identity.start) writers.push({ pid, start: identity.start });
   }
   return writers.sort((a, b) => a.pid - b.pid);
 }
@@ -79,17 +68,15 @@ function liveIdentity(pid, start) {
 /** Recheck the registry and Linux process identity immediately before each signal. */
 export async function stopClaudeWriters(configDirectory, nativeId, writers, workerGroups) {
   async function signalAll(targets, signal) {
-    const rows = await Promise.all(targets.map(({ pid }) => readRegistryRow(registryPath(configDirectory, pid))));
-    for (const [index, { pid, start, executable }] of targets.entries()) {
+    for (const { pid, start } of targets) {
+      const row = await readRegistryRow(join(configDirectory, 'sessions', pid + '.json'));
       const identity = liveIdentity(pid, start);
       if (!identity) continue;
-      if (pid === process.pid || workerGroups().has(identity.group) || !executable ||
-          !matchesCli(rows[index], nativeId, pid, start)) throw new Error('Claude process identity changed');
-      try {
-        if (executableId(statSync(`/proc/${pid}/exe`, { bigint: true })) !== executable || !liveIdentity(pid, start))
-          throw new Error('Claude executable identity changed');
-        process.kill(pid, signal);
-      } catch (error) { if (!gone(error)) throw error; }
+      if (pid === process.pid || workerGroups().has(identity.group) ||
+          row?.pid !== pid || row.sessionId !== nativeId || String(row.procStart) !== start)
+        throw new Error('Claude process identity changed');
+      try { process.kill(pid, signal); }
+      catch (error) { if (!gone(error)) throw error; }
     }
   }
   async function waitForExit(targets, timeout) {

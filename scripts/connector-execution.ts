@@ -22,7 +22,7 @@ export class HostOperationError extends Error {
   constructor(status: number, code: string, message: string) { super(message); this.status = status; this.code = code; }
 }
 
-class ClaudeWriterRejection extends HostOperationError {}
+class ClaudeWriteRejected extends HostOperationError {}
 
 const unknown = () => new HostOperationError(502, 'RESULT_UNKNOWN', '原生操作结果未知，请检查会话历史');
 const conflict = () => new HostOperationError(409, 'BINDING_CONFLICT', '原生会话已有其他可写绑定');
@@ -142,8 +142,8 @@ export class ConnectorExecution {
     if (response.status === 409) {
       const message = typeof result.error === 'string' ? result.error.slice(0, 320) : 'Claude 请求当前不可执行';
       if (['SESSION_ACTIVE', 'ACTIVITY_UNKNOWN'].includes(result?.code))
-        throw new ClaudeWriterRejection(409, result.code, message);
-      if (['BINDING_CONFLICT', 'BRANCH_DIVERGED'].includes(result?.code))
+        throw new ClaudeWriteRejected(409, result.code, message);
+      if (result?.code === 'BINDING_CONFLICT')
         throw new HostOperationError(409, result.code, message);
       throw new HostOperationError(409, 'CLAUDE_REQUEST_CONFLICT', message);
     }
@@ -172,7 +172,7 @@ export class ConnectorExecution {
     catch (error) {
       const visible = visibleHostError(error);
       // Keep ambiguous writes reserved, including an unknown nested thread creation.
-      if (!(error instanceof ClaudeWriterRejection) && (dispatched || error instanceof HostOperationError && error.code === 'RESULT_UNKNOWN')) {
+      if (!(error instanceof ClaudeWriteRejected) && (dispatched || error instanceof HostOperationError && error.code === 'RESULT_UNKNOWN')) {
         await publish(file, { digest, error: visible });
       } else {
         await unlink(file);
@@ -245,7 +245,7 @@ export class ConnectorExecution {
         }
         if (snapshot.fragment !== undefined) return { nativeId: snapshot.threadId, fragment: snapshot.fragment, nextFragment: snapshot.nextFragment };
         return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: snapshot.nextCursor ?? null,
-          claudeWriter: snapshot.claudeWriter, title: snapshot.title, historyRevision: snapshot.historyRevision };
+          claudeTerminal: snapshot.claudeTerminal, title: snapshot.title, historyRevision: snapshot.historyRevision };
       } catch (error) {
         if (!binding && error instanceof HostOperationError && error.code === 'NATIVE_NOT_FOUND') return { nativeId: null, turns: [], nextCursor: null };
         throw error;
@@ -258,10 +258,9 @@ export class ConnectorExecution {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const binding = await readBinding();
       signal.throwIfAborted();
-      if (operation.action === 'claude-writer') {
+      if (operation.action === 'claude-reattach') {
         if (!binding) throw new HostOperationError(404, 'NATIVE_NOT_FOUND', 'Claude 原生会话尚未绑定');
-        const { mode, confirmUnanchored, terminateExternal } = operation;
-        return this.claudeCall(workspace, path + '/writer', signal, { mode, confirmUnanchored, terminateExternal });
+        return this.claudeCall(workspace, path + '/reattach', signal, { terminateExternal: operation.terminateExternal });
       }
       if (operation.action === 'import') {
         const { sourceNativeId, sessionId, requestId } = operation;

@@ -3,7 +3,7 @@ import { constants as bufferConstants } from 'node:buffer';
 import { z } from 'zod';
 import type { AgentKind, Session, Settings, Turn } from '../../protocol/types.js';
 import type { UserInputRequest } from '../../protocol/user-input-types.js';
-import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeWriterState, type ClaudeWriterChange, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
+import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeTerminalState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import { mapAppServerTurn } from '../execution/container-runtime.js';
 import { claudeModelDefaults, claudeModelRequest } from '../execution/claude-box.js';
@@ -29,7 +29,7 @@ export function stableHostId(...parts: string[]) {
 
 const history = z.object({ nativeId: z.uuid().nullable(), turns: z.array(z.unknown()), nextCursor: z.string().nullish(), status: z.string().optional(),
   historyRevision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-  questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional(), claudeWriter: claudeWriterState.optional(), title: z.string().max(100).optional() });
+  questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional(), claudeTerminal: claudeTerminalState.optional(), title: z.string().max(100).optional() });
 const candidatePage = z.object({ conversations: z.array(z.object({ nativeId: z.uuid(), title: z.string(), updatedAt: z.string() })), nextCursor: z.string().nullish() });
 const binding = z.object({ nativeId: z.uuid(), title: z.string().optional() });
 const acceptedTurn = z.object({ nativeId: z.uuid().optional(), turnId: z.string().min(1) });
@@ -87,7 +87,7 @@ export class RegisteredHostExecution {
       let snapshot: any;
       try { snapshot = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(502, 'Host 历史分片无效'); }
       if (snapshot.threadId !== nativeId) throw new HttpError(502, 'Host 历史分片绑定不一致');
-      raw = { nativeId, turns: snapshot.turns, nextCursor: snapshot.nextCursor, claudeWriter: snapshot.claudeWriter,
+      raw = { nativeId, turns: snapshot.turns, nextCursor: snapshot.nextCursor, claudeTerminal: snapshot.claudeTerminal,
         title: snapshot.title, historyRevision: snapshot.historyRevision };
     }
     signal?.throwIfAborted();
@@ -131,9 +131,9 @@ export class RegisteredHostExecution {
     await this.request(session, { action: 'stop', sessionId: session.id, agentKind: session.agentKind ?? 'codex', requestId });
   }
 
-  async changeClaudeWriter(session: Session, change: ClaudeWriterChange) {
-    return verify(z.object({ claudeWriter: claudeWriterState }),
-      await this.request(session, { action: 'claude-writer', sessionId: session.id, agentKind: 'claude-code', ...change }));
+  async reattachClaude(session: Session, terminateExternal: string) {
+    return verify(z.object({ claudeTerminal: claudeTerminalState }),
+      await this.request(session, { action: 'claude-reattach', sessionId: session.id, agentKind: 'claude-code', terminateExternal }));
   }
 
   private request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {

@@ -182,6 +182,8 @@ export interface ProjectSandboxBackup {
 export type ProjectRuntimeType = 'wsl' | 'cellbox' | 'local';
 
 export interface Project {
+  /** Durable project coordination state; managed through project coordinator APIs. */
+  coordinator?: import('./project-coordinator.js').ProjectCoordinatorState;
   /** A Host workspace registered by a Connector. */
   workspaceId?: string;
   runtimeId?: string;

@@ -3,13 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, open, opendir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { connectorClose, connectorExecution, connectorV1 as v1, registerWorkspaceRequest, runtimeIdentity, serverFrame, workspaceRegistration, workspaceScope, type WorkspaceScope } from '../protocol/runtime-connector.ts';
 import { ConnectorExecution, HostOperationError, visibleHostError } from './connector-execution.ts';
+import { projectCommand } from '../deploy/box-wrap/project-cli.mjs';
 
 const configDir = resolve(process.env.COCELL_CONNECTOR_HOME || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cocell'));
 const identityFile = join(configDir, 'identity.json');
@@ -305,14 +306,52 @@ async function up(server?: string) {
   } finally { process.off('SIGINT', abort); process.off('SIGTERM', abort); await execution.close(); }
 }
 
+async function runProjectCommand(args: string[]) {
+  await projectCommand(args, async values => {
+    const identity = await readIdentity();
+    const origin = serverOrigin(values.server ?? process.env.COCELL_SERVER_URL ?? identity?.server);
+    const request = async (path: string, body?: unknown): Promise<any> => {
+      const token = process.env.COCELL_ACCESS_TOKEN;
+      const response = await fetch(origin + path, { redirect: 'error', signal: AbortSignal.timeout(30_000),
+        ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+        headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+      if (!response.ok) {
+        const result = await response.json().catch(() => null) as { error?: string } | null;
+        throw new Error(`CoCell 请求失败 HTTP ${response.status}${result?.error ? `: ${result.error}` : ''}`);
+      }
+      return await response.json();
+    };
+    const resolveDefaultProject = async (projects: import('../protocol/types.js').ProjectSummary[]) => {
+      if (!identity || identity.server !== origin) throw new Error('当前目录没有可信的项目绑定，请显式指定项目');
+      const cwd = await directory(process.cwd());
+      const matches = new Set<string>();
+      for await (const scope of localScopes(new Set())) {
+        const path = relative(scope.path, cwd);
+        if ((!path || path !== '..' && !path.startsWith('../') && !isAbsolute(path)) && scope.projectId &&
+          projects.some(project => project.id === scope.projectId && project.workspaceId === scope.workspaceId && project.runtimeId === identity.runtimeId)) {
+          await authorizeExecution(scope, new Set());
+          matches.add(scope.projectId);
+        }
+      }
+      if (matches.size !== 1) throw new Error(matches.size ? '当前目录匹配多个项目，请显式指定项目' : '当前目录没有可信的项目绑定，请显式指定项目');
+      return [...matches][0];
+    };
+    return { request, resolveDefaultProject };
+  });
+}
+
 try {
-  const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
-    options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
-  const origin = values.server ?? process.env.COCELL_SERVER_URL;
-  if (values.help) console.log('cocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。');
-  else if (command === 'register' && path && !extra.length) await register(path, values.name, origin);
-  else if (command === 'up' && !path && !values.name) await up(origin);
-  else throw new Error('用法：cocell register <path> [--name NAME] [--server URL] 或 cocell up');
+  if (process.argv[2] === 'project') {
+    await runProjectCommand(process.argv.slice(3));
+  } else {
+    const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
+      options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+    const origin = values.server ?? process.env.COCELL_SERVER_URL;
+    if (values.help) console.log('cocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。');
+    else if (command === 'register' && path && !extra.length) await register(path, values.name, origin);
+    else if (command === 'up' && !path && !values.name) await up(origin);
+    else throw new Error('用法：cocell register <path> [--name NAME] [--server URL] 或 cocell up');
+  }
 } catch (error) {
   console.error(error instanceof Error ? error.message : 'Connector 请求失败');
   process.exitCode = 1;

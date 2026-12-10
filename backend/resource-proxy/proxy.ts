@@ -27,25 +27,30 @@ function json(response: ServerResponse, status: number, body: unknown) {
 }
 
 export function createResourceProxy(store: Pick<ApiResourceStore, 'projectForBox' | 'available' | 'upstream'>,
-  boxForPeer: (address: string) => Promise<string>) {
+  boxForPeer: (address: string) => Promise<string>,
+  project?: (projectId: string, request: IncomingMessage, response: ServerResponse) => Promise<void>) {
   return async (request: IncomingMessage, response: ServerResponse) => {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     response.on('close', cancel);
     try {
       const box = await boxForPeer(request.socket.remoteAddress ?? '');
-      const project = await store.projectForBox(box);
+      const projectId = await store.projectForBox(box);
       const target = request.url ?? '';
+      if (project && /^\/proxy\/_cocell\/project(?:[/?]|$)/.test(target)) {
+        await project(projectId, request, response);
+        return;
+      }
       if (/^\/proxy\/?(?:\?|$)/.test(target)) {
         if (request.method !== 'GET') throw new HttpError(405, '资源列表仅支持 GET');
-        json(response, 200, { resources: await store.available(project) } satisfies ApiResourceList);
+        json(response, 200, { resources: await store.available(projectId) } satisfies ApiResourceList);
         return;
       }
       const route = /^\/proxy\/([^/?]+)(.*)$/.exec(target);
       if (!route || !RESOURCE_NAME.test(route[1])) throw new HttpError(400, '代理路径中缺少有效的服务名');
       const [, service, suffix] = route;
       if (!methods.has(request.method ?? '')) throw new HttpError(405, '不支持此请求方法');
-      const upstream = await store.upstream(project, service);
+      const upstream = await store.upstream(projectId, service);
       const endpoint = new URL(upstream.endpoint);
       const path = upstreamPath(endpoint, suffix);
       const headers: OutgoingHttpHeaders = Object.create(null);

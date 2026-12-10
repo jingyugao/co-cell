@@ -131,7 +131,7 @@ def product_assets(root, assets):
         with (root / "agent.yaml").open("xb") as target:
             target.write(manifest_data)
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
@@ -205,7 +205,7 @@ def pack(artifacts, node, output, assets=None):
             script(root / "agent-cli" / executable,
                    'root=${0%/*}/..\nexec "$root/bin/node" "$root/agent-cli.mjs" ' + kind + ' "$@"')
         for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs",
-                     "acp/host.mjs", "acp/server.mjs", "acp/native-history.mjs", "acp/model-settings.mjs",
+                     "acp/host.mjs", "acp/server.mjs", "acp/native-history.mjs", "acp/native-writer.mjs", "acp/model-settings.mjs",
                      "acp/questions.mjs", "hooks/codex-exec-link.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)

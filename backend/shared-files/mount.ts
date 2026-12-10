@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadAgentDocs } from './agent-docs.js';
@@ -10,7 +10,10 @@ export async function publishSharedDirectory(root: string, legacyRoot: string,
   await mkdir(root, { recursive: true, mode: 0o755 });
   await mkdir(join(root, 'docs'), { recursive: true, mode: 0o755 });
   await mkdir(join(root, 'runtime'), { recursive: true, mode: 0o755 });
-  for (const path of [root, join(root, 'docs'), join(root, 'runtime')]) await chmod(path, 0o755);
+  for (const path of [root, join(root, 'docs'), join(root, 'runtime')]) {
+    // The mounted root can be provisioned by the Publisher and owned by root.
+    if (((await stat(path)).mode & 0o7777) !== 0o755) await chmod(path, 0o755);
+  }
   const marker = join(root, 'runtime', 'migrated');
   if (root !== legacyRoot && await readFile(marker).then(() => false, error => {
     if (error.code === 'ENOENT') return true;

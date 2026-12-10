@@ -70,6 +70,20 @@ test('Cellbox mode protects existing API routes, accepts its HTTPS origin, and d
   assert.equal(proxyCalls, 0);
 });
 
+test('project overview requires operator authentication', async () => {
+  const manager = { listProjects: () => [], async listProjectsWithArchives() { return []; }, async listStored() { return []; } };
+  const app = createApp(manager as never, {} as AppConfig, [],
+    { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) },
+    undefined, undefined, { token, publicUrl, projects: () => [] });
+  assert.equal((await app.request(`${publicUrl}/api/projects/overview`)).status, 401);
+  assert.equal((await app.request(`${publicUrl}/api/projects/project/messages`, { method: 'POST' })).status, 401);
+  assert.equal((await app.request(`${publicUrl}/api/projects/project/report`, { method: 'POST' })).status, 401);
+  assert.equal((await app.request(`${publicUrl}/api/projects/project/handoff/complete`, { method: 'POST' })).status, 401);
+  const response = await app.request(`${publicUrl}/api/projects/overview`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), []);
+});
+
 test('legacy mode keeps its local API host check', async () => {
   const app = createApp({ dataDirectory: '/tmp/cocell-access-test' } as never, {} as AppConfig, ['localhost:3000'],
     { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) });

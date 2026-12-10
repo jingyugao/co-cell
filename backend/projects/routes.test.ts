@@ -8,6 +8,34 @@ import { createApp } from '../app.js';
 import { installProjectsRoutes } from './routes.js';
 import type { ProjectInput } from './service.js';
 
+test('project overview selects multiple projects and exposes only session summaries', async () => {
+  const app = new Hono();
+  app.onError((error, c) => c.json({ error: error.message }, error instanceof HttpError ? error.status as 400 : 400));
+  const manager = {
+    async listProjectsWithArchives() { return [
+      { id: 'p1', name: 'one', status: 'active', workingDirectory: '/one', runtimeType: 'wsl' },
+      { id: 'p2', name: 'two', status: 'completed', workingDirectory: '/two', runtimeType: 'cellbox' },
+    ]; },
+    async listStored() { return [
+      { id: 's1', projectId: 'p1', title: 'session', status: 'idle', archivedAt: null, agentKind: 'claude-code', settings: { secret: 'private' } },
+      { id: 's2', projectId: 'p2', title: 'worker', status: 'running', archivedAt: null },
+    ]; },
+  };
+  installProjectsRoutes(app, manager as unknown as Parameters<typeof installProjectsRoutes>[1]);
+  const response = await app.request('/api/projects/overview?id=p1&id=p2');
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), [
+    { id: 'p1', name: 'one', status: 'active', workingDirectory: '/one', runtimeType: 'wsl', sessions: [
+      { id: 's1', title: 'session', status: 'idle', archivedAt: null, agentKind: 'claude-code' },
+    ] },
+    { id: 'p2', name: 'two', status: 'completed', workingDirectory: '/two', runtimeType: 'cellbox', sessions: [
+      { id: 's2', title: 'worker', status: 'running', archivedAt: null, agentKind: 'codex' },
+    ] },
+  ]);
+  assert.equal((await app.request('/api/projects/overview?id=missing')).status, 404);
+  assert.equal((await app.request('/api/projects/overview?' + Array(101).fill('id=p1').join('&'))).status, 400);
+});
+
 function fixture(upstream: (request: Request) => Response, filePath = '/workspace/test.html') {
   let calls = 0;
   const app = new Hono();

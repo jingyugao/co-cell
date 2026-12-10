@@ -479,6 +479,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       }
       return worker;
     }
+    // The previous worker may have been draining when shutdown started.
+    if (shuttingDown) throw new Error('Claude 运行时正在关闭');
     worker = createWorker(state, env);
     worker.ready = (async () => {
     try {
@@ -1091,9 +1093,12 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       shuttingDown = true;
       const children = [...allWorkers];
       for (const worker of children) terminateWorker(worker);
-      server.closeAllConnections(); await new Promise(resolvePromise => server.close(resolvePromise));
+      const closed = new Promise(resolvePromise => server.close(resolvePromise));
+      server.closeAllConnections();
+      await closed;
       let timer;
-      await Promise.race([Promise.allSettled(children.map(worker => worker.done)), new Promise(resolvePromise => { timer = setTimeout(resolvePromise, 3000); })]);
+      // The workload must reap detached ACP workers within Cellbox's three-second stop window.
+      await Promise.race([Promise.allSettled(children.map(worker => worker.done)), new Promise(resolvePromise => { timer = setTimeout(resolvePromise, 2000); })]);
       clearTimeout(timer);
       for (const worker of children) if (!worker.exited) terminateWorker(worker, 'SIGKILL');
       await Promise.allSettled(children.map(worker => worker.done));

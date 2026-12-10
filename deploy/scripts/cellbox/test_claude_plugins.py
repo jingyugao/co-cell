@@ -43,6 +43,8 @@ class ClaudePluginReleaseTest(unittest.TestCase):
                 release.pack(root, node, archive, assets)
                 first = archive.read_bytes()
                 with tarfile.open(archive) as bundle:
+                    self.assertEqual(bundle.getmember("co-cell").mode, 0o755)
+                    self.assertIn(b'co-cell" serve', bundle.extractfile("launch").read())
                     self.assertEqual(bundle.extractfile("product/cocell/project-cli.mjs").read(),
                                      (release.PRODUCT / "project-cli.mjs").read_bytes())
                     self.assertEqual(bundle.extractfile("acp/native-writer.mjs").read(),

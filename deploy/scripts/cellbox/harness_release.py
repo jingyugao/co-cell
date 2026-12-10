@@ -141,7 +141,10 @@ def product_assets(root, assets):
         dest = root / "util" / name
         dest.parent.mkdir(exist_ok=True)
         shutil.copyfile(PRODUCT.parents[1] / "util" / name, dest)
-    script(root / "bin/co-cell", 'root=${0%/*}/..\nexec "$root/bin/node" "$root/product/cocell/tool-client.mjs" "$@"')
+    script(root / "bin/co-cell", 'root=${0%/*}/..\nexport COCELL_HARNESS_BIN="$root/bin"\n'
+           'exec "$root/bin/node" "$root/product/cocell/tool-client.mjs" "$@"')
+    # Cellbox resolves cmd[0] against the release root. Shells use bin/co-cell.
+    script(root / "co-cell", 'exec "${0%/*}/bin/co-cell" "$@"')
     proxy = root / "cellbox/tools/cocell-proxy.mjs"
     proxy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PRODUCT / "tools/cocell-proxy", proxy)
@@ -216,8 +219,8 @@ def pack(artifacts, node, output, assets=None):
                      "acp/questions.mjs", "acp/background-tasks.mjs", "hooks/codex-exec-link.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)
-        (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$PATH:$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')
-        (root / "launch").chmod(0o755)
+        # Older consumers invoking launch reach the same command.
+        script(root / "launch", 'exec "${0%/*}/bin/co-cell" serve')
         # Stable content IDs also make publishing an unchanged release idempotent.
         pack_tree(root, output)
     print(file_hash(output).hexdigest())

@@ -9,10 +9,15 @@ import { boxConnector as wire, isBoxId, parseTunnelFrame } from '../../protocol/
 const exec = promisify(execFile);
 const connectPath = '/api/connector/v1/connect';
 
-export async function readBoxCredential(boxId, sharedDirectory, signal) {
-  if (!isBoxId(boxId)) return;
+export async function hasBoxConnector(boxId, sharedDirectory) {
+  if (!isBoxId(boxId)) return false;
   try { await access(join(sharedDirectory, 'runtime', 'connectors', boxId)); }
-  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  return true;
+}
+
+export async function readBoxCredential(boxId, sharedDirectory, signal) {
+  if (!await hasBoxConnector(boxId, sharedDirectory)) return;
   // Guest reads the private, Box-scoped slot. Credentials are captured in
   // memory and are never passed in argv, printed in logs or stored in the workspace.
   const { stdout } = await exec('/opt/cellbox/bin/cellbox-container-agent', ['tool', 'cocell_tool', '@connector'],
@@ -54,14 +59,14 @@ async function httpResult(response) {
   return { status: response.status, headers, body: Buffer.concat(parts, length).toString('base64') };
 }
 
-function connect(config, { codexUrl, claudeUrl, signal }) {
+function connect(config, { codexUrl, claudeUrl, signal, onHealthy }) {
   const socket = new WebSocket(gatewayAddress(config.url), wire.subprotocol, {
     headers: { Authorization: 'Bearer ' + config.credential }, maxPayload: wire.maxFrameBytes,
     handshakeTimeout: wire.openMs, perMessageDeflate: false,
   });
   return new Promise(resolve => {
     const channels = new Map();
-    let generation, heartbeat, pendingHeartbeat = false;
+    let generation, heartbeat, pendingHeartbeat = false, healthy = false;
     const deadline = setTimeout(() => socket.terminate(), wire.timeoutMs);
     const stop = () => socket.terminate();
     signal.addEventListener('abort', stop, { once: true });
@@ -72,7 +77,7 @@ function connect(config, { codexUrl, claudeUrl, signal }) {
       clearInterval(heartbeat);
       for (const channel of channels.values()) channel.close();
       channels.clear();
-      resolve(generation !== undefined);
+      resolve(healthy);
     });
     if (signal.aborted) stop();
 
@@ -150,6 +155,10 @@ function connect(config, { codexUrl, claudeUrl, signal }) {
       if (value.type === 'heartbeatAck' && pendingHeartbeat) {
         pendingHeartbeat = false;
         deadline.refresh();
+        if (!healthy) {
+          healthy = true;
+          onHealthy?.();
+        }
         return;
       }
       const frame = parseTunnelFrame(value, 'toBox');
@@ -170,7 +179,7 @@ function connect(config, { codexUrl, claudeUrl, signal }) {
 export async function runBoxConnector({ boxId, signal, sharedDirectory,
   credential = signal => readBoxCredential(boxId, sharedDirectory, signal),
   codexUrl = 'ws://127.0.0.1:4500', claudeUrl = 'http://127.0.0.1:4501',
-  log = () => {},
+  log = () => {}, onHealthy,
 }) {
   // Unassigned Warm Boxes have no bound identity and never consult the slot.
   if (!isBoxId(boxId)) return;
@@ -180,7 +189,8 @@ export async function runBoxConnector({ boxId, signal, sharedDirectory,
       const config = await credential(signal);
       if (!config) { await delay(5_000, undefined, { signal }); continue; }
       signal.throwIfAborted();
-      if (await connect(config, { codexUrl, claudeUrl, signal })) backoff = 500;
+      if (await connect(config, { codexUrl, claudeUrl, signal, onHealthy })) backoff = 500;
+      if (!signal.aborted) log('Box Connector disconnected; retrying');
     } catch {
       if (!signal.aborted) log('Box Connector unavailable; retrying');
     }

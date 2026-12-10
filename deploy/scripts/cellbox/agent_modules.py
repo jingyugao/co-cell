@@ -18,13 +18,13 @@ SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 COMMAND = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]*')
 REFERENCE = re.compile(r'[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}')
 platform_exports = {
-    'harness': 'harness-entry.mjs',
+    'harness': 'co-cell',
     'cli': {'co-cell': 'bin/co-cell'},
     'skills': {'co-cell': 'product/cocell/skills/co-cell'},
     'hooks': {'cocell-exec-link': 'hooks/codex-exec-link.mjs'},
 }
-platform_files = ('agent.yaml', 'harness-entry.mjs', 'bin/co-cell', 'hooks/codex-exec-link.mjs',
-                  'product/cocell/skills/co-cell/SKILL.md')
+platform_files = ('agent.yaml', 'bin/co-cell', 'hooks/codex-exec-link.mjs', 'product/cocell/skills/co-cell/SKILL.md')
+legacy_harness = 'harness-entry.mjs'
 native_paths = {'codex': 'codex/config.toml', 'codex-sol': 'codex/sol.config.toml',
                 'codex-terra': 'codex/terra.config.toml', 'claude-code': 'claude/settings.json'}
 
@@ -139,7 +139,7 @@ def module_metadata(value, alias, digest):
         raise ValueError('incompatible module platform, host or base digest: ' + alias)
     exports = value['exports']
     if alias == 'cocell':
-        if exports != platform_exports:
+        if exports not in (platform_exports, {**platform_exports, 'harness': legacy_harness}):
             raise ValueError('invalid CoCell platform exports')
     elif (not isinstance(exports, dict) or exports.keys() - {'cli', 'skills', 'hooks', 'plugins', 'config'}
           or any(not isinstance(entries, dict) for entries in exports.values())):
@@ -147,8 +147,12 @@ def module_metadata(value, alias, digest):
     return exports
 
 
-def verify_platform(module, root):
-    for path in platform_files:
+def verify_platform(module, root, exports):
+    entry = platform_exports['harness']
+    expected = entry if (root / entry).is_file() else legacy_harness
+    if exports['harness'] != expected:
+        raise ValueError('CoCell platform entry differs from the registered Harness')
+    for path in (*platform_files, expected):
         exported_path(module, path)
     for path in module.rglob('*'):
         if path.is_file() and path != module / 'module.yaml':

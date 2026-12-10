@@ -533,7 +533,7 @@ def build(config, request, log, budget, commit):
             modules = read_module_yaml(root, home, [f'assets/modules/{item["alias"]}/module.yaml' for item in imports], budget=budget)
             for entry, metadata in zip(imports, modules, strict=True):
                 module_metadata(metadata, entry['alias'], base_digest(base))
-            verify_platform(module_root / 'cocell', root)
+            verify_platform(module_root / 'cocell', root, modules[0]['exports'])
         instructions = root / 'assets/AGENTS.md'
         if not instructions.exists():
             instructions.write_text('')

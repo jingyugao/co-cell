@@ -3,12 +3,14 @@ from unittest.mock import patch
 from contextlib import ExitStack, contextmanager
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import signal
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import uuid
@@ -55,13 +57,36 @@ def build_fixture():
 
 
 class AgentBuildWorkerTest(unittest.TestCase):
+    def test_legacy_platform_module_keeps_the_pinned_harness_entry(self):
+        from agent_module_pack import pack_platform
+        from agent_modules import legacy_harness, module_metadata, platform_files, verify_platform
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base, module = root / 'base', root / 'module'
+            for path in (*platform_files, legacy_harness):
+                target = base / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('legacy fixture\n')
+            bundle, layer = root / 'base.tar.gz', root / 'module.tar'
+            worker.release.pack_tree(base, bundle)
+            pack_platform(bundle, layer, 'legacy')
+            with tarfile.open(layer) as archive:
+                archive.extractall(module, filter='data')
+            exports = module_metadata(json.loads((module / 'module.yaml').read_text()),
+                                      'cocell', worker.release.file_hash(bundle).hexdigest())
+            self.assertEqual(exports['harness'], 'harness-entry.mjs')
+            verify_platform(module, base, exports)
+            (base / 'co-cell').write_text('new entry\n')
+            with self.assertRaisesRegex(ValueError, 'entry differs'):
+                verify_platform(module, base, exports)
+
     def test_module_imports_seal_native_files_and_reject_bad_inputs(self):
         with build_fixture() as (job, directory, versions, config):
-            from agent_modules import platform_exports
-            from agent_module_pack import pack_module
+            from agent_module_pack import pack_module, pack_platform
 
             base = job.parent.parent / 'base'
-            for path in ('harness-entry.mjs', 'bin/co-cell', 'hooks/codex-exec-link.mjs',
+            for path in ('co-cell', 'harness-entry.mjs', 'bin/co-cell', 'hooks/codex-exec-link.mjs',
                          'product/cocell/skills/co-cell/SKILL.md', 'claude/claude'):
                 target = base / path
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -73,17 +98,15 @@ class AgentBuildWorkerTest(unittest.TestCase):
             example = worker.SCRIPT_DIR.parents[2] / 'scripts/integration/fixtures/agent-module'
             business = job.parent.parent / 'business'
             shutil.copytree(example, business)
-            platform_manifest = {'apiVersion': 'cocell.io/agent-module/v1', 'name': 'cocell', 'version': '1',
-                                 'requires': {'platform': 'linux/amd64', 'host': 'cellbox-v1',
-                                              'baseDigest': 'sha256:' + base_hash}, 'exports': platform_exports}
-            (base / 'module.yaml').write_text(json.dumps(platform_manifest))
-
             def sha(data):
                 return 'sha256:' + hashlib.sha256(data).hexdigest()
 
             def artifact(alias, source):
                 output = job.parent.parent / (alias + '.tar')
-                pack_module(source, output)
+                if source == bundle:
+                    pack_platform(bundle, output, '1')
+                else:
+                    pack_module(source, output)
                 layer = output.read_bytes()
                 manifest = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
                     'artifactType': 'application/vnd.cocell.agent.module.v1', 'layers': [{
@@ -114,7 +137,11 @@ class AgentBuildWorkerTest(unittest.TestCase):
                 args = [str(root / path.removeprefix('/release/')) for path in command[4:]]
                 return subprocess.check_output(command[:4] + args, text=True)
 
-            platform = artifact('cocell', base)
+            platform = artifact('cocell', bundle)
+            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(platform['layer']))) as module:
+                self.assertEqual(json.load(module.extractfile('module.yaml'))['exports']['harness'], 'co-cell')
+                self.assertNotIn('harness-entry.mjs', module.getnames())
+                module.extractall(base, filter='data')
             team = artifact('team', business)
             with patch.object(worker, 'sandbox', side_effect=sandbox):
                 result = run([platform, team], {'codex/config.toml': 'model_reasoning_effort = "medium"\n',
@@ -122,6 +149,7 @@ class AgentBuildWorkerTest(unittest.TestCase):
                     'codex/terra.config.toml': (worker.release.PRODUCT / 'codex/terra.config.toml').read_text()})
                 self.assertEqual(result['state'], 'succeeded', result)
                 output = versions / result['harnessRevision']
+                self.assertEqual((output / 'co-cell').read_text(), 'platform fixture\n')
                 self.assertEqual(subprocess.check_output([output / 'agent-cli/example-greet'], text=True).strip(),
                                  'Hello from the business module')
                 self.assertTrue((output / 'assets/skills/example-greeting/SKILL.md').is_file())
@@ -163,7 +191,7 @@ class AgentBuildWorkerTest(unittest.TestCase):
                 module.write_text(original.replace('cellbox-v1', 'other-host'))
                 rejected = run([platform, artifact('team', business)])
                 self.assertIn('incompatible', rejected['error'])
-                entrypoint = base / 'harness-entry.mjs'
+                entrypoint = base / 'co-cell'
                 entrypoint.write_bytes(b'changed platform')
                 rejected = run([artifact('cocell', base), team])
                 self.assertIn('differs from the registered Harness', rejected['error'])

@@ -61,6 +61,14 @@ export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, cr
       const root = released.slice(0, -'/assets'.length);
       await inspect([root + '/bin/node', '--input-type=module', '-e',
         `import { installReleaseShell } from '${root}/release-shell.mjs'; await installReleaseShell('/home/agent', '${root}');`]);
+      const manifest = JSON.parse(await readFile(join(shared, 'harness/versions', harnessRevision, 'agent.yaml'), 'utf8'));
+      if (manifest.spec.cmd?.[0] === 'co-cell') {
+        assert.deepEqual(manifest.spec.cmd, ['co-cell', 'serve']);
+        const entry = await inspect([root + '/co-cell', 'serve', '--help']);
+        const shell = await inspect(['/bin/sh', '-c', '. "$HOME/.cocell-release-path"; co-cell serve --help']);
+        assert.match(entry.stdout, /^Usage: co-cell serve/);
+        assert.equal(shell.stdout, entry.stdout);
+      }
       assert.equal((await inspect(['/bin/sh', '-c', '. "$HOME/.cocell-release-path"; example-greet'])).stdout.trim(),
         'Hello from the business module');
       const { stdout } = await inspect(['/usr/bin/env', 'CODEX_HOME=/home/agent/workspace/.cocell/codex',

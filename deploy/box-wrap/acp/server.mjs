@@ -1,4 +1,5 @@
 import { claudeEnvironment } from '../agent-cli.mjs';
+import { sharedToolPath } from '../release-shell.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -223,7 +224,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (agentHome) env.HOME = agentHome;
     if (claude) env.CLAUDE_CODE_EXECUTABLE = claude;
     if (process.env.COCELL_HARNESS_BIN) env.COCELL_HARNESS_BIN = process.env.COCELL_HARNESS_BIN;
-    if (sharedDirectory) env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
+    if (sharedDirectory) env.PATH = sharedToolPath(sharedDirectory, env.PATH);
     env.CLAUDE_CONFIG_DIR = configDirectory;
     if (local && !managed) for (const key of [...envNames, 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODEL_OPTION', 'CLAUDE_CODE_OAUTH_TOKEN']) {
       if (process.env[key] !== undefined) env[key] = process.env[key];

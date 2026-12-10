@@ -1809,11 +1809,11 @@ export class SessionManager {
 
     const boxes = projects.flatMap(project => project.sandbox ? [project.sandbox] : []);
     const runtimeIds = [...new Set(projects.flatMap(p => p.workspaceId && p.runtimeId ? [p.runtimeId] : []))];
-    const [sessions, observations, hosts] = await Promise.all([
+    const observationsPromise = boxes.length === 1 && !this.sandbox?.querySandboxes
+      ? querySandbox(this.sandbox, boxes[0], true).then(box => new Map([[box.id, box]]))
+      : this.observeProjectSandboxes(boxes);
+    const [sessions, hosts] = await Promise.all([
       projects.length === 1 ? this.state.listProjectSessions(projects[0].id) : this.state.listSessions(),
-      boxes.length === 1 && !this.sandbox?.querySandboxes
-        ? querySandbox(this.sandbox, boxes[0], true).then(box => new Map([[box.id, box]]))
-        : this.observeProjectSandboxes(boxes),
       runtimeIds.length && this.registeredHost ? this.registeredHost.store.list(runtimeIds).catch(() => []) : [],
     ]);
     const byProject = new Map(projects.map(project => [project.id, [] as Session[]]));
@@ -1822,30 +1822,26 @@ export class SessionManager {
       if (group) group.push(this.storedSessionView(session));
     }
     const byHost = new Map(hosts.map(host => [host.id, host]));
-    const nativeActivity = new Map<string, string>();
-    const deadline = AbortSignal.any([AbortSignal.timeout(12_000), ...(signal ? [signal] : [])]);
-    const queue = projects.flatMap(project => {
-      if (project.archivedAt || project.status === 'archived' || project.status === 'deleting') return [];
-      const box = project.sandbox && observations.get(project.sandbox.id);
-      const online = project.workspaceId && project.runtimeId && byHost.get(project.runtimeId)?.status === 'online';
-      if (!online && (box?.status !== 'ready' || project.sandboxOperation?.status === 'running')) return [];
-      return byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id))
-        .map(session => ({ session, box, online }));
-    }).sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt));
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (queue.length && !deadline.aborted) {
-        const { session, box, online } = queue.shift()!;
-        const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
-        const history = online
-          ? this.registeredHost?.history(session, undefined, 1, readSignal)
-          : box && (session.agentKind === 'claude-code'
-            ? this.claude?.snapshot(box.id, session.id, undefined, readSignal, { limit: 1 }).then(result => result?.snapshot)
-            : this.sandbox?.history?.({ ...session, sandbox: box }, { limit: 1, signal: readSignal }));
-        const page = history && await abortable(history, readSignal).catch(() => undefined);
-        const activity = page && latestTurnActivityAt(page.turns);
-        if (activity) nativeActivity.set(session.id, activity);
-      }
-    }));
+    const candidates = projects.filter(project => !project.archivedAt && project.status !== 'archived' && project.status !== 'deleting')
+      .flatMap(project => byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id))
+        .map(session => ({ session, project })))
+      .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt) || a.session.id.localeCompare(b.session.id));
+    // Start Host observation independently of Box discovery and the Box history budget.
+    const hostReads = candidates.filter(({ project }) => project.workspaceId && project.runtimeId
+      && byHost.get(project.runtimeId)?.status === 'online').map(({ session }) => session);
+    const hostActivity = this.observeOverviewHistory(hostReads,
+      (session, deadline) => this.registeredHost?.history(session, undefined, 1, deadline), 6_000, signal);
+    const observations = await observationsPromise;
+    const boxReads = candidates.flatMap(({ session, project }) => {
+      const box = !project.workspaceId && project.sandbox ? observations.get(project.sandbox.id) : undefined;
+      return box?.status === 'ready' && project.sandboxOperation?.status !== 'running' ? [{ ...session, sandbox: box }] : [];
+    });
+    const [hostHistory, boxHistory] = await Promise.all([hostActivity,
+      this.observeOverviewHistory(boxReads, (session, deadline) => session.agentKind === 'claude-code'
+        ? this.claude?.snapshot(session.sandbox!.id, session.id, undefined, deadline, { limit: 1 }).then(result => result?.snapshot)
+        : this.sandbox?.history?.(session, { limit: 1, signal: deadline }), 4_000, signal),
+    ]);
+    const nativeActivity = new Map([...hostHistory, ...boxHistory]);
     return projects.map(project => {
       const sessions = byProject.get(project.id)!;
       if (includeSessions) sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -1855,6 +1851,25 @@ export class SessionManager {
         host: project.runtimeId ? byHost.get(project.runtimeId) : undefined,
       });
     });
+  }
+
+  private async observeOverviewHistory(sessions: Session[],
+    read: (session: Session, signal: AbortSignal) => Promise<Pick<SessionTurnPage, 'turns'> | undefined> | undefined,
+    readTimeout: number, signal?: AbortSignal) {
+    const activity = new Map<string, { at: string; status: Session['status'] }>();
+    const deadline = AbortSignal.any([AbortSignal.timeout(12_000), ...(signal ? [signal] : [])]);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, sessions.length) }, async () => {
+      while (next < sessions.length && !deadline.aborted) {
+        const session = sessions[next++];
+        const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(readTimeout)]);
+        const history = read(session, readSignal);
+        const page = history && await abortable(history, readSignal).catch(() => undefined);
+        const at = page && latestTurnActivityAt(page.turns);
+        if (page && at) activity.set(session.id, { at, status: sessionStatusFromTurns(page.turns) });
+      }
+    }));
+    return activity;
   }
 
   private async observeProjectSandboxes(sandboxes: NonNullable<Project['sandbox']>[]) {

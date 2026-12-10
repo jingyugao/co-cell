@@ -143,8 +143,11 @@ def product_assets(root, assets):
         shutil.copyfile(PRODUCT.parents[1] / "util" / name, dest)
     script(root / "bin/co-cell", 'root=${0%/*}/..\nexport COCELL_HARNESS_BIN="$root/bin"\n'
            'exec "$root/bin/node" "$root/product/cocell/tool-client.mjs" "$@"')
-    # Cellbox resolves cmd[0] against the release root. Shells use bin/co-cell.
+    # Cellbox resolves cmd[0] against the release root.
     script(root / "co-cell", 'exec "${0%/*}/bin/co-cell" "$@"')
+    # These command names take precedence over dynamically published tools.
+    for name in ("co-cell", "cocell"):
+        script(root / "commands" / name, 'exec "${0%/*}/../bin/co-cell" "$@"')
     proxy = root / "cellbox/tools/cocell-proxy.mjs"
     proxy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PRODUCT / "tools/cocell-proxy", proxy)

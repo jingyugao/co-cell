@@ -1,8 +1,13 @@
 import { appendFile, mkdir, readFile, rename, symlink, writeFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const source = '[ ! -r "$HOME/.cocell-release-path" ] || . "$HOME/.cocell-release-path"';
+
+export function sharedToolPath(sharedDirectory, path = process.env.PATH, harnessBin = process.env.COCELL_HARNESS_BIN) {
+  const commands = harnessBin ? join(dirname(harnessBin), 'commands') : undefined;
+  return [commands, join(sharedDirectory, 'tools/current/bin'), path].filter(Boolean).join(':');
+}
 
 export async function installReleaseShell(home, root) {
   // This file is read by the agent's login shell after the base image resets PATH.
@@ -15,8 +20,10 @@ export async function installReleaseShell(home, root) {
       '$COCELL_HARNESS_BIN/../codex/bin:$COCELL_HARNESS_BIN/../codex/codex-path:$COCELL_HARNESS_BIN/../claude";; esac',
     'case ":$PATH:" in *":${COCELL_HARNESS_BIN%/bin}/agent-cli:"*) ;; *) PATH="${COCELL_HARNESS_BIN%/bin}/agent-cli:$PATH";; esac',
     'if [ -d /var/lib/cellbox/shared/tools/current/bin ]; then',
-    '  case "$PATH" in /var/lib/cellbox/shared/tools/current/bin:*) ;; *) PATH="/var/lib/cellbox/shared/tools/current/bin:$PATH";; esac',
-    'fi', 'export PATH COCELL_HARNESS_BIN', '',
+    '  case ":$PATH:" in *:/var/lib/cellbox/shared/tools/current/bin:*) ;; *) PATH="/var/lib/cellbox/shared/tools/current/bin:$PATH";; esac',
+    'fi',
+    'case "$PATH" in "${COCELL_HARNESS_BIN%/bin}/commands:"*) ;; *) PATH="${COCELL_HARNESS_BIN%/bin}/commands:$PATH";; esac',
+    'export PATH COCELL_HARNESS_BIN', '',
   ].join('\n');
   try { await writeFile(temp, script, { flag: 'wx', mode: 0o600 }); await rename(temp, file); }
   finally { await rm(temp, { force: true }); }

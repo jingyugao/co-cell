@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,22 @@ const exec = promisify(execFile);
 const id = 'd3e8c027-2277-40ed-8cc8-c724c5ed98e1';
 const runtimeId = '28670bf0-f3aa-414d-ad54-4bb265e00143';
 const workspaceId = 'a'.repeat(64);
+
+test('installed Host command names expose the same project and Connector CLI', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-bins-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bin } = JSON.parse(await readFile('package.json', 'utf8'));
+  const names = ['co-cell', 'cocell'];
+  for (const name of names) {
+    assert.equal(bin[name], './scripts/cocell.ts');
+    await symlink(join(process.cwd(), bin[name]), join(root, name));
+  }
+  const run = (name: string, args: string[]) => exec(join(root, name), args, { cwd: root })
+    .catch(({ stdout, stderr, code }) => ({ stdout, stderr, code }));
+  for (const args of [['project', '--help'], ['project', '--invalid'], ['register', '--help'], ['up', '--help']]) {
+    assert.deepEqual(await run(names[0], args), await run(names[1], args));
+  }
+});
 
 test('project CLI resolves explicit projects and only trusted registered cwd bindings', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-project-cli-'));

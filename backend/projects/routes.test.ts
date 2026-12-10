@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { RegisteredHostExecution } from '../host-runtimes/execution.js';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
 import type { AppConfig, Project, ProjectSummary, Settings } from '../../protocol/types.js';
@@ -71,6 +73,57 @@ test('project overview separates business and runtime status and opts into legac
   assert.equal(empty.activity, 'not_observed');
   assert.equal((await app.request('/api/projects/overview?id=missing')).status, 404);
   assert.equal((await app.request('/api/projects/overview?' + Array(101).fill('id=p1').join('&'))).status, 400);
+});
+
+test('concurrent single and bulk overviews observe Host Turns while Box reads are blocked', async () => {
+  const store = new MemoryWebStateStore();
+  const staleAt = '2026-12-09T11:40:09.969Z';
+  const boxAt = '2026-12-10T15:45:00.000Z';
+  const nativeAt = '2026-12-10T15:44:53.058Z';
+  const defaults = { executionMode: 'local', workingDirectory: '/workspace' } as Settings;
+  const project = { workingDirectory: '/workspace', requirementUrl: null, status: 'active' } as const;
+  const session = { id: 'host-session', projectId: 'host', threadId: 'host-thread', title: 'Host Session',
+    startedAt: staleAt, createdAt: staleAt, updatedAt: staleAt, status: 'idle', archivedAt: null, settings: defaults } as const;
+  await store.saveProject({ ...project, id: 'host', name: 'WSL', executionMode: 'local', workspaceId: 'workspace',
+    runtimeId: 'runtime', createdAt: staleAt, updatedAt: staleAt });
+  await store.saveSession({ ...session, turns: [] });
+  for (let i = 0; i < 12; i++) {
+    const id = 'box-' + i;
+    await store.saveProject({ ...project, id, name: id, executionMode: 'sandbox', updatedAt: boxAt, createdAt: boxAt,
+      sandbox: { id, status: 'ready', template: 'base', workingDirectory: '/workspace' } });
+    await store.saveSession({ ...session, id: id + '-session', projectId: id, threadId: id + '-thread',
+      updatedAt: boxAt, settings: { ...defaults, executionMode: 'sandbox' }, turns: [] });
+  }
+  const runtime = {
+    async querySandboxes(boxes) { return boxes; },
+    async history(_session, { signal } = {}) {
+      await delay(60_000, undefined, { signal });
+      assert.fail('blocked Box history should be cancelled');
+    },
+  } satisfies Partial<SandboxRuntime>;
+  const manager = new SessionManager('/unused', defaults, store, runtime as unknown as SandboxRuntime);
+  const reads: string[] = [];
+  manager.setRegisteredHostExecution({
+    store: { async list() { return [{ id: 'runtime', status: 'online' }]; } },
+    async history({ id }: { id: string }) {
+      reads.push(id);
+      await delay(80);
+      return { turns: [{ id: 'native-turn', status: 'completed', startedAt: staleAt, completedAt: nativeAt }] };
+    },
+  } as unknown as RegisteredHostExecution);
+  const app = new Hono();
+  installProjectsRoutes(app, manager);
+
+  // Both bulk reads have enough slow Box sessions to consume the batch budget.
+  const requests = ['', '?id=host&includeSessions=true', '?includeSessions=true'];
+  const rows = await Promise.all(requests.map(async query => {
+    const response = await app.request('/api/projects/overview' + query);
+    assert.equal(response.status, 200);
+    return (await response.json()).find((item: { id: string }) => item.id === 'host');
+  }));
+  assert.deepEqual(rows.map(row => row.lastActivityAt), [nativeAt, nativeAt, nativeAt]);
+  assert.deepEqual(rows.slice(1).map(row => row.sessions[0].status), ['completed', 'completed']);
+  assert.deepEqual(reads, ['host-session', 'host-session', 'host-session']);
 });
 
 function fixture(upstream: (request: Request) => Response, filePath = '/workspace/test.html') {

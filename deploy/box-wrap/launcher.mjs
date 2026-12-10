@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
+import { sharedToolPath } from './release-shell.mjs';
 
 const exec = promisify(execFile);
 
@@ -208,9 +209,8 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
     PATH: paths.join(':'), HOME: agentHome, LANG: imageEnv.LANG || 'C.UTF-8',
     CODEX_HOME: codexHome, ...config.env,
   };
-  // parseConfig rejects PATH overrides; keep the shared tools path at the
-  // front as a final guard if this function receives config from another caller.
-  env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
+  // Keep Harness commands ahead of shared tools even if a caller supplies PATH.
+  env.PATH = sharedToolPath(sharedDirectory, env.PATH);
   // Cellbox is the Sandbox boundary; Codex must not start its nested Linux sandbox.
   const args = ['app-server', ...config.appServerArgs, ...codexOverrides, '-c', 'sandbox_mode="danger-full-access"',
     '--listen', APP_SERVER_URL];

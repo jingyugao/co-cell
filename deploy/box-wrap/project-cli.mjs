@@ -48,7 +48,7 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
       generation: { type: 'string' }, summary: { type: 'string' }, activity: { type: 'string' }, blocker: { type: 'string', multiple: true },
       target: { type: 'string' }, document: { type: 'string' }, 'handoff-id': { type: 'string' } } });
   const usage = sandbox
-    ? 'co-cell project list|overview|current|status|send|result|report|join|handoff|complete|resume [PROJECT] --session SESSION [--json]\nPROJECT defaults to the Box project. Use your own CoCell Session ID.\nsend: --message TEXT [--request-id UUID] [--message-id UUID]\nresult: --request-id UUID\nreport: --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\nhandoff: --generation N --target SESSION --document PATH\ncomplete: --generation N --handoff-id UUID\nresume: --generation N'
+    ? 'co-cell project list|overview|current|status|send|result|report|join|handoff|complete|resume [PROJECT] --session SESSION [--json]\nPROJECT defaults to the Box project. Copy your CoCell Session ID from the coordination or Join prompt. Pass --session SESSION or set COCELL_SESSION_ID together with COCELL_PROJECT_ID.\nsend: --message TEXT [--request-id UUID] [--message-id UUID]\nresult: --request-id UUID\nreport: --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\nhandoff: --generation N --target SESSION --document PATH\ncomplete: --generation N --handoff-id UUID\nresume: --generation N'
     : 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project ensure PROJECT [--session SESSION]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
   if (values.help || !action) { console.log(usage + '\noverview/current/status: --include-sessions\nlist/overview: --today [--time-zone Asia/Shanghai]'); return; }
   const single = ['current', 'status', 'ensure', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
@@ -65,7 +65,9 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
   const caller = (projectId) => {
     if (sandbox ? values.session?.trim() : values.session) return values.session;
     if (!env.COCELL_PROJECT_ID || !env.COCELL_SESSION_ID || (sandbox && values.session !== undefined))
-      throw new Error('无法识别调用 Session；请设置 COCELL_PROJECT_ID 和 COCELL_SESSION_ID，或显式指定 --session');
+      throw new Error(sandbox
+        ? '无法识别调用 Session。请从协调消息或 Join prompt 复制你自己的 CoCell Session ID，通过 --session SESSION 传入，或在当前 shell 同时设置 COCELL_PROJECT_ID 和 COCELL_SESSION_ID。'
+        : '无法识别调用 Session；请设置 COCELL_PROJECT_ID 和 COCELL_SESSION_ID，或显式指定 --session');
     if (projectId && env.COCELL_PROJECT_ID !== projectId) throw new Error('调用 Session 不属于目标项目');
     return env.COCELL_SESSION_ID;
   };

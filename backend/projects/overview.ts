@@ -21,7 +21,7 @@ export function latestTurnActivityAt(turns: Turn[]): string | undefined {
 
 export function projectOverview(project: Project, sessions: Session[], options: {
   includeSessions: boolean;
-  nativeActivity: ReadonlyMap<string, string>;
+  nativeActivity: ReadonlyMap<string, { at: string; status: Session['status'] }>;
   box?: SandboxState;
   host?: HostRuntimeSummary;
 }): ProjectOverview {
@@ -40,11 +40,18 @@ export function projectOverview(project: Project, sessions: Session[], options: 
       lastActivity = time;
     }
   };
+  const sessionSummaries: ProjectOverview['sessions'] = options.includeSessions ? [] : undefined;
   for (const session of sessions) {
+    const native = options.nativeActivity.get(session.id);
+    const storedAt = latestTurnActivityAt(session.turns);
+    const status = native && (!storedAt || Date.parse(native.at) >= Date.parse(storedAt)) ? native.status : session.status;
+    sessionSummaries?.push({ id: session.id, threadId: session.threadId, title: session.title,
+      agentKind: session.agentKind ?? 'codex', status, archivedAt: session.archivedAt });
     if (session.archivedAt) sessionCounts.idle++;
-    else if (session.status === 'running' || session.status === 'unknown') sessionCounts[session.status]++;
+    else if (status === 'running' || status === 'unknown') sessionCounts[status]++;
     else sessionCounts.idle++;
-    recordActivity(options.nativeActivity.get(session.id) ?? latestTurnActivityAt(session.turns) ?? session.updatedAt);
+    recordActivity(native?.at);
+    recordActivity(storedAt ?? (native ? undefined : session.updatedAt));
   }
   let queuedError = false;
   for (const message of state?.messages ?? []) {
@@ -75,9 +82,6 @@ export function projectOverview(project: Project, sessions: Session[], options: 
     coordinatorSessionId: state?.coordinatorSessionId ?? null, generation: state?.generation ?? 0,
     ...(state?.handoff ? { handoff: state.handoff } : {}),
     latestProgress, delivery, needsAttention: attentionReasons.length > 0, attentionReasons,
-    ...(options.includeSessions ? { sessions: sessions.map(session => ({
-      id: session.id, threadId: session.threadId, title: session.title, agentKind: session.agentKind ?? 'codex',
-      status: session.status, archivedAt: session.archivedAt,
-    })) } : {}),
+    ...(sessionSummaries ? { sessions: sessionSummaries } : {}),
   };
 }

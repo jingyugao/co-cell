@@ -407,6 +407,42 @@ test('Gateway addresses an authorized Workspace and fences in-flight operations 
   await assert.rejects(f.gateway.dispatch(workspace.projectId, { action: 'discover', agentKind: 'codex' }), { code: 'UNAUTHORIZED' });
 });
 
+test('concurrent first-page reads share one Connector request with independent cancellation', { timeout: 5_000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { credential } = await (await f.pair(await f.code())).json();
+  const { projectId, workspaceId, path } = await (await f.workspace(credential, '/repo/one')).json();
+  const ws = new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
+    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1' } });
+  const { generation } = JSON.parse((await once(ws, 'message'))[0].toString());
+  ws.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['claude-code'], workspace: { projectId, workspaceId, path } }));
+  await once(ws, 'message');
+
+  const operation = { action: 'history', agentKind: 'claude-code', sessionId: randomUUID(), limit: 1 } as const;
+  const cancel = new AbortController();
+  const frames: string[] = [];
+  const completedAt = '2026-12-10T15:44:53.058Z';
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  ws.on('message', async raw => {
+    const input = JSON.parse(raw.toString());
+    assert.deepEqual(input.operation, operation);
+    frames.push(input.id);
+    await held;
+    ws.send(JSON.stringify({ type: 'executionResult', generation, id: input.id, ok: true, result: { completedAt } }));
+  });
+  const cancelled = assert.rejects(f.gateway.dispatch(projectId, operation, cancel.signal));
+  const results = Promise.allSettled(Array.from({ length: 10 }, () => f.gateway.dispatch(projectId, operation)));
+  await once(ws, 'message');
+  cancel.abort();
+  await cancelled;
+  release();
+  assert.deepEqual(await results, Array.from({ length: 10 }, () => ({ status: 'fulfilled', value: { completedAt } })));
+  assert.equal(frames.length, 1);
+  assert.deepEqual(await f.gateway.dispatch(projectId, operation), { completedAt });
+  assert.equal(frames.length, 2, 'a later read observes fresh history');
+});
+
 test('confirmed batch direct import binds both engines, deduplicates requests and rejects rebinding', async t => {
   const f = await fixture();
   t.after(() => f.close());

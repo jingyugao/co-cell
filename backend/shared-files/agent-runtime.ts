@@ -210,6 +210,24 @@ export class AgentRuntime {
       } finally {
         await handle.commands.run('rm -rf ' + quote(staged), { user: 'agent', timeoutMs: 5000 }).catch(() => {});
       }
+      if (releaseRoot) {
+        // Native engines can write their home configs. Keep the Release snapshot on the read-only mount.
+        await run(['set -eu', 'umask 077',
+          'snapshot=' + quote(releaseRoot + '/assets/draft'),
+          'project=' + quote(workspace + '/.cocell'),
+          'for path in codex/config.toml claude/settings.json; do',
+          '  src="$snapshot/$path"; dest="$project/$path"',
+          '  applied="$dest.cocell-' + revision + '"',
+          '  if [ ! -f "$src" ] || [ -f "$applied" ]; then continue; fi',
+          '  mkdir -p "${dest%/*}"',
+          '  tmp=$(mktemp "${dest%/*}/.agent-config.XXXXXX")',
+          '  trap \'rm -f "$tmp"\' EXIT',
+          '  cat "$src" > "$tmp"',
+          '  mv -T "$tmp" "$dest"',
+          '  touch "$applied"',
+          '  trap - EXIT',
+          'done'].join('\n'));
+      }
       const install = launcher + [remote, workspace, '/home/agent'].map(quote).join(' ');
       const harnesses = Object.fromEntries(harnessKinds.flatMap(kind => {
         const entry = runtime?.harnesses[kind];

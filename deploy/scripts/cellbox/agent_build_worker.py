@@ -23,6 +23,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import tomllib
 import uuid
 
 def in_initial_root_namespace():
@@ -215,7 +216,7 @@ def base_digest(entry):
 
 def heartbeat(spool_fd, config):
     bases = [{'name': name, 'digest': base_digest(value)} for name, value in config['bases'].items()]
-    write_atomic(spool_fd, 'worker.json', {'bases': bases, 'marketplaces': list(config.get('marketplaces', {})),
+    write_atomic(spool_fd, 'worker.json', {'bases': bases, 'marketplaces': list(config.get('marketplaces', {})), 'fileDrafts': True,
         'seenAt': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')})
 
 
@@ -370,6 +371,63 @@ def require_protected_storage(shared):
             raise ValueError('shared release directories must be root-owned and protected')
 
 
+def frozen_draft(root, request, builtin_skills):
+    if 'draftFiles' not in request and 'draftDigest' not in request:
+        return  # Jobs submitted before file drafts.
+    files, digest = request.get('draftFiles'), request.get('draftDigest')
+    if not isinstance(files, dict) or len(files) > 512 or not isinstance(digest, str):
+        raise ValueError('invalid frozen draft')
+    encoded = json.dumps(files, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if hashlib.sha256(encoded).hexdigest() != digest:
+        raise ValueError('frozen draft digest mismatch')
+    assets = root / 'assets'
+    if (assets / 'skills').is_dir() and any(path.name.lower() in builtin_skills for path in (assets / 'skills').iterdir()):
+        raise ValueError('base user assets shadow a built-in skill')
+    snapshot = assets / 'draft'
+    snapshot.mkdir()
+    total, skills = 0, set()
+    for path, content in files.items():
+        parts = relative_path(path).parts
+        first = parts[0]
+        if (len(path.encode()) > 256 or any(p.lower() == '.git' for p in parts) or re.search(r'[%:\x00-\x1f\x7f]', path)
+                or (path not in {'Agentfile', 'AGENTS.md', 'agent.yaml', 'codex/config.toml', 'claude/settings.json'}
+                    and (first not in {'docs', 'skills', 'plugins', 'hooks', 'cli'} or len(parts) < 2))
+                or (first == 'skills' and (len(parts) < 3 or parts[1].lower() in builtin_skills))):
+            raise ValueError('invalid or reserved draft path')
+        if not isinstance(content, str) or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', content):
+            raise ValueError('draft file must be text')
+        data = content.encode('utf-8')
+        total += len(data)
+        if len(data) > (65536 if path == 'Agentfile' else 1024**2) or total > 5 * 1024**2:
+            raise ValueError('frozen draft is too large')
+        target = snapshot / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as output:
+            output.write(data)
+        if first == 'skills':
+            if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', parts[1]):
+                raise ValueError('invalid draft skill name')
+            skills.add(parts[1])
+        if path == 'claude/settings.json' and not isinstance(unique_json(data), dict):
+            raise ValueError('Claude settings must be a JSON object')
+        if path == 'codex/config.toml':
+            tomllib.loads(content)
+    for name in skills:
+        source = snapshot / 'skills' / name
+        if not (source / 'SKILL.md').is_file():
+            raise ValueError('draft skill requires SKILL.md')
+        target = assets / 'skills' / name
+        target.parent.mkdir(exist_ok=True)
+        shutil.copytree(source, target)
+    for name in ('AGENTS.md', 'docs'):
+        source = snapshot / name
+        if source.is_dir():
+            shutil.copytree(source, assets / name, dirs_exist_ok=True)
+        elif source.is_file():
+            shutil.copyfile(source, assets / name)
+    (assets / 'cocell-skill-disabled').unlink(missing_ok=True)
+
+
 def build(config, request, log, budget, commit):
     base_name, requested_digest = request.get('base'), request.get('baseDigest')
     if not isinstance(base_name, str) or not isinstance(requested_digest, str):
@@ -407,6 +465,11 @@ def build(config, request, log, budget, commit):
         claude = agents.setdefault('claudeCode', {})
         catalog, names, plugin_paths = existing_plugins(root, claude.get('plugins', []))
         (root / 'assets').mkdir(exist_ok=True)
+        builtin_dir = root / 'product/cocell/skills'
+        builtin_skills = {'co-cell'}
+        if builtin_dir.is_dir():
+            builtin_skills.update(path.name.lower() for path in builtin_dir.iterdir())
+        frozen_draft(root, request, builtin_skills)
         instructions = root / 'assets/AGENTS.md'
         if not instructions.exists():
             instructions.write_text('')
@@ -492,7 +555,7 @@ def build(config, request, log, budget, commit):
                 log('Added instructions ' + source)
             elif kind == 'skill':
                 name = step.get('name')
-                if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', name):
+                if not isinstance(name, str) or name in builtin_skills or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', name):
                     raise ValueError('invalid skill name')
                 files = step.get('files')
                 if not isinstance(files, list) or not files or len(files) > 1024:
@@ -600,8 +663,10 @@ def publication(config, request, job_fd, digest, pins):
     runtime = meta['runtime'].encode()
     manifest = {'format': 1, 'name': meta['name'], 'description': meta['description'], 'harnessRevision': digest,
                 'base': request['base'], 'baseDigest': request['baseDigest'], 'agentfile': meta['agentfile'],
-                'multiAgent': request['multiAgent'], 'models': request['models'], 'pins': pins,
-                'runtimeDigest': hashlib.sha256(runtime).hexdigest()}
+                'multiAgent': request['multiAgent'], 'models': request['models'], 'pins': pins}
+    if 'draftDigest' in request:
+        manifest['draftDigest'] = request['draftDigest']
+    manifest['runtimeDigest'] = hashlib.sha256(runtime).hexdigest()
     encoded = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
     revision = hashlib.sha256(encoded).hexdigest()
     identifier = str(uuid.UUID(hex=revision[:12] + '8' + revision[13:16] +

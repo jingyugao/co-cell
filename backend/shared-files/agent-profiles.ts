@@ -357,6 +357,15 @@ export class AgentProfiles {
   files(profile: Pick<AgentProfile, 'revision' | 'release'>) {
     return new SharedFiles(this.profileAssets(profile), true);
   }
+  async draftSnapshot(profile: AgentProfile) {
+    if (profile.release) throw new HttpError(409, 'Release 已固定，请打开对应的构建草稿');
+    const files = await assetFiles(this.assets(profile.revision));
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    return Object.fromEntries(files.filter(file => !['agent.yaml', disabledSkillMarker].includes(file.path)).map(file => {
+      try { return [file.path, decoder.decode(file.bytes)]; }
+      catch { throw new HttpError(422, '旧 Agent 包含非 UTF-8 文件，无法复制：' + file.path); }
+    }));
+  }
   edit(id: string, action: Mutation) {
     return this.lock(id, async () => {
       const profile = await this.draft(id);

@@ -116,6 +116,23 @@ class AgentBuildWorkerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 worker.relative_path(value)
 
+    def test_frozen_draft_cannot_replace_product_files_and_must_match_its_digest(self):
+        for path, message in [('skills/co-cell/SKILL.md', 'reserved draft path'),
+                              ('hooks/../../agent.yaml', 'invalid relative path'),
+                              ('deploy/box-wrap/agent.yaml', 'reserved draft path'),
+                              ('AGENTS.md', 'digest mismatch')]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'assets').mkdir()
+                (root / 'agent.yaml').write_text('product configuration')
+                files = {path: 'replacement'}
+                digest = hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).hexdigest()
+                if path == 'AGENTS.md':
+                    digest = '0' * 64
+                with self.assertRaisesRegex(ValueError, message):
+                    worker.frozen_draft(root, {'draftFiles': files, 'draftDigest': digest}, {'co-cell'})
+                self.assertEqual((root / 'agent.yaml').read_text(), 'product configuration')
+
     def test_existing_plugin_catalog_and_conflicts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

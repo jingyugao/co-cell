@@ -5,6 +5,7 @@ import { AgentProfiles } from './shared-files/agent-profiles.js';
 import { AgentBuilder } from './agent-builder/service.js';
 import { AgentRuntime } from './shared-files/agent-runtime.js';
 import { agentOssPublisher } from './shared-files/agent-oss.js';
+import { agentDraftObjects } from './agent-builder/drafts.js';
 import { ClaudeBoxClient } from './execution/claude-box.js';
 import { createPreviewProxy } from './projects/preview-proxy.js';
 import { readSystemRequirementInfo } from './projects/requirements.js';
@@ -139,7 +140,7 @@ const agentOss = skillImportOssConfig();
 const agentBuilder = new AgentBuilder(agents, {
   catalog: skills, oss: agentOss && { ...agentOss, prefix: process.env.COCELL_AGENT_BUILD_OSS_PREFIX },
   gitlabOrigin: process.env.COCELL_AGENT_BUILD_GITLAB_ORIGIN,
-}, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator);
+}, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator, agentDraftObjects(agentOss));
 await agentBuilder.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);

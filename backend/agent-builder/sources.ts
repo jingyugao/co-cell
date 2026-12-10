@@ -31,7 +31,7 @@ function origin(value: string): URL {
   return parsed;
 }
 
-async function readResponse(response: Response, limit: number): Promise<Buffer> {
+export async function readResponse(response: Response, limit: number): Promise<Buffer> {
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw new Error(`Source request failed with HTTP ${response.status}`);

@@ -10,6 +10,7 @@ export type AgentDraftInput = {
 };
 
 export type AgentBuildDraft = AgentDraftInput & { id: string; version: string };
+export type AgentDraftSummary = Pick<AgentBuildDraft, 'id' | 'version' | 'name'>;
 
 export type AgentBuild = {
   id: string;
@@ -32,6 +33,8 @@ export type AgentBuilderOptions = {
   models: { codex?: string[]; 'claude-code'?: string[] };
   marketplaces: string[];
   configured: boolean;
+  fileDrafts: boolean;
+  draftStorageConfigured: boolean;
 };
 
 /** Exact JSON bytes from GET /api/agents/:id/release hash to the published digest. */
@@ -41,5 +44,6 @@ export type AgentReleaseManifest = Pick<AgentDraftInput, 'name' | 'description' 
   baseDigest: string;
   harnessRevision: string;
   runtimeDigest: string;
+  draftDigest?: string;
   pins: NonNullable<AgentBuild['release']>['pins'];
 };

@@ -11,6 +11,7 @@ import { Hono } from 'hono';
 import { chromium, expect } from '@playwright/test';
 import { createServer } from 'vite';
 import { AgentBuilder } from '../../backend/agent-builder/service.js';
+import { draftDigest, freezeDraftFiles } from '../../backend/agent-builder/drafts.js';
 import { installAgentBuilderRoutes } from '../../backend/agent-builder/routes.js';
 import { AgentHarnessCredentials } from '../../backend/shared-files/agent-harnesses.js';
 import { AgentProfiles } from '../../backend/shared-files/agent-profiles.js';
@@ -57,7 +58,11 @@ try {
     codex: { model: 'offline-codex', endpoint: 'https://example.invalid', credential: 'fixture' },
     'claude-code': { model: 'offline-claude', endpoint: 'https://example.invalid', credential: 'fixture' },
   } });
-  builder = new AgentBuilder(profiles, { catalog: skills }, spool);
+  const objects = new Map<string, Buffer>();
+  builder = new AgentBuilder(profiles, { catalog: skills }, spool, undefined, {
+    async get(key) { const bytes = objects.get(key); assert(bytes, key); return bytes; },
+    async put(key, bytes) { assert(!objects.has(key), key); objects.set(key, bytes); },
+  });
   await builder.init();
   const options = await builder.options();
   assert(options.configured, 'The offline worker must advertise a healthy registered base');
@@ -92,27 +97,34 @@ try {
     const { mountAgentManagement } = await import('/fe/features/shared-files/AgentBuilder.test-fixture.tsx');
     mountAgentManagement(document.getElementById('root'));
   });
-  await page.getByRole('button', { name: '构建 Agent' }).click();
-  await expect(page.getByLabel('基础 Harness')).toHaveValue('base');
-  await page.getByLabel('Agent 名称').fill('Offline Agent Release');
-  await page.getByLabel('Codex', { exact: true }).check();
-  await page.getByLabel('Claude Code', { exact: true }).check();
-  await page.getByRole('button', { name: '添加 Plugin' }).click();
-  await page.getByLabel('来源').fill('demo@fixture-market');
-  await page.getByRole('button', { name: '添加 Skill' }).click();
-  await page.getByLabel('来源').last().fill(`catalog:${skill.id}`);
-  await page.getByRole('button', { name: '添加 指令' }).click();
-  await page.getByLabel('来源').last().fill('AGENTS.md');
-  await page.getByLabel('AGENTS.md', { exact: true }).fill('Offline smoke instructions.\n');
-  await page.getByRole('button', { name: '保存草稿' }).click();
-  await page.getByText('草稿已保存。').waitFor();
+  const rules = 'Offline smoke instructions.\n';
+  const codexConfig = 'model_reasoning_effort = "high"\n';
+  const claudeSettings = '{"permissions":{}}\n';
+  const agentYaml = (name: string) => `name: ${name}\nmodels:\n  codex: offline-codex\n  claude-code: offline-claude\nmultiAgent: false\n`;
+  const mine = page.getByRole('region', { name: '我的文件' });
+  const edit = async (path: string, content: string, create = false) => {
+    await mine.getByRole('button', { name: create ? '新建文件' : path, exact: true }).click();
+    if (create) await page.getByLabel('文件路径').fill(path);
+    await page.getByLabel('文件内容').fill(content);
+    await page.getByRole('button', { name: create ? '创建文件' : '保存文件', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: '草稿已保存' })).toBeVisible();
+  };
+  await edit('Agentfile', `FROM base\nRUN claude plugin install demo@fixture-market\nRUN cocell skill install catalog:${skill.id}\nCOPY AGENTS.md AGENTS.md\n`);
+  await edit('agent.yaml', agentYaml('Offline Agent Release'));
+  await edit('AGENTS.md', rules);
+  await edit('codex/config.toml', codexConfig, true);
+  await edit('claude/settings.json', claudeSettings, true);
+  await edit('skills/local-demo/SKILL.md', '# Local Skill\n', true);
+  await edit('hooks/start.sh', '#!/bin/sh\n', true);
+  await edit('plugins/local/.claude-plugin/plugin.json', '{"name":"local"}\n', true);
   await page.getByRole('button', { name: '构建并验证' }).click();
   await page.getByText('输入已就绪，等待隔离 worker').waitFor({ timeout: 60_000 });
   const workerStart = Date.now();
   await execFile('unshare', workerArgs, { timeout: 12 * 60_000, maxBuffer: 2 * 1024 * 1024 });
   const workerSeconds = (Date.now() - workerStart) / 1000;
   await page.getByText('Release 已生成，可在项目中选择', { exact: false }).waitFor({ timeout: 60_000 });
-  const [draft] = await builder.drafts();
+  const [summary] = await builder.drafts();
+  const draft = await builder.draft(summary.id);
   const [build] = await builder.builds(draft.id);
   assert.equal(build.status, 'succeeded', build.error);
   assert(build.release);
@@ -123,27 +135,29 @@ try {
   assert.equal('sha256:' + createHash('sha256').update(manifest).digest('hex'), release.digest);
   assert.equal(JSON.parse(manifest).baseDigest, baseDigest);
   assert.deepEqual(JSON.parse(manifest).models, draft.models);
+  assert.equal(JSON.parse(manifest).draftDigest, draftDigest(freezeDraftFiles(draft.files)));
   assert.deepEqual(JSON.parse(manifest).pins, release.pins);
   assert.doesNotMatch(manifest, /ciphertext|example\.invalid/);
   const versionRoot = join(shared, 'harness/versions', release.harnessRevision);
-  assert.equal(await readFile(join(versionRoot, 'assets/AGENTS.md'), 'utf8'), 'Offline smoke instructions.\n');
+  assert.equal(await readFile(join(versionRoot, 'assets/AGENTS.md'), 'utf8'), rules);
+  for (const [path, content] of Object.entries(draft.files))
+    assert.equal(await readFile(join(versionRoot, 'assets/draft', path), 'utf8'), content);
+  assert.equal(await readFile(join(versionRoot, 'assets/skills/local-demo/SKILL.md'), 'utf8'), '# Local Skill\n');
   assert.match(await readFile(join(versionRoot, 'assets/skills/fixture-skill/SKILL.md'), 'utf8'), /Only offline content/);
   assert.equal(JSON.parse(await readFile(join(versionRoot, 'plugins/fixture-market/demo/.claude-plugin/plugin.json'), 'utf8')).name, 'demo');
   const patch = await app.request(`/api/agents/${release.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'Changed', description: '' }) });
   assert.equal(patch.status, 409);
   const original = await profiles.get(release.id);
-  await page.getByLabel('Agent 名称').fill('Changed draft');
-  await page.getByRole('button', { name: '保存草稿' }).click();
-  await page.getByText('草稿已保存。').waitFor();
+  await edit('agent.yaml', agentYaml('Changed draft'));
   const [edited] = await builder.drafts();
   assert.equal(edited.name, 'Changed draft');
   assert.notEqual(edited.version, draft.version);
   assert.deepEqual(await profiles.get(release.id), original);
-  await page.getByRole('button', { name: '返回 Agent 管理' }).click();
-  await page.getByRole('button', { name: 'Offline Agent Release' }).click();
-  const releaseView = page.getByRole('region', { name: 'Agent Release' });
-  await expect(releaseView.getByText(release.digest)).toBeVisible();
+  assert.equal(await (await app.request(`/api/agents/${release.id}/release`)).text(), manifest);
+  assert.equal(await readFile(join(versionRoot, 'assets/draft/agent.yaml'), 'utf8'), agentYaml('Offline Agent Release'));
+  const releaseView = page.getByRole('region', { name: '项目可用 Agent' });
+  await expect(releaseView.getByText('Offline Agent Release')).toBeVisible();
   await expect(releaseView.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${release.id}/release`);
   await page.goto(`http://127.0.0.1:${address.port}/__agent-builder-smoke`);
   await page.evaluate(async () => {
@@ -158,7 +172,7 @@ try {
   await page.getByRole('button', { name: '＋ 创建项目' }).click();
   await page.getByLabel('项目 Agent').selectOption(release.id);
   assert.match(await page.getByLabel('项目 Agent').locator('option:checked').innerText(), /Offline Agent Release/);
-  await verifyBuiltBox(shared, profiles, credentials, release.id);
+  await verifyBuiltBox(shared, profiles, credentials, release.id, { codexConfig, claudeSettings });
   const guest = join(scratch, 'guest.test');
   await execFile('go', ['test', '-c', '-o', guest, './internal/guest'], { cwd: cellbox,
     env: { ...process.env, GOPROXY: 'off', GOTOOLCHAIN: 'local' }, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });

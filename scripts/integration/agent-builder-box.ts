@@ -12,7 +12,8 @@ import { AgentRuntime } from '../../backend/shared-files/agent-runtime.js';
 const exec = promisify(execFile);
 
 /** Exercise the cold-binding adapter on a local read-only mount, without starting a Box or model. */
-export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, credentials: AgentHarnessCredentials, releaseId: string) {
+export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, credentials: AgentHarnessCredentials, releaseId: string,
+  configs: { codexConfig: string; claudeSettings: string }) {
   const profile = await profiles.get(releaseId);
   const harnessRevision = profile.release!.harnessRevision;
   const runtime = new AgentRuntime(profiles, async () => releaseId, '/usr/bin/node', credentials);
@@ -46,6 +47,8 @@ export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, cr
     } };
     assert.equal(await runtime.install(handle as unknown as SandboxHandle, 'project', AbortSignal.timeout(30_000)), profile.revision);
     assert.deepEqual(written, ['models.json']);
+    assert.equal(await readFile(join(home, 'workspace/.cocell/codex/config.toml'), 'utf8'), configs.codexConfig);
+    assert.equal(await readFile(join(home, 'workspace/.cocell/claude/settings.json'), 'utf8'), configs.claudeSettings);
     const rulesPath = '/home/agent/workspace/.cocell/codex/AGENTS.md';
     const released = `${guestShared}/harness/versions/${harnessRevision}/assets`;
     const inspect = (args: string[]) => exec('bwrap', [...mounts, ...args]);

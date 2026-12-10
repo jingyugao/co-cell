@@ -5,16 +5,16 @@ import { constants } from 'node:fs';
 import { mkdir, open, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
-import type { AgentBuild, AgentBuildDraft, AgentBuilderOptions, AgentDraftInput } from '../../protocol/agent-builder.js';
+import type { AgentBuild, AgentBuildDraft, AgentBuilderOptions, AgentDraftInput, AgentDraftSummary } from '../../protocol/agent-builder.js';
 import { parseAgentfile } from '../../util/agentfile.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
 import { harnessKinds, harnessModels, type StoredAgentHarnesses } from '../shared-files/agent-harnesses.js';
 import type { AgentProfiles } from '../shared-files/agent-profiles.js';
 import { resolveBuildSteps, type BuildSourceOptions, type PreparedStep } from './sources.js';
+import { describeDraft, draftDigest, draftFilesInput, draftMetadata, freezeDraftFiles, legacyDraftFiles,
+  modelSelection, type AgentDraftObjects } from './drafts.js';
 
-const model = z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/);
-const modelSelection = z.object({ codex: model.optional(), 'claude-code': model.optional() }).strict();
 export const draftInput = z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().max(500),
   agentfile: z.string().max(64 * 1024), models: modelSelection, multiAgent: z.boolean(),
   files: z.record(z.string().min(1).max(256), z.string()).refine(files => Object.keys(files).length <= 32 &&
@@ -24,7 +24,8 @@ const revision = z.string().regex(/^[0-9a-f]{64}$/);
 const pin = z.object({ kind: z.enum(['plugin', 'instructions', 'skill']), source: z.string().min(1).max(2048),
   digest: z.string().regex(/^sha256:[0-9a-f]{64}$/), version: z.string().max(256).optional() });
 const workerInfo = z.object({ seenAt: z.iso.datetime({ offset: true }),
-  bases: z.array(z.object({ name: z.string().max(128), digest: revision })).max(256), marketplaces: z.array(z.string().max(64)).max(256) });
+  bases: z.array(z.object({ name: z.string().max(128), digest: revision })).max(256), marketplaces: z.array(z.string().max(64)).max(256),
+  fileDrafts: z.boolean().optional() });
 const workerStatus = z.object({ state: z.enum(['running', 'publishing', 'failed', 'succeeded']), logs: z.array(z.string().max(4096)).max(1024),
   harnessRevision: revision.optional(), releaseDigest: revision.optional(), publicationInode: z.string().regex(/^\d{1,20}$/).optional(),
   pins: z.array(pin).max(64).optional(), error: z.string().max(4096).optional() });
@@ -57,8 +58,10 @@ const files = async (dir: string) => (await readdir(dir)).filter(name => name.en
 const failure = (e: unknown) => redactCredentials(e instanceof Error ? e.message : '构建失败').slice(0, 2048);
 interface Job {
   build: AgentBuild; draft: AgentBuildDraft; base: string; baseDigest: string; runtime: StoredAgentHarnesses;
-  prepared?: boolean;
+  prepared?: boolean; draftDigest?: string;
 }
+type DraftPointer = AgentDraftSummary & { digest: string; profileRevision?: string };
+const draftKey = (id: string, version: string) => `agents/drafts/${uuid.parse(id)}/revisions/${uuid.parse(version)}.json`;
 
 /** The API freezes inputs and publishes profile metadata. Only the independent worker can publish a Harness. */
 export class AgentBuilder {
@@ -66,7 +69,7 @@ export class AgentBuilder {
   private timer?: ReturnType<typeof setInterval>;
   private active?: Promise<void>;
   constructor(private profiles: AgentProfiles, private sources: BuildSourceOptions, private spool?: string,
-    private coordinator: SharedCoordinator = new MemoryCoordinator()) {
+    private coordinator: SharedCoordinator = new MemoryCoordinator(), private draftObjects?: AgentDraftObjects) {
     this.root = join(profiles.root, 'builder');
   }
   async init() {
@@ -90,31 +93,65 @@ export class AgentBuilder {
       const entry = runtime?.harnesses[kind];
       if (entry) models[kind] = harnessModels(entry);
     }
-    return { models, bases: worker?.bases ?? [], marketplaces: worker?.marketplaces ?? [],
+    return { models, bases: worker?.bases ?? [], marketplaces: worker?.marketplaces ?? [], draftStorageConfigured: Boolean(this.draftObjects),
+      fileDrafts: worker?.fileDrafts ?? false,
       configured: Boolean(worker && Math.abs(Date.now() - Date.parse(worker.seenAt)) < heartbeatWindow) };
   }
-  private async draft(id: string) {
-    const draft = await read<AgentBuildDraft>(this.path('drafts', id));
-    if (!draft) throw new HttpError(404, 'Agent 草稿不存在');
-    return draft;
+  private async pointer(id: string) {
+    const value = await read<DraftPointer | AgentBuildDraft>(this.path('drafts', id));
+    if (!value) throw new HttpError(404, 'Agent 草稿不存在');
+    return value;
   }
-  async drafts() {
-    return Promise.all((await files(join(this.root, 'drafts'))).map(name => this.draft(name.slice(0, -5))));
+  private oss() {
+    if (!this.draftObjects) throw new HttpError(503, 'Agent 草稿 OSS 尚未配置');
+    return this.draftObjects;
+  }
+  private async readDraft(pointer: DraftPointer | AgentBuildDraft): Promise<AgentBuildDraft> {
+    const { id, version } = pointer;
+    if (!('digest' in pointer)) return { ...pointer, files: legacyDraftFiles(pointer) };
+    const bytes = await this.oss().get(draftKey(id, version));
+    if (draftDigest(bytes) !== pointer.digest) throw new HttpError(502, 'Agent 草稿内容与 OSS 摘要不符');
+    return describeDraft(id, version, draftFilesInput.parse(JSON.parse(bytes.toString())));
+  }
+  async draft(id: string) { return this.readDraft(await this.pointer(id)); }
+  async drafts(): Promise<AgentDraftSummary[]> {
+    return Promise.all((await files(join(this.root, 'drafts'))).map(async filename => {
+      const { id, version, name } = await this.pointer(filename.slice(0, -5));
+      return { id, version, name };
+    }));
   }
   private async checkVersion(id: string, version?: string) {
-    const draft = await this.draft(id);
-    if (draft.version !== version) throw new HttpError(409, '草稿已修改，请刷新后重试');
-    return draft;
+    const pointer = await this.pointer(id);
+    if (pointer.version !== version) throw new HttpError(409, '草稿已修改，请刷新后重试');
+    return pointer;
   }
   async save(input: AgentDraftInput, existing?: string, expected?: string) {
-    const fields = draftInput.parse(input);
+    return this.saveFiles(legacyDraftFiles(draftInput.parse(input)), existing, expected);
+  }
+  async saveFiles(files: Record<string, string>, existing?: string, expected?: string, profileRevision?: string) {
+    const bytes = freezeDraftFiles(files);
     const id = existing ?? randomUUID();
     return this.coordinator.run('builder-draft:' + uuid.parse(id), async () => {
-      if (existing) await this.checkVersion(id, expected);
-      const draft: AgentBuildDraft = { ...fields, id, version: randomUUID() };
-      await save(this.path('drafts', id), draft);
+      const previous = existing ? await this.checkVersion(id, expected) : undefined;
+      const inherited = previous && 'digest' in previous ? previous.profileRevision : profileRevision;
+      const version = randomUUID();
+      const draft = describeDraft(id, version, files);
+      await this.oss().put(draftKey(id, version), bytes);
+      await save(this.path('drafts', id), { id, version, name: draft.name, digest: draftDigest(bytes), profileRevision: inherited } satisfies DraftPointer);
       return draft;
     });
+  }
+  async importProfile(id: string) {
+    const profile = await this.profiles.get(id);
+    const files = await this.profiles.draftSnapshot(profile);
+    const { bases } = await this.options();
+    const models = Object.fromEntries(harnessKinds.flatMap(kind => {
+      const entry = profile.harnesses?.[kind];
+      return entry ? [[kind, entry.model]] : [];
+    }));
+    return this.saveFiles({ ...legacyDraftFiles({ name: profile.name, description: profile.description,
+      models, multiAgent: false, files: {}, agentfile: bases[0] ? `FROM ${bases[0].name}\n` : '# FROM <Harness>\n' }),
+      ...files }, undefined, undefined, profile.revision);
   }
   async build(draftId: string, version: string, requestId?: string): Promise<AgentBuild> {
     const id = uuid.parse(requestId ?? randomUUID());
@@ -128,11 +165,15 @@ export class AgentBuilder {
     });
   }
   private async enqueue(id: string, draftId: string, version: string): Promise<AgentBuild> {
-    const draft = await this.checkVersion(draftId, version);
+    const pointer = await this.checkVersion(draftId, version);
+    const draft = await this.readDraft(pointer);
+    const sourceDigest = 'digest' in pointer ? pointer.digest : undefined;
+    if (sourceDigest) Object.assign(draft, draftMetadata(draft.files));
     let spec: ReturnType<typeof parseAgentfile>;
     try { spec = parseAgentfile(draft.agentfile); } catch (error) { throw new HttpError(422, failure(error)); }
     const options = await this.options();
     if (!options.configured) throw new HttpError(503, '隔离构建 worker 未连接');
+    if (sourceDigest && !options.fileDrafts) throw new HttpError(503, '隔离构建 worker 尚不支持文件草稿');
     const base = options.bases.find(b => b.name === spec.base);
     if (!base) throw new HttpError(422, '基础 Harness 尚未登记');
     for (const step of spec.steps) {
@@ -140,7 +181,8 @@ export class AgentBuilder {
         throw new HttpError(422, '插件需要已启用的 Claude Code 和已登记的 Marketplace');
     }
     if (!Object.keys(draft.models).length || (draft.multiAgent && !draft.models.codex)) throw new HttpError(422, '至少启用一个引擎，多 Agent 需要 Codex');
-    const channels = await this.profiles.profileRuntime('default');
+    const channels = 'digest' in pointer && pointer.profileRevision
+      ? await this.profiles.runtime(pointer.profileRevision) : await this.profiles.profileRuntime('default');
     const runtime: StoredAgentHarnesses = { harnesses: {} };
     for (const kind of harnessKinds) {
       const selected = draft.models[kind];
@@ -150,7 +192,7 @@ export class AgentBuilder {
       runtime.harnesses[kind] = { ...channel, model: selected, models: [selected] };
     }
     const build: AgentBuild = { id, draftId, draftVersion: version, createdAt: new Date().toISOString(), status: 'queued', logs: ['已固定草稿、基础 Harness 和模型配置'] };
-    const job: Job = { build, draft, base: base.name, baseDigest: base.digest, runtime };
+    const job: Job = { build, draft, base: base.name, baseDigest: base.digest, runtime, draftDigest: sourceDigest };
     const history = join(this.root, 'history', draftId);
     await mkdir(history, { recursive: true, mode: 0o700 });
     await writeFile(join(history, id + '.json'), '{}', { mode: 0o600 });
@@ -170,7 +212,7 @@ export class AgentBuilder {
     return build;
   }
   async builds(draftId: string) {
-    await this.draft(draftId);
+    await this.pointer(draftId);
     const names = await files(join(this.root, 'history', draftId)).catch(error => { if (missing(error)) return []; throw error; });
     const builds: AgentBuild[] = [];
     for (const name of names) {
@@ -270,7 +312,9 @@ export class AgentBuilder {
           runtime: JSON.stringify(job.runtime) };
         await save(join(dir, 'publication.json'), publication);
         const publicationDigest = createHash('sha256').update(JSON.stringify(publication)).digest('hex');
-        await save(path, { base: job.base, baseDigest: job.baseDigest, steps, models: draft.models, multiAgent: draft.multiAgent, publicationDigest });
+        const frozen = job.draftDigest ? { draftDigest: job.draftDigest,
+          draftFiles: JSON.parse(freezeDraftFiles(draft.files).toString()) } : {};
+        await save(path, { base: job.base, baseDigest: job.baseDigest, steps, models: draft.models, multiAgent: draft.multiAgent, publicationDigest, ...frozen });
       }
       job.prepared = true;
       build.logs = headline;
@@ -299,7 +343,8 @@ export class AgentBuilder {
     try {
       const profile = await this.profiles.publishRelease(draft.name, draft.description, job.runtime, {
         harnessRevision: status.harnessRevision, base: job.base, baseDigest: job.baseDigest,
-        agentfile: draft.agentfile, multiAgent: draft.multiAgent, models: draft.models, pins: status.pins });
+        agentfile: draft.agentfile, multiAgent: draft.multiAgent, models: draft.models, pins: status.pins,
+        draftDigest: job.draftDigest });
       build.release = { id: profile.id, ...profile.release!, pins: status.pins };
       build.status = 'succeeded';
       build.logs.push('Release 已生成，可在项目中选择');

@@ -33,6 +33,7 @@ config:
   toolBrokerUrl: ""
   ossEndpoint: ""
   agentOssBucket: ""
+  agentModuleRegistries: []
   ossRegion: "us-east-1"
   codexModel: ""
   openaiBaseUrl: ""

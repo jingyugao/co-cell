@@ -140,6 +140,8 @@ const agentOss = skillImportOssConfig();
 const agentBuilder = new AgentBuilder(agents, {
   catalog: skills, oss: agentOss && { ...agentOss, prefix: process.env.COCELL_AGENT_BUILD_OSS_PREFIX },
   gitlabOrigin: process.env.COCELL_AGENT_BUILD_GITLAB_ORIGIN,
+  modules: { registries: (process.env.COCELL_AGENT_MODULE_REGISTRIES ?? '').split(',').map(value => value.trim()).filter(Boolean),
+    ociLayout: process.env.COCELL_AGENT_MODULE_OCI_LAYOUT },
 }, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator, agentDraftObjects(agentOss));
 await agentBuilder.init();
 const agentRuntime = new AgentRuntime(agents,async id => {

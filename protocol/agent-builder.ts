@@ -35,6 +35,12 @@ export type AgentBuilderOptions = {
   configured: boolean;
   fileDrafts: boolean;
   draftStorageConfigured: boolean;
+  moduleImports?: boolean;
+};
+
+export type AgentModuleAssembly = {
+  modules: { alias: string; name: string; version: string; source: string; digest: string }[];
+  configs: { path: string; digest: string; sources: string[] }[];
 };
 
 /** Exact JSON bytes from GET /api/agents/:id/release hash to the published digest. */
@@ -46,4 +52,5 @@ export type AgentReleaseManifest = Pick<AgentDraftInput, 'name' | 'description' 
   runtimeDigest: string;
   draftDigest?: string;
   pins: NonNullable<AgentBuild['release']>['pins'];
+  assembly?: AgentModuleAssembly;
 };

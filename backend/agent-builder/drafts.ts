@@ -19,7 +19,7 @@ const metadata = z.object({
 }).strict();
 
 export const draftFilesInput = z.record(z.string(), z.string());
-const rootFiles = new Set(['Agentfile', 'AGENTS.md', 'agent.yaml', 'codex/config.toml', 'claude/settings.json']);
+const rootFiles = new Set(['Agentfile', 'AGENTS.md', 'agent.yaml', 'imports.yaml', 'module.yaml', 'codex/config.toml', 'claude/settings.json']);
 const directories = new Set(['docs', 'skills', 'plugins', 'hooks', 'cli']);
 export function freezeDraftFiles(files: Record<string, string>) {
   const paths = Object.keys(files).sort();
@@ -110,6 +110,7 @@ export const builtinPaths = [
   ...productFiles.map(path => 'deploy/box-wrap/' + path),
   'deploy/scripts/cellbox/harness_release.py', 'deploy/scripts/cellbox/agent_build_worker.py',
   'deploy/scripts/cellbox/agent_build_worker_install.py', 'deploy/scripts/cellbox/claude_plugins.py',
+  'deploy/scripts/cellbox/agent_modules.py', 'deploy/scripts/cellbox/agent_module_pack.py',
   'protocol/harness-types.ts', 'protocol/agent-builder.ts', 'protocol/agent-profile-types.ts',
   'util/tool-working-directory.mjs', 'util/tool-runtime-identity.mjs', 'util/dynamic-tool-config.mjs',
 ].sort();

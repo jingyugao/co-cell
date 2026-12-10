@@ -51,12 +51,13 @@ def trusted_path(path, include_file=False):
 SCRIPT_DIR = Path(__file__).absolute().parent
 if __name__ == '__main__' and in_initial_root_namespace():
     trusted_path(os.path.realpath(sys.executable), include_file=True)
-    for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'harness_release.py', 'claude_plugins.py'):
+    for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'agent_modules.py', 'harness_release.py', 'claude_plugins.py'):
         trusted_path(SCRIPT_DIR / filename, include_file=True)
 sys.path.append(str(SCRIPT_DIR))
 
 import harness_release as release
 from claude_plugins import open_directory, plugin_tree
+from agent_modules import assemble_modules, module_metadata, verify_inputs, verify_platform
 
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 SHA = re.compile(r'(?:sha256:)?[0-9a-f]{64}\Z')
@@ -217,6 +218,7 @@ def base_digest(entry):
 def heartbeat(spool_fd, config):
     bases = [{'name': name, 'digest': base_digest(value)} for name, value in config['bases'].items()]
     write_atomic(spool_fd, 'worker.json', {'bases': bases, 'marketplaces': list(config.get('marketplaces', {})), 'fileDrafts': True,
+        'moduleImports': True,
         'seenAt': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')})
 
 
@@ -317,6 +319,47 @@ def yaml_to_json(root, home, *, budget=None):
     return unique_json(output)
 
 
+def read_module_yaml(root, home, paths, *, budget):
+    # YAML parsing runs in the same networkless subprocess as native installers.
+    code = """
+import json, sys, yaml
+from pathlib import Path
+
+class Loader(yaml.BaseLoader):
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError('YAML aliases are disabled')
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep)
+        if len(result) != len(node.value):
+            raise ValueError('duplicate YAML key')
+        return result
+
+def load(path):
+    with path.open(encoding='utf-8') as file:
+        data = file.read(65537)
+    if path.name == 'SKILL.md':
+        lines = data.splitlines()
+        if not lines or lines[0].strip() != '---':
+            return None
+        for index, line in enumerate(lines[1:], 1):
+            if line.strip() == '---':
+                data = '\\n'.join(lines[1:index])
+                break
+        else:
+            return None
+    if len(data) > 65536:
+        raise ValueError('module YAML exceeds size limit')
+    return yaml.load(data, Loader=Loader)
+
+print(json.dumps([load(Path(path)) for path in sys.argv[1:]], allow_nan=False))
+"""
+    return unique_json(sandbox(root, home, [], ['/usr/bin/python3', '-I', '-c', code,
+        *['/release/' + str(path) for path in paths]], output_limit=1024**2, budget=budget))
+
+
 def pins_for_input(step):
     pin = step.get('pin')
     if not isinstance(pin, dict) or not isinstance(pin.get('digest'), str) or not SHA.fullmatch(pin['digest']):
@@ -390,7 +433,7 @@ def frozen_draft(root, request, builtin_skills):
         parts = relative_path(path).parts
         first = parts[0]
         if (len(path.encode()) > 256 or any(p.lower() == '.git' for p in parts) or re.search(r'[%:\x00-\x1f\x7f]', path)
-                or (path not in {'Agentfile', 'AGENTS.md', 'agent.yaml', 'codex/config.toml', 'claude/settings.json'}
+                or (path not in {'Agentfile', 'AGENTS.md', 'agent.yaml', 'imports.yaml', 'module.yaml', 'codex/config.toml', 'claude/settings.json'}
                     and (first not in {'docs', 'skills', 'plugins', 'hooks', 'cli'} or len(parts) < 2))
                 or (first == 'skills' and (len(parts) < 3 or parts[1].lower() in builtin_skills))):
             raise ValueError('invalid or reserved draft path')
@@ -426,6 +469,14 @@ def frozen_draft(root, request, builtin_skills):
         elif source.is_file():
             shutil.copyfile(source, assets / name)
     (assets / 'cocell-skill-disabled').unlink(missing_ok=True)
+
+
+def claude_version(root, home, budget):
+    version = sandbox(root, home, [], ['/release/claude/claude', '--version'], budget=budget).strip()
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+) \(Claude Code\)', version)
+    if not match or int(match[1]) != 2 or (int(match[2]), int(match[3])) < (1, 328):
+        raise ValueError('unsupported Claude version for local marketplace')
+    return '.'.join(match.groups())
 
 
 def build(config, request, log, budget, commit):
@@ -470,6 +521,19 @@ def build(config, request, log, budget, commit):
         if builtin_dir.is_dir():
             builtin_skills.update(path.name.lower() for path in builtin_dir.iterdir())
         frozen_draft(root, request, builtin_skills)
+        imports, modules = [], []
+        imports_path = root / 'assets/draft/imports.yaml'
+        if imports_path.is_file() or 'modules' in request:
+            if not imports_path.is_file():
+                raise ValueError('frozen modules require imports.yaml')
+            [imports] = read_module_yaml(root, home, [imports_path.relative_to(root)], budget=budget)
+            module_root = root / 'assets/modules'
+            module_root.mkdir()
+            verify_inputs(imports, request.get('modules'), module_root)
+            modules = read_module_yaml(root, home, [f'assets/modules/{item["alias"]}/module.yaml' for item in imports], budget=budget)
+            for entry, metadata in zip(imports, modules, strict=True):
+                module_metadata(metadata, entry['alias'], base_digest(base))
+            verify_platform(module_root / 'cocell', root)
         instructions = root / 'assets/AGENTS.md'
         if not instructions.exists():
             instructions.write_text('')
@@ -533,11 +597,7 @@ def build(config, request, log, budget, commit):
                 plugin_manifest = unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2))
                 validate_plugin(plugin_manifest, name, target)
                 if version is None:
-                    version_text = sandbox(root, home, [], ['/release/claude/claude', '--version'], budget=budget).strip()
-                    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+) \(Claude Code\)', version_text)
-                    if not match or int(match[1]) != 2 or (int(match[2]), int(match[3])) < (1, 328):
-                        raise ValueError('unsupported Claude version for local marketplace')
-                    version = '.'.join(match.groups())
+                    version = claude_version(root, home, budget)
                 declaration = {'id': name, 'marketplace': market, 'path': new_path, 'digest': digest, 'enabled': True}
                 claude.setdefault('plugins', []).append(declaration)
                 catalog.setdefault(market, []).append({'name': name, 'source': './' + name})
@@ -590,6 +650,65 @@ def build(config, request, log, budget, commit):
                 pins.append(pins_for_input(step))
             else:
                 raise ValueError('unsupported build step')
+        assembly = None
+        if imports:
+            def install_plugin(identifier, market, source):
+                nonlocal version
+                models = request.get('models', {})
+                codex_manifest = source / '.codex-plugin/plugin.json'
+                claude_manifest = source / '.claude-plugin/plugin.json'
+                if not codex_manifest.is_file() and not claude_manifest.is_file():
+                    raise ValueError('module Plugin requires a native manifest: ' + identifier)
+                plugin_id(identifier + '@' + market)
+                codex_version = None
+                if codex_manifest.is_file() and models.get('codex'):
+                    plugin = unique_json(read_regular(codex_manifest, 1024**2))
+                    validate_plugin(plugin, identifier, source)
+                    codex_version = plugin.get('version')
+                    if not isinstance(codex_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}', codex_version):
+                        raise ValueError('invalid native Codex plugin version: ' + identifier)
+                if not (claude_manifest.is_file() and models.get('claude-code')):
+                    if codex_version is None:
+                        raise ValueError('module Plugin requires a matching enabled engine: ' + identifier)
+                    return codex_version
+                if identifier in names or len(names) >= 64:
+                    raise ValueError('duplicate or too many plugins: ' + identifier)
+                if market in market_snapshots or market in config.get('marketplaces', {}):
+                    raise ValueError('module marketplace conflicts with a registered marketplace: ' + market)
+                path = f'plugins/{market}/{identifier}'
+                if any(path == old or path.startswith(old + '/') or old.startswith(path + '/') for old in plugin_paths):
+                    raise ValueError('overlapping plugin paths')
+                target = root / path
+                with open_directory(source) as directory:
+                    digest = plugin_tree(directory, target)
+                plugin = unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2))
+                validate_plugin(plugin, identifier, target)
+                names.add(identifier)
+                plugin_paths.add(path)
+                catalog.setdefault(market, []).append({'name': identifier, 'source': './' + identifier})
+                claude.setdefault('plugins', []).append({'id': identifier, 'marketplace': market, 'path': path,
+                                                         'digest': digest, 'enabled': True})
+                if version is None:
+                    version = claude_version(root, home, budget)
+                return codex_version
+
+            def validate_skills(skills):
+                if not skills:
+                    return
+                existing = [*sorted(builtin_dir.glob('*/SKILL.md')), *sorted((root / 'assets/skills').glob('*/SKILL.md'))]
+                added = [path / 'SKILL.md' for path in skills.values()]
+                metadata = read_module_yaml(root, home, [path.relative_to(root) for path in existing + added], budget=budget)
+                used = {value['name'].lower() for value in metadata[:len(existing)]
+                        if isinstance(value, dict) and isinstance(value.get('name'), str)}
+                for name, value in zip(skills, metadata[len(existing):], strict=True):
+                    if not isinstance(value, dict) or value.get('name') != name or not isinstance(value.get('description'), str):
+                        raise ValueError('module Skill name and description must match its native frontmatter: ' + name)
+                    if name in used:
+                        raise ValueError('Skill conflict: ' + name)
+
+            codex_hooks = agents.get('codex', {}).get('hooks', {})
+            hook_names = {entry['name'].lower() for group in codex_hooks.values() for entry in group}
+            assembly = assemble_modules(root, imports, modules, builtin_skills, hook_names, validate_skills, install_plugin)
         for market, entries in catalog.items():
             directory = root / 'plugins' / market / '.claude-plugin'
             directory.mkdir(exist_ok=True)
@@ -625,7 +744,7 @@ def build(config, request, log, budget, commit):
             release.pack_tree(candidate, verified)
             if release.file_hash(verified).hexdigest() != digest:
                 raise ValueError('release content does not match its digest')
-            return commit(digest, pins, candidate.stat().st_ino, install)
+            return commit(digest, pins, candidate.stat().st_ino, install, assembly)
         release.publish(str(output), digest, shared, select_current=False, commit=verify_and_commit)
 
 
@@ -648,7 +767,7 @@ def try_publication_lock(fd):
         return False
 
 
-def publication(config, request, job_fd, digest, pins):
+def publication(config, request, job_fd, digest, pins, assembly=None):
     if 'records' not in config:
         return None  # Previously queued, Harness-only jobs.
     data = read_regular_at(job_fd, 'publication.json', 2 * 1024**2)
@@ -666,6 +785,8 @@ def publication(config, request, job_fd, digest, pins):
                 'multiAgent': request['multiAgent'], 'models': request['models'], 'pins': pins}
     if 'draftDigest' in request:
         manifest['draftDigest'] = request['draftDigest']
+    if assembly is not None:
+        manifest['assembly'] = assembly
     manifest['runtimeDigest'] = hashlib.sha256(runtime).hexdigest()
     encoded = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
     revision = hashlib.sha256(encoded).hexdigest()
@@ -728,15 +849,17 @@ def process_job(spool_fd, name, config):
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 heartbeat(spool_fd, config)
 
-            def commit(digest, pins, inode, install):
+            def commit(digest, pins, inode, install, assembly):
                 nonlocal installed
-                record = publication(config, request, job_fd, digest, pins)
+                record = publication(config, request, job_fd, digest, pins, assembly)
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 budget.remaining()
                 if 'harnessRevision' in status and (status['harnessRevision'] != digest or status['pins'] != pins):
                     raise ValueError('recovered candidate differs from the verified build')
                 # Recover a process death between the directory rename and its acknowledgement.
                 receipt = dict(status, state='publishing', harnessRevision=digest, pins=pins, publicationInode=str(inode))
+                if assembly is not None:
+                    receipt['assembly'] = assembly
                 if record:
                     receipt.update(releaseDigest=record[1], requestDigest=request_digest)
                     journal = os.open(records / '.receipts', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -799,7 +922,7 @@ def process_job(spool_fd, name, config):
                     budget.check_request()
                     if receipt_installed(config['shared'], previous):
                         installed = True
-                        record = publication(config, request, job_fd, previous['harnessRevision'], previous['pins'])
+                        record = publication(config, request, job_fd, previous['harnessRevision'], previous['pins'], previous.get('assembly'))
                         if record and record[1] != previous['releaseDigest']:
                             raise ValueError('recovered release digest mismatch')
                         seal_record(record)

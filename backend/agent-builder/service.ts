@@ -14,6 +14,7 @@ import type { AgentProfiles } from '../shared-files/agent-profiles.js';
 import { resolveBuildSteps, type BuildSourceOptions, type PreparedStep } from './sources.js';
 import { describeDraft, draftDigest, draftFilesInput, draftMetadata, freezeDraftFiles, legacyDraftFiles,
   modelSelection, type AgentDraftObjects } from './drafts.js';
+import { parseModuleImports, resolveModules, type FrozenModule, type ModuleImport } from './modules.js';
 
 export const draftInput = z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().max(500),
   agentfile: z.string().max(64 * 1024), models: modelSelection, multiAgent: z.boolean(),
@@ -21,14 +22,20 @@ export const draftInput = z.object({ name: z.string().trim().min(1).max(100), de
     Object.values(files).reduce((size, value) => size + Buffer.byteLength(value), 0) <= 1024 * 1024, '指令文件总量限制为 1 MiB') }).strict();
 const uuid = z.uuid();
 const revision = z.string().regex(/^[0-9a-f]{64}$/);
+const moduleDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const assembly = z.object({
+  modules: z.array(z.object({ alias: z.string().max(48), name: z.string().max(64), version: z.string().max(64),
+    source: z.string().max(512), digest: moduleDigest })).min(1).max(8),
+  configs: z.array(z.object({ path: z.string().max(64), digest: moduleDigest, sources: z.array(z.string().max(64)).max(9) })).max(4),
+});
 const pin = z.object({ kind: z.enum(['plugin', 'instructions', 'skill']), source: z.string().min(1).max(2048),
   digest: z.string().regex(/^sha256:[0-9a-f]{64}$/), version: z.string().max(256).optional() });
 const workerInfo = z.object({ seenAt: z.iso.datetime({ offset: true }),
   bases: z.array(z.object({ name: z.string().max(128), digest: revision })).max(256), marketplaces: z.array(z.string().max(64)).max(256),
-  fileDrafts: z.boolean().optional() });
+  fileDrafts: z.boolean().optional(), moduleImports: z.boolean().optional() });
 const workerStatus = z.object({ state: z.enum(['running', 'publishing', 'failed', 'succeeded']), logs: z.array(z.string().max(4096)).max(1024),
   harnessRevision: revision.optional(), releaseDigest: revision.optional(), publicationInode: z.string().regex(/^\d{1,20}$/).optional(),
-  pins: z.array(pin).max(64).optional(), error: z.string().max(4096).optional() });
+  pins: z.array(pin).max(64).optional(), assembly: assembly.optional(), error: z.string().max(4096).optional() });
 const heartbeatWindow = 15 * 60_000;
 const jobTimeout = 45 * 60_000;
 const timeoutError = '隔离构建超时（45 分钟），请检查 worker 日志';
@@ -58,7 +65,7 @@ const files = async (dir: string) => (await readdir(dir)).filter(name => name.en
 const failure = (e: unknown) => redactCredentials(e instanceof Error ? e.message : '构建失败').slice(0, 2048);
 interface Job {
   build: AgentBuild; draft: AgentBuildDraft; base: string; baseDigest: string; runtime: StoredAgentHarnesses;
-  prepared?: boolean; draftDigest?: string;
+  prepared?: boolean; draftDigest?: string; moduleImports?: ModuleImport[];
 }
 type DraftPointer = AgentDraftSummary & { digest: string; profileRevision?: string };
 const draftKey = (id: string, version: string) => `agents/drafts/${uuid.parse(id)}/revisions/${uuid.parse(version)}.json`;
@@ -95,6 +102,7 @@ export class AgentBuilder {
     }
     return { models, bases: worker?.bases ?? [], marketplaces: worker?.marketplaces ?? [], draftStorageConfigured: Boolean(this.draftObjects),
       fileDrafts: worker?.fileDrafts ?? false,
+      moduleImports: worker?.moduleImports ?? false,
       configured: Boolean(worker && Math.abs(Date.now() - Date.parse(worker.seenAt)) < heartbeatWindow) };
   }
   private async pointer(id: string) {
@@ -169,11 +177,13 @@ export class AgentBuilder {
     const draft = await this.readDraft(pointer);
     const sourceDigest = 'digest' in pointer ? pointer.digest : undefined;
     if (sourceDigest) Object.assign(draft, draftMetadata(draft.files));
+    const moduleImports = parseModuleImports(draft.files['imports.yaml']);
     let spec: ReturnType<typeof parseAgentfile>;
     try { spec = parseAgentfile(draft.agentfile); } catch (error) { throw new HttpError(422, failure(error)); }
     const options = await this.options();
     if (!options.configured) throw new HttpError(503, '隔离构建 worker 未连接');
     if (sourceDigest && !options.fileDrafts) throw new HttpError(503, '隔离构建 worker 尚不支持文件草稿');
+    if (moduleImports.length && (!sourceDigest || !options.moduleImports)) throw new HttpError(503, '隔离构建 worker 尚不支持模块导入');
     const base = options.bases.find(b => b.name === spec.base);
     if (!base) throw new HttpError(422, '基础 Harness 尚未登记');
     for (const step of spec.steps) {
@@ -192,7 +202,7 @@ export class AgentBuilder {
       runtime.harnesses[kind] = { ...channel, model: selected, models: [selected] };
     }
     const build: AgentBuild = { id, draftId, draftVersion: version, createdAt: new Date().toISOString(), status: 'queued', logs: ['已固定草稿、基础 Harness 和模型配置'] };
-    const job: Job = { build, draft, base: base.name, baseDigest: base.digest, runtime, draftDigest: sourceDigest };
+    const job: Job = { build, draft, base: base.name, baseDigest: base.digest, runtime, draftDigest: sourceDigest, moduleImports };
     const history = join(this.root, 'history', draftId);
     await mkdir(history, { recursive: true, mode: 0o700 });
     await writeFile(join(history, id + '.json'), '{}', { mode: 0o600 });
@@ -306,7 +316,11 @@ export class AgentBuilder {
       const path = join(dir, 'request.json');
       if (!await read(path)) {
         let steps: PreparedStep[];
-        try { steps = await resolveBuildSteps(parseAgentfile(draft.agentfile).steps, draft.files, this.sources); }
+        let modules: FrozenModule[];
+        try {
+          steps = await resolveBuildSteps(parseAgentfile(draft.agentfile).steps, draft.files, this.sources);
+          modules = await resolveModules(job.moduleImports ?? [], this.sources.modules);
+        }
         catch (error) { return fail(error); }
         const publication = { name: draft.name, description: draft.description, agentfile: draft.agentfile,
           runtime: JSON.stringify(job.runtime) };
@@ -314,7 +328,8 @@ export class AgentBuilder {
         const publicationDigest = createHash('sha256').update(JSON.stringify(publication)).digest('hex');
         const frozen = job.draftDigest ? { draftDigest: job.draftDigest,
           draftFiles: JSON.parse(freezeDraftFiles(draft.files).toString()) } : {};
-        await save(path, { base: job.base, baseDigest: job.baseDigest, steps, models: draft.models, multiAgent: draft.multiAgent, publicationDigest, ...frozen });
+        await save(path, { base: job.base, baseDigest: job.baseDigest, steps, models: draft.models, multiAgent: draft.multiAgent,
+          publicationDigest, ...frozen, ...(modules.length ? { modules } : {}) });
       }
       job.prepared = true;
       build.logs = headline;
@@ -340,11 +355,16 @@ export class AgentBuilder {
       return s.kind !== result.kind || s.source !== result.source
         || (s.kind === 'plugin' ? !result.version : s.pin.digest !== result.digest || s.pin.version !== result.version);
     })) return fail(new Error('构建器返回的依赖锁与 Agentfile 不一致'));
+    const imports = job.moduleImports ?? [];
+    if (imports.length !== (status.assembly?.modules.length ?? 0) || imports.some(({ alias, source }, index) => {
+      const resolved = status.assembly!.modules[index];
+      return resolved.alias !== alias || resolved.source !== source || resolved.digest !== source.split('@')[1];
+    })) return fail(new Error('构建器返回的模块锁与 imports.yaml 不一致'));
     try {
       const profile = await this.profiles.publishRelease(draft.name, draft.description, job.runtime, {
         harnessRevision: status.harnessRevision, base: job.base, baseDigest: job.baseDigest,
         agentfile: draft.agentfile, multiAgent: draft.multiAgent, models: draft.models, pins: status.pins,
-        draftDigest: job.draftDigest });
+        draftDigest: job.draftDigest, assembly: status.assembly });
       build.release = { id: profile.id, ...profile.release!, pins: status.pins };
       build.status = 'succeeded';
       build.logs.push('Release 已生成，可在项目中选择');

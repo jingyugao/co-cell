@@ -13,7 +13,7 @@ const exec = promisify(execFile);
 
 /** Exercise the cold-binding adapter on a local read-only mount, without starting a Box or model. */
 export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, credentials: AgentHarnessCredentials, releaseId: string,
-  configs: { codexConfig: string; claudeSettings: string }) {
+  configs: { codexConfig: string; claudeSettings: string; codexHooks?: string }) {
   const profile = await profiles.get(releaseId);
   const harnessRevision = profile.release!.harnessRevision;
   const runtime = new AgentRuntime(profiles, async () => releaseId, '/usr/bin/node', credentials);
@@ -52,6 +52,19 @@ export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, cr
     const rulesPath = '/home/agent/workspace/.cocell/codex/AGENTS.md';
     const released = `${guestShared}/harness/versions/${harnessRevision}/assets`;
     const inspect = (args: string[]) => exec('bwrap', [...mounts, ...args]);
+    if (configs.codexHooks !== undefined) {
+      assert.equal(await readFile(join(home, 'workspace/.cocell/codex/hooks.json'), 'utf8'), configs.codexHooks);
+      const root = released.slice(0, -'/assets'.length);
+      await inspect([root + '/bin/node', '--input-type=module', '-e',
+        `import { installReleaseShell } from '${root}/release-shell.mjs'; await installReleaseShell('/home/agent', '${root}');`]);
+      assert.equal((await inspect(['/bin/sh', '-c', '. "$HOME/.cocell-release-path"; example-greet'])).stdout.trim(),
+        'Hello from the business module');
+      const { stdout } = await inspect(['/usr/bin/env', 'CODEX_HOME=/home/agent/workspace/.cocell/codex',
+        root + '/codex/bin/codex', 'plugin', 'list', '--marketplace', 'cocell-module-team', '--json']);
+      const plugin = JSON.parse(stdout).installed.find((entry: { pluginId: string }) =>
+        entry.pluginId === 'example-business@cocell-module-team');
+      assert.equal(plugin?.enabled, true);
+    }
     assert.equal((await inspect(['/usr/bin/readlink', '-f', rulesPath])).stdout.trim(), released + '/AGENTS.md');
     await inspect(['/usr/bin/test', '!', '-w', rulesPath]);
     for (const skill of await readdir(join(shared, 'harness/versions', harnessRevision, 'assets/skills'))) {

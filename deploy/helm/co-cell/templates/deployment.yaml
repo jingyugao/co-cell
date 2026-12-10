@@ -144,6 +144,10 @@ spec:
             - name: COCELL_AGENT_RELEASE_RECORDS
               value: /app/agent-release-records
             {{- end }}
+            {{- with .Values.config.agentModuleRegistries }}
+            - name: COCELL_AGENT_MODULE_REGISTRIES
+              value: {{ join "," . | quote }}
+            {{- end }}
             - name: NOTIFICATIONS_DATA_PATH
               value: /app/data/notifications.json
             - name: COCELL_ACCESS_TOKEN

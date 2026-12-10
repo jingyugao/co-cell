@@ -65,8 +65,14 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     await assert.rejects(run(['report', id, '--generation', '1', '--summary', 's', '--activity', 'working']), /无法识别调用 Session/);
     await run(['report', id, '--session', sessionId, '--generation', '1', '--summary', 's', '--activity', 'working', '--request-id', requestId, '--json']);
     assert.equal(writes.at(-1)?.body.generation, 1);
+    const agentEnv = { ...env, COCELL_PROJECT_ID: id, COCELL_SESSION_ID: sessionId };
+    await exec(process.execPath, ['scripts/cocell.ts', 'project', 'join', id, '--json'], { cwd: process.cwd(), env: agentEnv, timeout: 10_000 });
+    assert.equal(writes.at(-1)?.body.sessionId, sessionId);
     const other = '0b649537-89e8-4731-a8e3-9a240bde40dc';
     projects.push({ id: other, workspaceId: 'b'.repeat(64), runtimeId, name: 'another', status: 'active', runtimeType: 'wsl', workingDirectory: workspace });
+    await assert.rejects(exec(process.execPath, ['scripts/cocell.ts', 'project', 'join', other, '--json'], {
+      cwd: process.cwd(), env: agentEnv, timeout: 10_000,
+    }), /调用 Session 不属于目标项目/);
     await writeFile(join(config, 'workspaces', `${'b'.repeat(64)}-${other}`), JSON.stringify({ workspaceId: 'b'.repeat(64), projectId: other, path: workspace }), { mode: 0o600 });
     await assert.rejects(runAt(['current']), /匹配多个项目/);
   } finally {

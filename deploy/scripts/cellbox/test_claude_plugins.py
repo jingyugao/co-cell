@@ -43,6 +43,8 @@ class ClaudePluginReleaseTest(unittest.TestCase):
                 release.pack(root, node, archive, assets)
                 first = archive.read_bytes()
                 with tarfile.open(archive) as bundle:
+                    self.assertEqual(bundle.extractfile("product/cocell/project-cli.mjs").read(),
+                                     (release.PRODUCT / "project-cli.mjs").read_bytes())
                     path = declaration["path"]
                     self.assertTrue(bundle.getmember(path + "/empty").isdir())
                     self.assertEqual(bundle.getmember(path + "/worker").mode, 0o755)

@@ -104,9 +104,10 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
   return value;
 }
 
-function importHistory(records, modifiedAt) {
+function importHistory(records, modifiedAt, itemSources) {
   const turns = [];
   const tools = new Map();
+  const parents = new Map();
   const localCommands = new Set(), metaRecords = new Set();
   const owners = new Map();
   let incomplete = false, recordIndex = 0;
@@ -116,7 +117,9 @@ function importHistory(records, modifiedAt) {
     if (record.isMeta && record.uuid && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string'
       && /^<local-command-caveat>[\s\S]*<\/local-command-caveat>$/i.test(part.text.trim()))) metaRecords.add(record.uuid);
     if (record.isSidechain) continue;
-    const owner = owners.get(record.parentUuid ?? record.logicalParentUuid);
+    const parent = record.parentUuid ?? record.logicalParentUuid;
+    const owner = owners.get(parent);
+    if (record.uuid) parents.set(record.uuid, parent);
     if (record.type === 'user' && record.turnOrigin === 'task_notification') {
       // Project completed notification branches separately using the Box reader.
       continue;
@@ -143,24 +146,30 @@ function importHistory(records, modifiedAt) {
           turns.push(input);
         }
       } else if (record.type === 'user' && part.type === 'tool_result') {
-        const item = tools.get(part.tool_use_id);
-        if (item) {
+        const tool = tools.get(part.tool_use_id);
+        if (tool && tool.owner === owner && descendsFrom(parents, parent, tool.recordId)) {
           const output = typeof part.content === 'string' ? part.content : JSON.stringify(part.content ?? '');
-          if (item.type === 'command_execution') item.aggregated_output = output;
-          else item.result = { content: [{ type: 'text', text: output }] };
-          item.status = part.is_error ? 'failed' : 'completed';
+          const status = part.is_error ? 'failed' : 'completed';
+          if (tool.result === undefined) tool.result = { status, output };
+          else if (tool.result && (tool.result.status !== status || tool.result.output !== output)) tool.result = null;
         }
       } else if (record.type === 'user') {
         incomplete = true;
       } else if (record.type === 'assistant' && owner) {
         if ((part.type === 'text' || part.type === 'thinking') && typeof (part.text ?? part.thinking) === 'string') {
-          owner.items.push({ id: recordId + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking });
+          const item = { id: recordId + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking };
+          const messageId = record.message?.id;
+          if (record.uuid) itemSources?.set(item, typeof messageId === 'string' && messageId
+            ? (item.type === 'agent_message' ? 'agent_message_chunk:' : 'agent_thought_chunk:') + messageId : undefined);
+          owner.items.push(item);
         } else if (part.type === 'tool_use') {
-          const id = typeof part.id === 'string' ? part.id : recordId + '-' + index;
+          const nativeId = typeof part.id === 'string' && part.id ? part.id : undefined;
+          const id = nativeId ?? recordId + '-' + index;
           const item = part.name === 'Bash'
             ? { id, type: 'command_execution', command: part.input?.command ?? '', aggregated_output: '', status: 'in_progress' }
             : { id, type: 'mcp_tool_call', server: 'claude', tool: part.name ?? 'tool', arguments: part.input ?? {}, status: 'in_progress' };
-          tools.set(id, item); owner.items.push(item);
+          if (nativeId) tools.set(nativeId, tools.has(nativeId) ? null : { item, owner, recordId: record.uuid });
+          owner.items.push(item);
         } else if (!['text', 'thinking'].includes(part.type)) {
           owner.items.push({ id: recordId + '-' + index, type: 'agent_message', text: '[此历史内容暂不支持显示]' });
         }
@@ -168,9 +177,29 @@ function importHistory(records, modifiedAt) {
       }
     }
   }
+  for (const tool of tools.values()) {
+    if (!tool?.recordId) continue;
+    const { item, result } = tool;
+    itemSources?.set(item, item.id);
+    if (!result) continue;
+    if (item.type === 'command_execution') item.aggregated_output = result.output;
+    else item.result = { content: [{ type: 'text', text: result.output }] };
+    item.status = result.status;
+  }
   if (!turns.length) throw new Error('原生会话历史与工作目录无法验证');
   if (incomplete) turns[0].items.unshift({ id: 'native-history-incomplete', type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' });
   return { turns, title: turns[0].prompt.slice(0, 100), updatedAt: modifiedAt };
+}
+
+function descendsFrom(parents, node, ancestor) {
+  if (!ancestor) return false;
+  const seen = new Set();
+  while (node && !seen.has(node)) {
+    if (node === ancestor) return true;
+    seen.add(node);
+    node = parents.get(node);
+  }
+  return false;
 }
 
 function notificationPrompt(content) {
@@ -263,10 +292,11 @@ export function createClaudeHistoryReader(configDirectory) {
     const key = JSON.stringify([cwd, sessionId]);
     if (!pending.has(key)) pending.set(key, readTranscript(transcriptPath(configDirectory, cwd, sessionId), (bytes, modifiedAt) => {
       const records = [...transcriptRecords(bytes, cwd, sessionId, true)];
-      const history = importHistory(records, modifiedAt);
+      const itemSources = new Map();
+      const history = importHistory(records, modifiedAt, itemSources);
       const notifications = completedNotifications(records);
       const userRecordIds = new Set(records.filter(record => record.type === 'user' && record.uuid).map(record => record.uuid));
-      return { ...history, notifications, userRecordIds };
+      return { ...history, notifications, userRecordIds, itemSources };
     }, cache.get(key)).then(entry => {
       cache.delete(key); cache.set(key, entry);
       if (cache.size > 16) cache.delete(cache.keys().next().value);
@@ -276,13 +306,66 @@ export function createClaudeHistoryReader(configDirectory) {
   };
 }
 
+function extendWebItem(web, native) {
+  if (web.type === 'agent_message' || web.type === 'reasoning')
+    return native.text.startsWith(web.text) ? { ...web, text: native.text } : web;
+
+  if (native.status === 'in_progress' || (web.status !== 'in_progress' && web.status !== native.status)) return web;
+  if (web.type === 'command_execution' && (!web.command || web.command === native.command)
+    && (!native.aggregated_output || native.aggregated_output.startsWith(web.aggregated_output))) {
+    return { ...web, status: native.status, aggregated_output: native.aggregated_output || web.aggregated_output };
+  }
+  if (web.type === 'mcp_tool_call' && web.server === native.server && web.tool === native.tool
+    && (!web.result || JSON.stringify(web.result) === JSON.stringify(native.result))) {
+    return { ...web, status: native.status, result: web.result ?? native.result };
+  }
+  return web;
+}
+
+function mergeLinkedItems(web, native, sources, turnId) {
+  if (!web.length) return native;
+  const indexes = new Map();
+  for (const [index, item] of web.entries()) indexes.set(item.id, indexes.has(item.id) ? -1 : index);
+  const sourceCounts = new Map();
+  for (const item of native) {
+    const id = sources.get(item);
+    if (id) sourceCounts.set(id, (sourceCounts.get(id) ?? 0) + 1);
+  }
+  const merged = [...web];
+  const insertions = Array.from({ length: web.length + 1 }, () => []);
+  let pending = [], previous = -1;
+  const addedIds = new Set();
+  for (const item of native) {
+    if (!sources.has(item)) continue;
+    const source = sources.get(item);
+    // ACP falls back to the web turn ID for chunks without a message ID.
+    const id = source?.endsWith(':' + turnId) && (item.type === 'agent_message' || item.type === 'reasoning')
+      ? undefined : source;
+    const index = indexes.get(id);
+    if (index !== undefined) {
+      if (index < 0 || web[index].type !== item.type || sourceCounts.get(id) !== 1) continue;
+      const slot = index > previous ? index : web.length;
+      insertions[slot] = insertions[slot].concat(pending);
+      pending = [];
+      previous = index;
+      merged[index] = extendWebItem(web[index], item);
+    } else if (!indexes.has(item.id) && !addedIds.has(item.id)) {
+      pending.push(item);
+      addedIds.add(item.id);
+    }
+  }
+  const slot = previous < 0 ? web.length : previous + 1;
+  insertions[slot] = insertions[slot].concat(pending);
+  return insertions.flatMap((items, index) => index < merged.length ? [...items, merged[index]] : items);
+}
+
 /** Preserve ACP turns and their control state, while inserting native terminal turns. */
-export function mergeClaudeHistory(saved, native, userRecordIds = new Set()) {
+export function mergeClaudeHistory(saved, native, userRecordIds = new Set(), itemSources = new Map()) {
   const nativeIds = new Set(native.map(turn => turn.id));
   const linked = new Map(saved.filter(turn => turn.nativeTurnId).map(turn => [turn.nativeTurnId, turn]));
   const turns = native.map(turn => {
     const web = linked.get(turn.id);
-    return web ? { ...web, items: web.items.length ? web.items : turn.items } : turn;
+    return web ? { ...web, items: mergeLinkedItems(web.items, turn.items, itemSources, web.id) } : turn;
   });
   for (const turn of saved) if (!nativeIds.has(turn.id) && !nativeIds.has(turn.nativeTurnId) && !userRecordIds.has(turn.id)) turns.push(turn);
   return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));

@@ -210,7 +210,14 @@ createInterface({ input: process.stdin }).on('line', line => {
       timestamp: new Date().toISOString(), message: { content: m.params.prompt[0].text } }) + '\\n');
     parentUuid = uuid;
     result = { stopReason: 'end_turn' };
-    if (m.params.prompt[0].text === 'running conflict') {
+    if (m.params.prompt[0].text === 'web continuation') {
+      const update = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update',
+        params: { sessionId, update: value } }) + '\\n');
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'msg-web', content: { type: 'text', text: 'Checking' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'web-shell', name: 'Bash', rawInput: { command: 'pwd' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'web-conflict', name: 'Read', rawInput: { path: 'web' } });
+    }
+    if (['web continuation', 'running conflict'].includes(m.params.prompt[0].text)) {
       waitingPrompt = m.id;
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'fixture-question', method: 'elicitation/create',
         params: { requestedSchema: { properties: { response: { title: 'Continue?' } } } } }) + '\\n');
@@ -260,6 +267,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     const prompt = { id: randomUUID(), cwd: workspace, prompt: 'web continuation' };
     const turn = () => request(`/sessions/${webId}/turns`, prompt);
     assert.equal((await turn()).status, 200);
+    let webQuestion;
+    for (let i = 0; i < 100 && !webQuestion; i++) {
+      webQuestion = (await read()).turns.find(value => value.id === prompt.id)?.userInputRequests?.[0];
+      if (!webQuestion) await delay(10);
+    }
+    assert.ok(webQuestion);
+    assert.equal((await request(`/sessions/${webId}/answers`, { cwd: workspace, ownerTurnId: prompt.id,
+      requestId: webQuestion.id, answers: ['yes'] })).status, 200);
     for (let i = 0; i < 100 && (await read()).turns.at(-1).status === 'running'; i++) await delay(15);
     const web = await read();
     assert.equal(web.turns.at(-1).status, 'completed');
@@ -389,6 +404,44 @@ createInterface({ input: process.stdin }).on('line', line => {
     const unknownHead = await writer('cocell');
     assert.equal(unknownHead.status, 409);
     assert.equal((await unknownHead.json()).code, 'ACTIVITY_UNKNOWN');
+    await t.test('linked history supplements verified items and keeps ACP state', async () => {
+      const earlier = web.turns.find(value => value.id === prompt.id);
+      assert.deepEqual(earlier.items.map(item => item.id), ['agent_thought_chunk:msg-web', 'web-shell', 'web-conflict']);
+      assert.equal(earlier.userInputRequests[0].status, 'answered');
+      const record = (type, parentUuid, content, id) => ({ ...webHead, type, uuid: randomUUID(), parentUuid,
+        message: { id, content } });
+      const assistant = record('assistant', webHead.uuid, [
+        { type: 'thinking', thinking: 'Checking the workspace' },
+        { type: 'text', text: 'Here is the native answer' },
+        { type: 'tool_use', id: 'web-shell', name: 'Bash', input: { command: 'pwd' } },
+        { type: 'tool_use', id: 'web-conflict', name: 'Bash', input: { command: 'native' } },
+        { type: 'tool_use', id: 'native-read', name: 'Read', input: { path: 'file' } },
+      ], 'msg-web');
+      const result = record('user', assistant.uuid, [
+        { type: 'tool_result', tool_use_id: 'web-shell', content: '/workspace' },
+        { type: 'tool_result', tool_use_id: 'web-shell', content: '/workspace' },
+        { type: 'tool_result', tool_use_id: 'web-conflict', content: 'conflicting tool' },
+        { type: 'tool_result', tool_use_id: 'native-read', content: 'file content' },
+      ]);
+      const unrelated = record('user', webHead.uuid, [
+        { type: 'tool_result', tool_use_id: 'web-shell', content: 'unrelated branch' },
+      ]);
+      await appendFile(transcript, encode([assistant, result, unrelated]));
+      const bytes = await readFile(transcript);
+      const after = await read();
+      const matches = after.turns.filter(value => value.prompt === prompt.prompt);
+      assert.deepEqual(matches.map(({ items, ...metadata }) => metadata),
+        [Object.fromEntries(Object.entries(earlier).filter(([field]) => field !== 'items'))]);
+      assert.deepEqual(matches[0].items, [
+        { ...earlier.items[0], text: 'Checking the workspace' },
+        { id: `${assistant.uuid}-1`, type: 'agent_message', text: 'Here is the native answer' },
+        { ...earlier.items[1], status: 'completed', aggregated_output: '/workspace' },
+        { id: 'native-read', type: 'mcp_tool_call', server: 'claude', tool: 'Read', arguments: { path: 'file' },
+          status: 'completed', result: { content: [{ type: 'text', text: 'file content' }] } },
+        earlier.items[2],
+      ]);
+      assert.deepEqual(await readFile(transcript), bytes);
+    });
   } finally {
     await host?.close();
     if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfig;

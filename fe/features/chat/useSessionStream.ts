@@ -86,12 +86,13 @@ function extendClaudeHistoryItem(current: ThreadItem, item: ThreadItem): ThreadI
     && item.text.length > current.text.length && item.text.startsWith(current.text)) return { ...current, text: item.text };
   if (current.type === 'command_execution' && item.type === 'command_execution' && current.command === item.command
     && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
-    && item.aggregated_output.startsWith(current.aggregated_output)) {
-    return { ...current, status: item.status, aggregated_output: item.aggregated_output };
+    && (!item.aggregated_output || item.aggregated_output.startsWith(current.aggregated_output))) {
+    return { ...current, status: item.status, aggregated_output: item.aggregated_output || current.aggregated_output };
   }
   if (current.type === 'mcp_tool_call' && item.type === 'mcp_tool_call' && current.server === item.server && current.tool === item.tool
     && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
-    && !current.result && item.result) return { ...current, status: item.status, result: item.result };
+    && (!current.result || !item.result || JSON.stringify(current.result) === JSON.stringify(item.result)))
+    return { ...current, status: item.status, result: current.result ?? item.result };
   return current;
 }
 
@@ -99,7 +100,8 @@ function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
   const nativeId = turn.nativeTurnId ?? turn.id;
   // Claude projects the user record as completed before all assistant records
   // arrive. IDs synthesized from record indexes cannot prove continuity.
-  if (turn.status !== 'completed' || nativeId !== (current.nativeTurnId ?? current.id)
+  const terminalWebPage = turn.nativeTurnId && turn.id === current.id && isTerminal(turn.status) && turn.status === current.status;
+  if ((turn.status !== 'completed' && !terminalWebPage) || nativeId !== (current.nativeTurnId ?? current.id)
     || nativeId.startsWith('native-record-')) return current.items;
 
   const items: ThreadItem[] = [];
@@ -134,18 +136,26 @@ function advanceClaudeHistoryAnswers(current: Turn, turn: Turn): Turn['userInput
   return merged.some((request, index) => request !== requests[index]) ? merged : requests;
 }
 
-function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boolean): Turn {
+function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boolean, live: boolean): Turn {
   if (!current) return turn;
-  if (isTerminal(current.status)) {
+  if (claude && turn.nativeTurnId === current.id && !current.nativeTurnId && turn.id !== current.id) {
+    // The native projection can mark a turn completed while the web writer
+    // still owns it. Adopt the web identity and controls once they arrive.
+    return { ...turn, items: extendClaudeHistoryItems(turn, current),
+      userInputRequests: advanceClaudeHistoryAnswers(turn, current) };
+  }
+  if (claude && current.id === turn.id && !current.nativeTurnId && turn.nativeTurnId)
+    current = { ...current, nativeTurnId: turn.nativeTurnId };
+  const nativeCopy = claude && current.nativeTurnId === turn.id && current.id !== turn.id && !turn.nativeTurnId;
+  if (isTerminal(current.status) || nativeCopy) {
     if (!claude) return current;
     // An async reply can be delivered by a later turn after this one ends.
     const userInputRequests = advanceClaudeHistoryAnswers(current, turn);
     const items = extendClaudeHistoryItems(current, turn);
-    const nativeTurnId = current.nativeTurnId ?? (current.id === turn.id ? turn.nativeTurnId : undefined);
-    return items === current.items && userInputRequests === current.userInputRequests && nativeTurnId === current.nativeTurnId
-      ? current : { ...current, items, userInputRequests, nativeTurnId };
+    return items === current.items && userInputRequests === current.userInputRequests
+      ? current : { ...current, items, userInputRequests };
   }
-  if (!isTerminal(turn.status)) return current;
+  if (!isTerminal(turn.status)) return live ? turn : current;
 
   const requests = new Map(current.userInputRequests?.filter(request => !request.blocking || request.status !== 'pending')
     .map(request => [request.id, request]));
@@ -159,7 +169,7 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
     userInputRequests: requests.size ? [...requests.values()] : undefined };
 }
 
-function reconcileHistoryPageTurns(current: Session, turns: Turn[]): Turn[] {
+function reconcileHistoryPageTurns(current: Session, turns: Turn[], live = false): Turn[] {
   const turnIndexes = new Map<string, number>();
   current.turns.forEach((turn, index) => {
     if (!turnIndexes.has(turn.id)) turnIndexes.set(turn.id, index);
@@ -170,55 +180,83 @@ function reconcileHistoryPageTurns(current: Session, turns: Turn[]): Turn[] {
     const idMatch = turnIndexes.get(turn.id);
     const nativeMatch = turn.nativeTurnId ? turnIndexes.get(turn.nativeTurnId) : undefined;
     const index = idMatch ?? nativeMatch;
-    return reconcileHistoryTurn(turn, index === undefined ? undefined : current.turns[index], claude);
+    return reconcileHistoryTurn(turn, index === undefined ? undefined : current.turns[index], claude, live);
   });
+}
+
+function historyBoundary(turns: Turn[], cursor: Session['historyNextCursor']): number {
+  if (!cursor?.startsWith('before:')) return -1;
+  const id = cursor.slice(7);
+  return turns.findIndex(turn => turn.id === id || turn.nativeTurnId === id);
+}
+
+function sameHistoryCursor(turns: Turn[], left: Session['historyNextCursor'], right: Session['historyNextCursor']): boolean {
+  if (left === right) return true;
+  const boundary = historyBoundary(turns, left);
+  return boundary >= 0 && boundary === historyBoundary(turns, right);
+}
+
+function firstHistoryPage(session: Session): Turn[] {
+  // The first page may also carry an older running turn outside its boundary.
+  if (!session.historyNextCursor) return session.turns;
+  const boundary = historyBoundary(session.turns, session.historyNextCursor);
+  return boundary < 0 ? [] : session.turns.slice(boundary);
+}
+
+function keepHistoryRange(turns: Turn[], boundary: number, running: Turn[]): Turn[] {
+  return [...turns.slice(0, boundary).filter(turn => running.some(previous => sameTurn(turn, previous))),
+    ...turns.slice(boundary)];
+}
+
+function withinLoadedHistory(anchor: Session, incoming: Session, displayed: Session): Session {
+  const bottom = historyBoundary(incoming.turns, anchor.historyNextCursor);
+  if (bottom < 0) return incoming;
+  const running = displayed.turns.filter(turn => turn.status === 'running');
+  return { ...incoming, turns: keepHistoryRange(incoming.turns, bottom, running) };
+}
+
+function mergeHostHistory(current: Session | null, incoming: Session, live = false): Session {
+  return mergeSession(current, current?.id === incoming.id && current.threadId === incoming.threadId
+    && incoming.agentKind === 'claude-code'
+    ? { ...incoming, turns: reconcileHistoryPageTurns(current, incoming.turns, live) } : incoming, true);
 }
 
 export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>,
   displayed = current): Promise<Session> {
   if (current.id !== incoming.id || current.threadId !== incoming.threadId || !current.turns.length
-    || incoming.historyNextCursor === undefined || incoming.historyError) return mergeSession(current, incoming, true);
-  // The first page can also contain an older running turn outside its cursor
-  // boundary. That extra turn does not prove the intervening pages overlap.
-  const anchor = incoming.historyNextCursor?.startsWith('before:') ? incoming.historyNextCursor.slice(7) : undefined;
-  const boundary = anchor ? incoming.turns.findIndex(turn => turn.id === anchor || turn.nativeTurnId === anchor) : 0;
-  const firstPage = boundary < 0 ? [] : incoming.turns.slice(boundary);
+    || incoming.historyNextCursor === undefined || incoming.historyError) return mergeHostHistory(current, incoming, true);
+  const firstPage = firstHistoryPage(incoming);
   const newest = current.turns.at(-1)!;
   let connected = firstPage.some(turn => sameTurn(turn, newest));
   // An overlapping first page only proves continuity. Older loaded turns can
   // still change under that page, including answers and late notifications.
   const refreshOlder = incoming.agentKind === 'claude-code' && incoming.historyRevision !== undefined
     && incoming.historyRevision !== current.historyRevision;
-  // Catch-up exposes its new first-page cursor while it runs. The displayed
-  // turns and the last connected anchor still describe the loaded extent.
-  const oldest = displayed.turns[0];
-  const hasOlder = current.historyNextCursor !== null && displayed.historyNextCursor !== null;
-  const reachesDisplayed = (turns: Turn[]) => hasOlder && !!oldest && turns.some(turn => sameTurn(turn, oldest));
-  let refreshing = refreshOlder && !reachesDisplayed(firstPage);
-  const pending = current.turns.filter(turn => turn.status === 'running'
-    && !incoming.turns.some(next => sameTurn(turn, next)));
+  const bottom = current.historyNextCursor;
+  let reachedBottom = historyBoundary(firstPage, bottom) >= 0;
+  const running = displayed.turns.filter(turn => turn.status === 'running');
+  let pending = running.filter(turn => !incoming.turns.some(next => sameTurn(turn, next)));
   let cursor = incoming.historyNextCursor;
   const visited = new Set<string>();
-  const pages: SessionTurnPage[] = [];
-  while (cursor && (!connected || pending.length || refreshing)) {
+  const pages: Turn[][] = [];
+  while (cursor && (!connected || pending.length || (refreshOlder && !reachedBottom))) {
     if (visited.has(cursor)) throw new Error('历史分页位置重复，请刷新页面重试');
     visited.add(cursor);
     const page = await fetchPage(cursor);
-    pages.push(page);
-    if (page.turns.some(turn => sameTurn(turn, newest))) connected = true;
-    if (refreshing && reachesDisplayed(page.turns)) refreshing = false;
-    for (let index = pending.length - 1; index >= 0; index--) {
-      if (page.turns.some(turn => sameTurn(turn, pending[index]))) pending.splice(index, 1);
-    }
+    const boundary = historyBoundary(page.turns, bottom);
+    const turns = reachedBottom ? keepHistoryRange(page.turns, page.turns.length, pending)
+      : boundary < 0 ? page.turns : keepHistoryRange(page.turns, boundary, pending);
+    pages.push(turns);
+    reachedBottom ||= boundary >= 0;
+    if (turns.some(turn => sameTurn(turn, newest))) connected = true;
+    pending = pending.filter(turn => !turns.some(next => sameTurn(turn, next)));
     cursor = page.nextCursor;
   }
+  if ((incoming.historyNextCursor && !connected) || (refreshOlder && bottom && !reachedBottom))
+    throw new Error('历史分页位置已变化，请重新加载');
   let result = current;
-  for (const page of pages.reverse()) {
-    const turns = incoming.agentKind === 'claude-code' ? reconcileHistoryPageTurns(result, page.turns) : page.turns;
-    result = mergeSession(result, { ...incoming, turns }, true);
-  }
-  const merged = mergeSession(result, incoming, true);
-  return refreshOlder ? { ...merged, historyNextCursor: cursor } : merged;
+  for (const turns of pages.reverse()) result = mergeHostHistory(result, { ...incoming, turns });
+  return mergeHostHistory(result, withinLoadedHistory(current, incoming, displayed), true);
 }
 
 /** Coordinates a single contiguous history anchor with manual and automatic reads. */
@@ -253,7 +291,9 @@ export class HostHistoryCoordinator {
     const key = JSON.stringify([incoming.id, incoming.threadId, incoming.historyNextCursor, incoming.historyRevision, incoming.historyError, incoming.turns]);
     this.latest = incoming;
     if (key === this.historyKey) {
-      this.publish(mergeSession(this.get(), incoming, true));
+      const current = this.get();
+      const snapshot = this.anchor && current ? withinLoadedHistory(this.anchor, incoming, current) : incoming;
+      this.publish(mergeHostHistory(current, snapshot, true));
       return;
     }
     this.historyKey = key;
@@ -273,31 +313,28 @@ export class HostHistoryCoordinator {
       return;
     }
     const current = this.get();
-    if (incoming.historyRevision !== undefined && incoming.historyRevision !== anchor.historyRevision) {
-      this.manual?.abort();
-      this.manual = null;
-    }
-    const merged = mergeSession(current, incoming, true);
-    // This boundary stays reachable until the new page is connected to the
-    // anchor. A manual request started against an older boundary cannot move it.
-    this.publish({ ...merged, historyNextCursor: incoming.historyNextCursor ?? merged.historyNextCursor });
+    const merged = mergeHostHistory(current, withinLoadedHistory(anchor, incoming, current ?? anchor), true);
+    const newest = anchor.turns.at(-1)!;
+    const overlaps = firstHistoryPage(incoming).some(turn => sameTurn(turn, newest));
+    // Only a gap needs the first page's temporary cursor. A revision refresh
+    // of connected history keeps the loaded bottom available for manual reads.
+    const bottom = anchor.historyNextCursor === undefined ? merged.historyNextCursor : anchor.historyNextCursor;
+    this.publish({ ...merged, historyNextCursor: overlaps || incoming.historyError
+      ? bottom : incoming.historyNextCursor ?? bottom });
     const run = async (remaining: number) => {
       const controller = new AbortController();
       this.active = controller;
       try {
-        const next = await reconcileHostHistory(anchor, incoming, cursor => this.fetchPage(cursor, controller.signal), current ?? anchor);
+        const next = await reconcileHostHistory(this.anchor ?? anchor, incoming,
+          cursor => this.fetchPage(cursor, controller.signal), this.get() ?? anchor);
         if (this.closed || controller.signal.aborted || revision !== this.revision) return;
         this.active = null;
-        const newest = this.latest ?? incoming;
-        const caughtUp = mergeSession(next, newest, true);
-        this.anchor = caughtUp;
-        const latest = this.get();
-        // Manual pagination may have filled in a turn since catch-up started.
-        const combined = latest?.agentKind === 'claude-code'
-          ? mergeSession(latest, { ...caughtUp, turns: reconcileHistoryPageTurns(latest, caughtUp.turns) }, true)
-          : mergeSession(mergeSession(latest, next, true), newest, true);
-        this.publish({ ...combined, historyNextCursor: latest?.historyNextCursor === incoming.historyNextCursor
-          ? next.historyNextCursor : latest?.historyNextCursor });
+        const snapshot = this.latest ?? incoming;
+        const combined = mergeHostHistory(this.get(), { ...snapshot, turns: next.turns });
+        // A manual read may have advanced the connected bottom during catch-up.
+        const bottom = this.anchor?.historyNextCursor;
+        this.anchor = { ...combined, historyNextCursor: bottom === undefined ? next.historyNextCursor : bottom };
+        this.publish(this.anchor);
       } catch (error) {
         if (this.closed || controller.signal.aborted || revision !== this.revision) return;
         this.active = null;
@@ -312,6 +349,7 @@ export class HostHistoryCoordinator {
     const initial = this.get();
     const cursor = initial?.historyNextCursor;
     if (!cursor || this.manual || this.closed) return false;
+    const startedAtBottom = sameHistoryCursor(initial.turns, cursor, this.anchor?.historyNextCursor);
     const controller = new AbortController();
     this.manual = controller;
     try {
@@ -319,14 +357,29 @@ export class HostHistoryCoordinator {
       if (this.closed || controller.signal.aborted) return false;
       const current = this.get();
       if (!current || current.id !== initial?.id || current.threadId !== initial.threadId) return false;
+      const anchor = this.anchor;
+      const atBottom = sameHistoryCursor(current.turns, cursor, anchor?.historyNextCursor);
+      const atVisibleCursor = sameHistoryCursor(current.turns, cursor, current.historyNextCursor);
+      // Catch-up may already have filled the gap this request was reading.
+      // Its response can still update displayed turns within the confirmed range.
+      const filledGap = !atBottom && !atVisibleCursor && !startedAtBottom && anchor
+        && sameHistoryCursor(current.turns, anchor.historyNextCursor, current.historyNextCursor)
+        && historyBoundary(anchor.turns, cursor) >= 0;
+      if (!atBottom && !atVisibleCursor && !filledGap) return false;
+      const bottom = historyBoundary(page.turns, anchor?.historyNextCursor);
+      let turns = page.turns;
+      if (filledGap) turns = turns.filter(turn => current.turns.some(previous => sameTurn(turn, previous)));
+      else if (!atBottom && bottom >= 0)
+        turns = keepHistoryRange(turns, bottom, current.turns.filter(turn => turn.status === 'running'));
       beforeMerge?.();
-      const turns = reconcileHistoryPageTurns(current, page.turns);
-      const merged = mergeSession(current, { ...current, turns }, true);
-      this.publish({ ...merged, historyNextCursor: current.historyNextCursor === cursor ? page.nextCursor : current.historyNextCursor });
-      // When no catch-up is in flight, manual pagination also advances the
-      // contiguous anchor used by the next snapshot.
-      if (!this.active && this.anchor && this.anchor.historyNextCursor === cursor && current.historyNextCursor === cursor)
-        this.anchor = { ...mergeSession(this.anchor, { ...this.anchor, turns }, true), historyNextCursor: page.nextCursor };
+      const merged = mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, turns) }, true);
+      const newest = anchor?.turns.at(-1);
+      const closesGap = !atBottom && atVisibleCursor && newest && turns.some(turn => sameTurn(turn, newest));
+      if (anchor && atBottom)
+        this.anchor = { ...mergeHostHistory(anchor, { ...anchor, turns }), historyNextCursor: page.nextCursor };
+      else if (anchor && closesGap) this.anchor = { ...merged, historyNextCursor: anchor.historyNextCursor };
+      this.publish({ ...merged, historyNextCursor: atVisibleCursor
+        ? closesGap ? anchor?.historyNextCursor : page.nextCursor : current.historyNextCursor });
       return true;
     } catch (error) { if (!this.closed && !controller.signal.aborted) this.onError(error); return false; }
     finally { if (this.manual === controller) this.manual = null; }

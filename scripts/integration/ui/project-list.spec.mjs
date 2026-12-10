@@ -322,16 +322,19 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
   const request = { id: 'older-question', questions: [{ title: '选择环境' }], status: 'queued', deliveryStatus: 'queued',
     answers: ['测试环境'], createdAt: '2026-01-01T00:00:00Z' };
   await page.route('**/api/sessions/old-session/turns?cursor=*', route => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    const earliest = turn('earliest', '尚未加载的历史', '2025-12-31T00:00:00Z');
+    if (cursor === 'before:older') return route.fulfill({ json: { nextCursor: null, turns: [earliest] } });
     const older = { ...turn('older', '更早消息', '2026-01-01T00:00:00Z'),
       userInputRequests: [revised ? { ...request, status: 'answered', deliveryStatus: 'accepted' } : request] };
-    return route.fulfill({ json: { nextCursor: null, turns: revised ? [older, {
+    return route.fulfill({ json: { nextCursor: revised ? null : 'before:older', turns: revised ? [earliest, older, {
       ...turn('notice', '迟到的后台任务通知', '2026-01-01T12:00:00Z'), turnOrigin: 'task_notification',
     }] : [older] } });
   });
   await page.goto('/sessions/old-session');
   await expect(page.getByText('最近消息')).toBeVisible();
   await button(page, '加载更早消息').click();
-  await expect(page.getByText('更早消息')).toBeVisible();
+  await expect(page.getByText('更早消息', { exact: true })).toBeVisible();
   await expect(page.getByText('最近消息')).toBeVisible();
   await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('回答已收到');
   revised = true;
@@ -339,6 +342,10 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
     { ...session, historyRevision: '2'.repeat(64) });
   await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('已回答');
   await expect(page.getByText('迟到的后台任务通知')).toBeVisible();
+  await expect(button(page, '加载更早消息')).toBeVisible();
+  await expect(page.getByText('尚未加载的历史')).toHaveCount(0);
+  await button(page, '加载更早消息').click();
+  await expect(page.getByText('尚未加载的历史')).toBeVisible();
   await expect(button(page, '加载更早消息')).toHaveCount(0);
 });
 

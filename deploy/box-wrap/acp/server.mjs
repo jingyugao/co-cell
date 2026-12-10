@@ -721,7 +721,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       // A direct import from an older Host saved these inputs as ordinary turns.
       const notificationIds = local ? new Set(native.map(turn => turn.id)) : undefined;
       const saved = notificationIds?.size ? state.turns.filter(turn => !notificationIds.has(turn.id)) : state.turns;
-      const base = history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds) : saved;
+      const base = history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds, history.itemSources) : saved;
       const notifications = unmappedClaudeNotifications(base, native);
       const writer = local && state.threadId ? await writerState(state) : undefined;
       const version = versions.get(id);

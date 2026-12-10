@@ -79,6 +79,139 @@ test('a verified Claude native ID collapses both previously displayed copies of 
   assert.deepEqual(merged.turns.map(value => [value.id, value.nativeTurnId, value.status]), [[web.id, native.id, 'completed']]);
 });
 
+for (const displayedCopy of ['web', 'native'] as const) {
+  test(`the first linked Claude history page keeps web control and content with a displayed ${displayedCopy} copy`, async t => {
+    const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+    const thought = { id: 'agent_thought_chunk:message', type: 'reasoning' as const, text: 'Checking.' };
+    const tool = { id: 'tool', type: 'command_execution' as const, status: 'in_progress' as const, command: 'pwd', aggregated_output: '' };
+    const answered = { ...pendingQuestion, status: 'answered' as const, answer: 'yes' };
+    const web: Turn = { ...turn('web', now), completedAt: now, items: [thought, tool], userInputRequests: [answered] };
+    const native = { ...turn('native', now), prompt: web.prompt, items: [] };
+    const linked: Turn = { ...web, nativeTurnId: native.id, status: displayedCopy === 'web' ? 'completed' : 'failed',
+      items: [{ ...thought, text: 'Checking. Ready.' }, { ...tool, status: 'completed', aggregated_output: '/workspace' },
+        { id: 'native-message-0', type: 'agent_message', text: 'Done.' }],
+      userInputRequests: displayedCopy === 'web' ? [pendingQuestion] : [answered] };
+    const latest = turn('latest', '2026-09-25T00:00:00.000Z');
+    let current: Session = { ...local, turns: [displayedCopy === 'web' ? web : native, latest], historyNextCursor: 'before:latest' };
+    let reads = 0;
+    const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, async () => ({
+      turns: ++reads === 1 ? [linked] : [native, { ...web, status: 'running', userInputRequests: [pendingQuestion] }],
+      nextCursor: reads === 1 ? 'before:web' : null,
+    }), error => assert.fail(String(error)), 0);
+    t.after(() => coordinator.close());
+    coordinator.accept(current);
+    const assertLinked = () => {
+      assert.deepEqual(current.turns.map(value => value.id), ['web', 'latest']);
+      assert.equal(current.turns[0].nativeTurnId, 'native');
+      assert.equal(current.turns[0].status, linked.status);
+      assert.equal(current.turns[0].completedAt, now);
+      assert.deepEqual(current.turns[0].userInputRequests, [answered]);
+      assert.deepEqual(current.turns[0].items, linked.items);
+    };
+    assert.equal(await coordinator.loadOlder(), true);
+    assertLinked();
+    assert.equal(await coordinator.loadOlder(), true);
+    assertLinked();
+  });
+}
+
+test('rolling Claude revisions refresh only the loaded range until manual pagination', async t => {
+  const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+  const entries = Array.from({ length: 62 }, (_, i) => turn(String(i + 1), new Date(Date.UTC(2026, 0, 1, 0, i + 1)).toISOString()));
+  const queued = { ...pendingQuestion, blocking: false, status: 'queued' as const };
+  // The bottom cursor points to the native ID even after a page learns the web ID.
+  const boundary = { ...entries[40], id: 'web-41', nativeTurnId: '41', userInputRequests: [queued] };
+  entries[40] = boundary;
+  const notice = (index: number, id: string): Turn => ({ ...turn(id, entries[index].startedAt), turnOrigin: 'task_notification' });
+  const inside = notice(41, 'inside'), outside = notice(39, 'outside');
+  const displaced: Turn = { ...turn('displaced', entries[37].startedAt), status: 'running' };
+  let current: Session = { ...local, turns: [displaced, ...entries.slice(40, 60)], historyNextCursor: 'before:41',
+    historyRevision: 'initial' };
+  const stale = deferred<SessionTurnPage>();
+  let staleSignal: AbortSignal | undefined;
+  let bottomPresent = true;
+  const errors: unknown[] = [];
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, async (cursor, signal) => {
+    if (cursor === 'before:41') return { turns: [...entries.slice(21, 40), outside], nextCursor: 'before:22' };
+    if (cursor === 'before:42') return { turns: entries.slice(21, 41), nextCursor: 'before:22' };
+    assert.equal(cursor, 'before:43');
+    if (!staleSignal) { staleSignal = signal; return stale.promise; }
+    if (!bottomPresent) return { turns: [outside, entries[41]], nextCursor: null };
+    return { turns: [...entries.slice(22, 38), { ...displaced, status: 'completed' }, ...entries.slice(38, 40), outside, {
+      ...boundary, userInputRequests: [{ ...queued, status: 'answered', answer: 'yes' }],
+    }, entries[41], inside], nextCursor: 'before:23' };
+  }, error => errors.push(error), 0);
+  t.after(() => coordinator.close());
+  coordinator.accept(current);
+  const revision = (start: number, historyRevision: string) => ({ ...local,
+    turns: [...(start === 41 ? [displaced] : []), ...entries.slice(start, start + 20)],
+    historyNextCursor: `before:${start + 1}`, historyRevision });
+  coordinator.accept(revision(41, 'rolled'));
+  assert.equal(current.historyNextCursor, 'before:41');
+  await tick();
+  assert.deepEqual(current.turns.map(value => value.id), [displaced.id, ...entries.slice(40, 61).map(value => value.id)]);
+  assert.equal(current.historyNextCursor, 'before:41');
+  coordinator.accept(revision(42, 'superseded'));
+  coordinator.accept(revision(42, 'latest'));
+  assert.ok(staleSignal?.aborted);
+  stale.resolve({ turns: [boundary], nextCursor: 'before:41' });
+  await tick();
+  assert.deepEqual(current.turns.map(value => value.id),
+    [displaced.id, 'web-41', '42', inside.id, ...entries.slice(42).map(value => value.id)]);
+  assert.equal(current.turns[0].status, 'completed');
+  assert.equal(current.turns[1].userInputRequests?.[0].status, 'answered');
+  assert.equal(current.historyNextCursor, 'before:41');
+  assert.deepEqual(errors, []);
+  bottomPresent = false;
+  coordinator.accept(revision(42, 'missing-bottom'));
+  await tick();
+  assert.match(String(errors[0]), /历史分页位置已变化/);
+  assert.equal(current.historyNextCursor, 'before:41');
+  assert.equal(current.turns.some(value => value.id === outside.id), false);
+  assert.equal(await coordinator.loadOlder(), true);
+  assert.ok(current.turns.some(value => value.id === outside.id));
+  assert.equal(current.turns[0].id, '22');
+  assert.equal(current.historyNextCursor, 'before:22');
+});
+
+for (const firstResponse of ['manual', 'automatic'] as const) {
+  test(`a Claude revision keeps the manually advanced bottom edge when the ${firstResponse} response arrives first`, async t => {
+    const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };
+    const entries = Array.from({ length: 7 }, (_, i) => turn(String(i + 1), new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString()));
+    let current: Session = { ...local, turns: entries.slice(3, 6), historyNextCursor: 'before:4', historyRevision: 'initial' };
+    const automatic = deferred<SessionTurnPage>(), manual = deferred<SessionTurnPage>();
+    const calls: string[] = [];
+    const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, (cursor, signal) => {
+      calls.push(cursor);
+      if (cursor === 'before:4') return manual.promise.then(page => { assert.equal(signal.aborted, false); return page; });
+      assert.equal(cursor, 'before:5');
+      return calls.length === 2 ? automatic.promise : Promise.resolve({ turns: entries.slice(0, 4), nextCursor: null });
+    }, error => assert.fail(String(error)), 0);
+    t.after(() => coordinator.close());
+    coordinator.accept(current);
+    const manualRead = coordinator.loadOlder();
+    const rolled = { ...local, turns: entries.slice(4), historyNextCursor: 'before:5', historyRevision: 'rolled' };
+    coordinator.accept(rolled);
+    const finishManual = async () => {
+      manual.resolve({ turns: entries.slice(1, 3), nextCursor: 'before:2' });
+      assert.equal(await manualRead, true);
+    };
+    const finishAutomatic = async () => {
+      automatic.resolve({ turns: entries.slice(0, 4), nextCursor: null });
+      await tick();
+    };
+    if (firstResponse === 'manual') { await finishManual(); await finishAutomatic(); }
+    else { await finishAutomatic(); await finishManual(); }
+    assert.equal(current.historyNextCursor, 'before:2');
+    assert.deepEqual(current.turns.map(value => value.id), entries.slice(1).map(value => value.id));
+    coordinator.accept({ ...rolled, historyRevision: 'next' });
+    await tick();
+    assert.equal(current.historyNextCursor, 'before:2');
+    assert.deepEqual(current.turns.map(value => value.id), entries.slice(1).map(value => value.id));
+    assert.deepEqual(calls, ['before:4', 'before:5', 'before:5']);
+  });
+}
+
 for (const firstResponse of ['manual', 'automatic'] as const) {
   test(`overlapping Claude pages keep the fuller turn and confirmed answers when the ${firstResponse} page publishes first`, async t => {
     const automatic = deferred<SessionTurnPage>();
@@ -127,7 +260,7 @@ for (const firstResponse of ['manual', 'automatic'] as const) {
       automatic.resolve({ turns: [older, { ...oldTurn, userInputRequests: [queuedAnswer, pendingQuestion, pendingAnswer] }],
         nextCursor: 'before:older' });
       await tick();
-      assert.ok(current.turns.some(value => value.id === older.id));
+      assert.equal(current.turns.some(value => value.id === older.id), false);
       assert.deepEqual(current.turns.find(value => value.id === nativeId)?.userInputRequests, answered);
     };
     const publishManual = async () => {
@@ -477,6 +610,18 @@ test('the first Host history page replaces an empty metadata cursor', () => {
   const merged = mergeSession({ ...local, turns: [], historyNextCursor: null },
     { ...local, turns: [turn('latest', now)], historyNextCursor: 'before:latest' }, true);
   assert.equal(merged.historyNextCursor, 'before:latest');
+});
+
+test('a connected Host page supplies the bottom cursor when metadata did not have one', async t => {
+  const latest = turn('latest', now);
+  let current: Session = { ...base, agentKind: 'claude-code', turns: [latest] };
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; },
+    async () => assert.fail('unexpected older page'), error => assert.fail(String(error)), 0);
+  t.after(() => coordinator.close());
+  coordinator.accept(current);
+  coordinator.accept({ ...current, historyNextCursor: 'before:latest' });
+  await tick();
+  assert.equal(current.historyNextCursor, 'before:latest');
 });
 
 test('a size-limited SSE first page fetches the missing middle before preserving the older cursor', async () => {

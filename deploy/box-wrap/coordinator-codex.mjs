@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const routes = { simple: 'terra', complex: 'sol', uncertain: 'sol' };
+const routes = { simple: 'sol', complex: 'sol', uncertain: 'sol' };
 const usage = 'Usage: co-cell codex-worker --task simple|complex|uncertain [--model MODEL] -- PROMPT';
 
 export async function runCoordinatorCodex(args) {

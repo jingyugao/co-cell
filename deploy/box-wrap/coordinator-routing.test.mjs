@@ -17,25 +17,24 @@ test('coordinator dispatch passes the chosen profile or explicit model to Codex'
   for (const name of ['terra', 'sol']) await writeFile(join(dir, name + '.config.toml'), 'fixture');
   await writeFile(codex, '#!/usr/bin/env node\nrequire("node:fs").writeFileSync(process.env.CAPTURE, JSON.stringify(process.argv.slice(2)))\n');
   await chmod(codex, 0o755);
-  for (const [kind, expected] of [['simple', ['--profile', 'terra']],
-    ['complex', ['--profile', 'sol']], ['uncertain', ['--profile', 'sol']]]) {
+  for (const kind of ['simple', 'complex', 'uncertain']) {
     const result = spawnSync(process.execPath, [entry.pathname, '--task', kind, '--', 'a prompt'], {
       env: { ...process.env, PATH: dir + ':' + process.env.PATH, CODEX_HOME: dir, CAPTURE: capture }, encoding: 'utf8',
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')), ['exec', ...expected, '--', 'a prompt']);
+    assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')), ['exec', '--profile', 'sol', '--', 'a prompt']);
   }
   const override = spawnSync(process.execPath, [entry.pathname, '--task', 'simple', '--model', 'user-model', '--', 'a prompt'], {
     env: { ...process.env, PATH: dir + ':' + process.env.PATH, CODEX_HOME: dir, CAPTURE: capture }, encoding: 'utf8',
   });
   assert.equal(override.status, 0, override.stderr);
   assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')), ['exec', '--model', 'user-model', '--', 'a prompt']);
-  await rm(join(dir, 'terra.config.toml'));
+  await rm(join(dir, 'sol.config.toml'));
   const missing = spawnSync(process.execPath, [entry.pathname, '--task', 'simple', '--', 'a prompt'], {
     env: { ...process.env, PATH: dir + ':' + process.env.PATH, CODEX_HOME: dir, CAPTURE: capture }, encoding: 'utf8',
   });
   assert.notEqual(missing.status, 0);
-  assert.match(missing.stderr, /terra.*profile/i);
+  assert.match(missing.stderr, /sol.*profile/i);
   assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')), ['exec', '--model', 'user-model', '--', 'a prompt']);
   const explicit = spawnSync(process.execPath, [entry.pathname, '--task', 'simple', '--model', 'user-model', '--', 'a prompt'], {
     env: { ...process.env, PATH: dir + ':' + process.env.PATH, CODEX_HOME: dir, CAPTURE: capture }, encoding: 'utf8',

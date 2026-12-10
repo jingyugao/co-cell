@@ -71,7 +71,7 @@ test('Cellbox mode protects existing API routes, accepts its HTTPS origin, and d
 });
 
 test('project overview requires operator authentication', async () => {
-  const manager = { listProjects: () => [], async listProjectsWithArchives() { return []; }, async listStored() { return []; } };
+  const manager = { listProjects: () => [], async listProjectOverviews() { return []; } };
   const app = createApp(manager as never, {} as AppConfig, [],
     { read: async () => ({ enabled: true, fetchedAt: '', sandboxes: [] }) },
     undefined, undefined, { token, publicUrl, projects: () => [] });

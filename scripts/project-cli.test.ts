@@ -22,14 +22,25 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     { id: 'second', name: 'duplicate', status: 'active', workingDirectory: '/other' },
     { id: 'third', name: 'duplicate', status: 'active', workingDirectory: '/other2' }];
   const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
+  let directoryAvailable = true;
   const server = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer test-token') { res.writeHead(401).end(); return; }
     res.setHeader('content-type', 'application/json');
     const url = new URL(req.url!, 'http://localhost');
-    if (url.pathname === '/api/projects') return res.end(JSON.stringify(projects));
+    if (url.pathname === '/api/projects') {
+      if (!directoryAvailable) return res.writeHead(503).end(JSON.stringify({ error: 'directory unavailable' }));
+      return res.end(JSON.stringify(projects));
+    }
     if (url.pathname === '/api/projects/overview') {
       const ids = url.searchParams.getAll('id');
-      return res.end(JSON.stringify(projects.filter(project => !ids.length || ids.includes(project.id)).map(project => ({ ...project, sessions: [] }))));
+      if (ids.includes('third')) { res.writeHead(503).end(JSON.stringify({ error: 'unavailable' })); return; }
+      return res.end(JSON.stringify(projects.filter(project => !ids.length || ids.includes(project.id)).map(({ id, name, status, runtimeType, workingDirectory }) => ({
+        id, name, status, runtimeType, workingDirectory, activity: 'not_observed', lastActivityAt: null,
+        coordinatorSessionId: null, generation: 0, latestProgress: null, needsAttention: false, attentionReasons: [],
+        sessionCount: 1, sessionCounts: { running: 0, idle: 0, unknown: 1 },
+        delivery: { queued: 0, submitting: 0, accepted: 0, unknown: 0 }, runtime: { status: 'unknown' },
+        ...(url.searchParams.get('includeSessions') === 'true' ? { sessions: [{ id: 'test-session', title: 'old-thread', status: 'unknown' }] } : {}),
+      }))));
     }
     if (req.method === 'POST' && url.pathname.startsWith(`/api/projects/${id}/`)) {
       let body = '';
@@ -50,7 +61,25 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
   // Execute via an absolute script path to exercise an arbitrary caller cwd.
   const runAt = (args: string[], cwd = workspace) => exec(process.execPath, [join(process.cwd(), 'scripts/cocell.ts'), 'project', ...args], { cwd, env, timeout: 10_000 });
   try {
-    assert.equal(JSON.parse((await run(['overview', id, 'second', '--json'])).stdout).length, 2);
+    const overviews = JSON.parse((await run(['overview', id, 'second', '--json'])).stdout);
+    assert.equal(overviews.length, 2);
+    assert.equal(overviews.some((project: { sessions?: unknown }) => 'sessions' in project), false);
+    directoryAvailable = false;
+    assert.deepEqual(JSON.parse((await run(['overview', id, 'second', '--json'])).stdout), overviews);
+    directoryAvailable = true;
+    const text = (await run(['overview', id])).stdout;
+    assert.match(text, /not_observed/);
+    assert.doesNotMatch(text, /"sessionCounts"|old-thread/);
+    assert.match((await run(['overview', id, '--include-sessions'])).stdout, /old-thread/);
+    const included = JSON.parse((await run(['overview', id, '--include-sessions', '--json'])).stdout);
+    assert.equal(included[0].sessions[0].title, 'old-thread');
+    await assert.rejects(run(['overview', id, 'third', 'missing', '--json']), (error: Error & { code?: number; stdout?: string; stderr?: string }) => {
+      assert.equal(error.code, 1);
+      assert.deepEqual(JSON.parse(error.stdout ?? '').map((project: { id: string }) => project.id), [id]);
+      assert.match(error.stderr ?? '', /third.*503/);
+      assert.match(error.stderr ?? '', /missing/);
+      return true;
+    });
     await assert.rejects(run(['status', 'duplicate']), /项目名称不唯一/);
     await assert.rejects(runAt(['status']), /没有可信的项目绑定/);
     await writeFile(join(config, 'identity.json'), JSON.stringify({ runtimeId, credential: 'a'.repeat(43), server: origin }), { mode: 0o600 });

@@ -5,16 +5,21 @@ import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { HttpError } from '../../util/errors.js';
+import { projectRuntimeType } from '../../util/project-sandbox.js';
+import type { Project } from '../../protocol/types.js';
+import type { SessionManager } from '../sessions/manager.js';
 import type { ProjectCoordinator } from './coordinator.js';
 
-type SandboxScope = { Bindings: { projectId: string }; Variables: { sessionId: string } };
+type SandboxScope = { Bindings: { projectId: string }; Variables: { sessionId: string; project: Project } };
+type OverviewReader = SessionManager['listProjectOverviews'];
 const sandboxPath = '/proxy/_cocell/project';
 const sessionId = z.string().uuid();
 const generation = z.number().int().positive();
 const caller = z.strictObject({ sessionId, generation });
 
-export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandbox = false) {
+export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandboxOverview?: OverviewReader) {
   const app = new Hono<SandboxScope>();
+  const sandbox = Boolean(sandboxOverview);
   const base = '/api/projects/:id';
   const projectId = (c: Context<SandboxScope>) => {
     const id = c.req.param('id')!;
@@ -24,25 +29,28 @@ export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandb
   const checkCaller = (c: Context<SandboxScope>, id: string) => {
     if (sandbox && id !== c.get('sessionId')) throw new HttpError(400, '请求中的 Session 与调用 Session 不一致');
   };
-  if (sandbox) {
+  if (sandboxOverview) {
     // The resource proxy supplies the project binding. The header selects a logical Session within it.
     app.use('/api/projects/*', async (c, next) => {
       if (c.req.header('origin')) throw new HttpError(403, '不允许跨站请求');
       const id = sessionId.safeParse(c.req.header('x-cocell-session-id'));
       if (!id.success) throw new HttpError(400, '缺少有效的调用 Session ID，请显式指定 --session');
-      await coordinator.requireSandboxSession(c.env.projectId, id.data);
+      const project = await coordinator.requireSandboxSession(c.env.projectId, id.data);
       c.set('sessionId', id.data);
+      c.set('project', project);
       c.header('Cache-Control', 'no-store');
       await next();
     });
     app.use('/api/projects/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }));
-    app.get('/api/projects', async c => {
-      const { id, name, status, runtimeType, workingDirectory } = await coordinator.overview(c.env.projectId);
-      return c.json([{ id, name, status, runtimeType, workingDirectory }]);
+    app.get('/api/projects', c => {
+      const project = c.get('project');
+      const { id, name, workingDirectory } = project;
+      const status = project.status ?? (project.archivedAt ? 'archived' : 'active');
+      return c.json([{ id, name, status, runtimeType: projectRuntimeType(project), workingDirectory }]);
     });
     app.get('/api/projects/overview', async c => {
       if (c.req.queries('id')?.some(id => id !== c.env.projectId)) throw new HttpError(403, 'Sandbox 只能访问所属项目');
-      return c.json([await coordinator.overview(c.env.projectId)]);
+      return c.json(await sandboxOverview([c.env.projectId], c.req.query('includeSessions') === 'true'));
     });
   } else {
     app.post(base + '/coordinator', async c => {
@@ -94,7 +102,7 @@ export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandb
   return app;
 }
 
-export function sandboxProjectHandler(coordinator: ProjectCoordinator) {
+export function sandboxProjectHandler(manager: Pick<SessionManager, 'projectCoordinator' | 'listProjectOverviews'>) {
   const app = new Hono<SandboxScope>();
   app.onError((error, c) => {
     if (error instanceof HttpError) return c.json({ error: error.message }, error.status as 400);
@@ -103,7 +111,7 @@ export function sandboxProjectHandler(coordinator: ProjectCoordinator) {
     console.error('Sandbox project request failed:', error.message);
     return c.json({ error: '服务器处理失败，请查看服务端日志' }, 500);
   });
-  app.route(sandboxPath, projectCoordinationRoutes(coordinator, true));
+  app.route(sandboxPath, projectCoordinationRoutes(manager.projectCoordinator, manager.listProjectOverviews.bind(manager)));
   return (projectId: string, request: IncomingMessage, response: ServerResponse) =>
     getRequestListener(raw => app.fetch(raw, { projectId }), { overrideGlobalObjects: false })(request, response);
 }

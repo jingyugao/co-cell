@@ -1,17 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { parseArgs } from 'node:util';
+import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { readProxyOrigin } from './api-resource-client.mjs';
+
+function printOverview(projects) {
+  const compact = (text) => {
+    const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
+    return line.length > 120 ? line.slice(0, 119) + '…' : line;
+  };
+  if (!projects.length) console.log('没有可显示的项目');
+  for (const project of projects) {
+    const { id, name, status, activity, runtimeType, runtime, sessionCount, sessionCounts, delivery, latestProgress } = project;
+    console.log(`${compact(name)} (${id})  ${status} · ${compact(activity)}  环境 ${runtimeType}/${runtime.status}`);
+    console.log(`  会话 ${sessionCount} · 运行 ${sessionCounts.running} / 空闲 ${sessionCounts.idle} / 未知 ${sessionCounts.unknown}  最近活动 ${project.lastActivityAt ?? '—'}`);
+    console.log(`  协调者 ${project.coordinatorSessionId ? `${project.coordinatorSessionId} (generation ${project.generation})` : '未绑定'}  投递 排队 ${delivery.queued} / 提交中 ${delivery.submitting} / 已接收 ${delivery.accepted} / 未知 ${delivery.unknown}`);
+    if (latestProgress) {
+      const request = latestProgress.requestId ? ` · ${latestProgress.requestId}` : '';
+      console.log(`  汇报 ${compact(latestProgress.summary)} · ${latestProgress.reportedAt}${request}`);
+      if (latestProgress.blockers.length) console.log(`  阻塞 ${compact(latestProgress.blockers.join(' / '))}`);
+    } else console.log('  暂无协调者汇报');
+    if (project.needsAttention) console.log(`  需关注 ${project.attentionReasons.join(', ')}`);
+    if (project.handoff) console.log(`  交接 ${project.handoff.handoffId} → ${project.handoff.targetSessionId}`);
+    for (const session of project.sessions ?? []) console.log(`  - ${session.id}  ${compact(session.title)}  ${session.status}`);
+  }
+}
 
 export async function projectCommand(args, context, { sandbox = false } = {}) {
   const { values, positionals: [action, ...selectors] } = parseArgs({ args, allowPositionals: true,
-    options: { server: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    options: { server: { type: 'string' }, json: { type: 'boolean' }, 'include-sessions': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       session: { type: 'string' }, message: { type: 'string' }, 'request-id': { type: 'string' }, 'message-id': { type: 'string' },
       generation: { type: 'string' }, summary: { type: 'string' }, activity: { type: 'string' }, blocker: { type: 'string', multiple: true },
       target: { type: 'string' }, document: { type: 'string' }, 'handoff-id': { type: 'string' } } });
   const usage = sandbox
     ? 'co-cell project list|overview|current|status|send|result|report|join|handoff|complete|resume [PROJECT] --session SESSION [--json]\nPROJECT defaults to the Box project. Use your own CoCell Session ID.\nsend: --message TEXT [--request-id UUID] [--message-id UUID]\nresult: --request-id UUID\nreport: --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\nhandoff: --generation N --target SESSION --document PATH\ncomplete: --generation N --handoff-id UUID\nresume: --generation N'
     : 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
-  if (values.help || !action) { console.log(usage); return; }
+  if (values.help || !action) { console.log(usage + '\noverview/current/status: --include-sessions'); return; }
   const single = ['current', 'status', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
   if (!['list', 'overview', ...single].includes(action) || action === 'list' && selectors.length ||
     single.includes(action) && selectors.length > 1) throw new Error(usage);
@@ -26,9 +48,13 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
   };
   const sandboxSession = sandbox ? caller() : undefined;
   const request = (path, body) => transport(path, body, sandboxSession);
-  const projects = await request('/api/projects');
+  const listProjects = () => request('/api/projects');
+  const projects = action === 'overview' && !sandbox
+    ? (selectors.length ? await listProjects().catch(() => undefined) : [])
+    : await listProjects();
   if (sandbox) caller(projects[0]?.id);
   const select = (input) => {
+    if (!projects) return input; // Explicit IDs can still be queried when the project directory is unavailable.
     const byId = projects.find(project => project.id === input);
     if (byId) return byId.id;
     const matches = projects.filter(project => project.name === input);
@@ -56,11 +82,43 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
     else if (action === 'complete') output = await request(base + '/handoff/complete', { sessionId: caller(id), generation: version(), handoffId: required(values['handoff-id'], '--handoff-id') });
     else output = await request(base + '/coordinator/resume', sandbox ? { generation: version() } : {});
   } else {
-    const ids = [...new Set(selectors.map(select))];
-    const query = new URLSearchParams();
-    ids.forEach(id => query.append('id', id));
-    const result = await request('/api/projects/overview' + (ids.length ? `?${query}` : ''));
-    output = action === 'current' || action === 'status' ? result[0] : result;
+    const read = (ids) => {
+      const query = new URLSearchParams();
+      ids.forEach(id => query.append('id', id));
+      if (values['include-sessions']) query.set('includeSessions', 'true');
+      return request('/api/projects/overview' + (query.size ? `?${query}` : ''));
+    };
+    const failed = (selector, error) => {
+      console.error(`${selector}: ${error.message}`);
+      process.exitCode = 1;
+    };
+    const ids = new Set();
+    for (const selector of selectors) {
+      try { ids.add(select(selector)); }
+      catch (error) {
+        if (selectors.length === 1) throw error;
+        failed(selector, error);
+      }
+    }
+    let rows = [];
+    if (ids.size || !selectors.length) {
+      try { rows = await read([...ids]); }
+      catch (error) {
+        if (sandbox || action !== 'overview' || ids.size === 1) throw error;
+        // Recover good rows after a bulk failure while limiting concurrent requests.
+        const fallback = ids.size ? [...ids] : (await listProjects()).map(project => project.id);
+        if (!fallback.length) throw error;
+        for (let i = 0; i < fallback.length; i += 8) {
+          const results = await Promise.all(fallback.slice(i, i + 8).map(async (id) => {
+            try { return await read([id]); }
+            catch (error) { failed(id, error); return []; }
+          }));
+          rows.push(...results.flat());
+        }
+      }
+    }
+    if (!values.json) { printOverview(rows); return; }
+    output = action === 'overview' ? rows : rows[0];
   }
   console.log(JSON.stringify(output, null, values.json ? 0 : 2));
 }

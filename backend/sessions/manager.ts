@@ -25,6 +25,8 @@ import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
 import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
+import { projectOverview } from '../projects/overview.js';
+import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import { runTurn } from '../execution/runner.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
@@ -1036,12 +1038,15 @@ export class SessionManager {
   }
 
   async listStored(): Promise<SessionSummary[]> {
-    const sessions = (await this.state.listSessions()).map(session => this.externalSession(session) ? sessionMetadata(session) : session);
-    return sessions.map(stored => this.active.has(stored.id) && !this.isNativeSession(stored)
-      ? this.get(stored.id) : stored)
+    return (await this.state.listSessions()).map(session => this.storedSessionView(session))
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
       .map(({ turns, ...session }) => this.externalSession({ ...session, turns }) ? session
         : { ...session, turnCount: turns.length });
+  }
+
+  private storedSessionView(session: Session): Session {
+    if (this.active.has(session.id) && !this.isNativeSession(session)) return this.get(session.id);
+    return this.externalSession(session) ? sessionMetadata(session) : session;
   }
 
   async readActivities(ids: string[], signal: AbortSignal): Promise<SessionActivityEntry[]> {
@@ -1755,6 +1760,49 @@ export class SessionManager {
 
   observeRegisteredProject(id: string) { return this.projects.refreshOne(id, true); }
 
+  async listProjectOverviews(ids: string[], includeSessions = false): Promise<ProjectOverview[]> {
+    const selected = new Set(ids);
+    const stored = ids.length === 1 ? [await this.state.getProject(ids[0])] : await this.state.listProjects();
+    const projects = stored.filter((project): project is Project => Boolean(project && !project.removedAt
+      && (!selected.size || selected.has(project.id)))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (selected.size && selected.size !== projects.length) throw new HttpError(404, '一个或多个项目不存在');
+    if (!projects.length) return [];
+
+    const boxes = projects.flatMap(project => project.sandbox ? [project.sandbox] : []);
+    const runtimeIds = [...new Set(projects.flatMap(p => p.workspaceId && p.runtimeId ? [p.runtimeId] : []))];
+    const [sessions, observations, hosts] = await Promise.all([
+      projects.length === 1 ? this.state.listProjectSessions(projects[0].id) : this.state.listSessions(),
+      boxes.length === 1 && !this.sandbox?.querySandboxes
+        ? querySandbox(this.sandbox, boxes[0], true).then(box => new Map([[box.id, box]]))
+        : this.observeProjectSandboxes(boxes),
+      runtimeIds.length && this.registeredHost ? this.registeredHost.store.list(runtimeIds).catch(() => []) : [],
+    ]);
+    const byProject = new Map(projects.map(project => [project.id, [] as Session[]]));
+    for (const session of sessions) {
+      const group = session.projectId && byProject.get(session.projectId);
+      if (group) group.push(this.storedSessionView(session));
+    }
+    const byHost = new Map(hosts.map(host => [host.id, host]));
+    return projects.map(project => {
+      const sessions = byProject.get(project.id)!;
+      if (includeSessions) sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const box = project.sandbox && observations.get(project.sandbox.id);
+      return projectOverview(project, sessions, {
+        includeSessions, box: box?.status === 'unknown' ? undefined : box,
+        host: project.runtimeId ? byHost.get(project.runtimeId) : undefined,
+      });
+    });
+  }
+
+  private async observeProjectSandboxes(sandboxes: NonNullable<Project['sandbox']>[]) {
+    if (!sandboxes.length || !this.sandbox?.querySandboxes) return new Map<string, NonNullable<Project['sandbox']>>();
+    try {
+      return new Map((await this.sandbox.querySandboxes(sandboxes)).map(sandbox => [sandbox.id, sandbox]));
+    } catch {
+      return new Map<string, NonNullable<Project['sandbox']>>();
+    }
+  }
+
   async listProjectsWithArchives(): Promise<ProjectSummary[]> {
     const summaries = (await this.state.listProjects()).filter(project => !project.removedAt)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(project => this.projectSummary(project));
@@ -1765,17 +1813,9 @@ export class SessionManager {
       catch (error) { backupPolicyError = error instanceof Error ? error.message : 'Cellbox 备份策略暂不可用'; }
     }
     const sandboxes = summaries.flatMap(project => project.sandbox ? [project.sandbox] : []);
-    if (sandboxes.length) {
-      let observations: Map<string, NonNullable<Project['sandbox']>>;
-      try {
-        if (!this.sandbox?.querySandboxes) throw new Error('Sandbox batch query unavailable');
-        observations = new Map((await this.sandbox.querySandboxes(sandboxes)).map(sandbox => [sandbox.id, sandbox]));
-      } catch {
-        observations = new Map();
-      }
-      for (const project of summaries) if (project.sandbox)
-        project.sandbox = observations.get(project.sandbox.id) ?? { ...project.sandbox, status: 'unknown' };
-    }
+    const observations = await this.observeProjectSandboxes(sandboxes);
+    for (const project of summaries) if (project.sandbox)
+      project.sandbox = observations.get(project.sandbox.id) ?? { ...project.sandbox, status: 'unknown' };
     return summaries.map(project => project.workspaceId ? project : ({ ...project, ...(backupPolicy ? { backupPolicy } : {}),
       ...(backupPolicyError ? { backupPolicyError } : {}) }));
   }

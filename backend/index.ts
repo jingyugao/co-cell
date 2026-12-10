@@ -340,7 +340,7 @@ const nativeRelay = createNativeRelay({ publicUrl, token: process.env.COCELL_ACC
 closeNativeSandboxConnections = nativeRelay.closeSandbox;
 const resourceProxy = createResourceProxy(apiResources,
   createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE),
-  sandboxProjectHandler(manager.projectCoordinator));
+  sandboxProjectHandler(manager));
 const server = createServer((request, response) => {
   void (async () => {
     if (previewProxy && await previewProxy.handle(request, response)) return;

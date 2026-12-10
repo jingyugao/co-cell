@@ -2,36 +2,71 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
-import type { AppConfig, Project, ProjectSummary } from '../../protocol/types.js';
+import type { AppConfig, Project, ProjectSummary, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { createApp } from '../app.js';
+import type { SandboxRuntime } from '../execution/container-runtime.js';
+import { SessionManager } from '../sessions/manager.js';
+import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { installProjectsRoutes } from './routes.js';
 import type { ProjectInput } from './service.js';
 
-test('project overview selects multiple projects and exposes only session summaries', async () => {
+test('project overview separates business and runtime status and opts into legacy session summaries', async () => {
+  const store = new MemoryWebStateStore();
+  const at = '2026-12-10T01:00:00.000Z';
+  const observedAt = '2026-12-10T02:00:00.000Z';
+  const defaults = { executionMode: 'local', workingDirectory: '/workspace' } as Settings;
+  const base = { executionMode: 'local', workingDirectory: '/workspace', requirementUrl: null,
+    createdAt: at, updatedAt: at } as const;
+  const box = { id: 'box', status: 'unknown', template: 'base', workingDirectory: '/workspace' } as const;
+  await store.saveProject({ ...base, id: 'p1', name: 'one', executionMode: 'sandbox', sandbox: box });
+  await store.saveProject({ ...base, id: 'p2', name: 'two' });
+  await store.saveProject({ ...base, id: 'p3', name: 'empty' });
+  const session = { startedAt: at, createdAt: at, updatedAt: at, archivedAt: null, turns: [] };
+  await store.saveSession({ ...session, id: 's1', projectId: 'p1', title: 'session', agentKind: 'claude-code',
+    threadId: 'thread', status: 'idle', settings: { ...defaults, executionMode: 'sandbox' } });
+  await store.saveSession({ ...session, id: 's2', projectId: 'p2', title: 'worker', threadId: null, status: 'running', settings: defaults });
+  await store.saveSession({ ...session, id: 's3', projectId: 'p2', title: 'done', threadId: null, status: 'completed', settings: defaults });
+  let boxPhase = 'failed';
+  const runtime = { async querySandboxes(boxes) {
+    return boxes.map(value => ({ ...value, phase: boxPhase, status: boxPhase === 'failed' ? 'unavailable' : 'ready', observedAt }));
+  } } satisfies Partial<SandboxRuntime>;
+  const manager = new SessionManager('/unused', defaults, store, runtime as SandboxRuntime);
   const app = new Hono();
   app.onError((error, c) => c.json({ error: error.message }, error instanceof HttpError ? error.status as 400 : 400));
-  const manager = {
-    async listProjectsWithArchives() { return [
-      { id: 'p1', name: 'one', status: 'active', workingDirectory: '/one', runtimeType: 'wsl' },
-      { id: 'p2', name: 'two', status: 'completed', workingDirectory: '/two', runtimeType: 'cellbox' },
-    ]; },
-    async listStored() { return [
-      { id: 's1', projectId: 'p1', title: 'session', status: 'idle', archivedAt: null, agentKind: 'claude-code', settings: { secret: 'private' } },
-      { id: 's2', projectId: 'p2', title: 'worker', status: 'running', archivedAt: null },
-    ]; },
-  };
-  installProjectsRoutes(app, manager as unknown as Parameters<typeof installProjectsRoutes>[1]);
+  installProjectsRoutes(app, manager);
   const response = await app.request('/api/projects/overview?id=p1&id=p2');
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), [
-    { id: 'p1', name: 'one', status: 'active', workingDirectory: '/one', runtimeType: 'wsl', sessions: [
-      { id: 's1', title: 'session', status: 'idle', archivedAt: null, agentKind: 'claude-code' },
-    ] },
-    { id: 'p2', name: 'two', status: 'completed', workingDirectory: '/two', runtimeType: 'cellbox', sessions: [
-      { id: 's2', title: 'worker', status: 'running', archivedAt: null, agentKind: 'codex' },
-    ] },
+  const [first, second] = await response.json();
+  assert.equal('sessions' in first, false);
+  assert.equal('sessions' in second, false);
+  assert.equal(first.sessionCount, 1);
+  assert.deepEqual(first.sessionCounts, { running: 0, idle: 0, unknown: 1 });
+  assert.equal(first.activity, 'not_observed');
+  assert.equal(first.lastActivityAt, at);
+  assert.equal(first.latestProgress, null);
+  assert.equal(first.coordinatorSessionId, null);
+  assert.equal(first.generation, 0);
+  assert.deepEqual(first.runtime, { status: 'failed', sandboxId: 'box', phase: 'failed', observedAt });
+  assert.equal(first.needsAttention, true);
+  assert.deepEqual(first.attentionReasons, ['box_failed']);
+  assert.equal(second.activity, 'running');
+  assert.deepEqual(second.sessionCounts, { running: 1, idle: 1, unknown: 0 });
+  assert.equal(second.needsAttention, false);
+  boxPhase = 'running';
+  const [online] = await (await app.request('/api/projects/overview?id=p1&includeSessions=false')).json();
+  assert.equal(online.runtime.status, 'ready');
+  assert.equal(online.lastActivityAt, at);
+  assert.equal(online.activity, 'not_observed');
+  assert.equal(online.needsAttention, false);
+  assert.equal('sessions' in online, false);
+  const [included] = await (await app.request('/api/projects/overview?id=p1&includeSessions=true')).json();
+  assert.deepEqual(included.sessions, [
+    { id: 's1', title: 'session', status: 'unknown', archivedAt: null, agentKind: 'claude-code' },
   ]);
+  const [empty] = await (await app.request('/api/projects/overview?id=p3')).json();
+  assert.equal(empty.lastActivityAt, null);
+  assert.equal(empty.activity, 'not_observed');
   assert.equal((await app.request('/api/projects/overview?id=missing')).status, 404);
   assert.equal((await app.request('/api/projects/overview?' + Array(101).fill('id=p1').join('&'))).status, 400);
 });

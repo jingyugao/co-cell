@@ -98,7 +98,7 @@ test('Sandbox CLI coordinates through the shared Box without changing the old ch
     assert.equal(address, '127.0.0.1');
     if (denyPeer) throw new HttpError(403, 'unrecognized Box');
     return box.id;
-  }, sandboxProjectHandler(manager.projectCoordinator)));
+  }, sandboxProjectHandler(manager)));
   await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise<void>((resolve, reject) => proxy.close(error => error ? reject(error) : resolve())));
   const address = proxy.address();
@@ -130,7 +130,12 @@ syncBuiltinESMExports();`);
   assert.equal((await fetch(`${base}/${otherProjectId}/join`, { method: 'POST', headers, body: JSON.stringify({ sessionId: worker }) })).status, 403);
   assert.equal((await fetch(`${base}/${projectId}/coordinator`, { method: 'POST', headers, body: JSON.stringify({ sessionId: worker }) })).status, 404);
   assert.equal((await fetch(`${base}/${projectId}/join`, { method: 'POST', headers, body: JSON.stringify({ sessionId: next }) })).status, 400);
-  assert.equal((await as(worker, 'current')).coordinatorSessionId, old);
+  const current = await as(worker, 'current');
+  assert.equal(current.coordinatorSessionId, old);
+  assert.equal(current.sessionCount, 3);
+  assert.equal(current.activity, 'running');
+  assert.equal(current.latestProgress, null);
+  assert.equal('sessions' in current, false);
   await assert.rejects(cli(['current'], { COCELL_PROJECT_ID: otherProjectId, COCELL_SESSION_ID: worker }), /调用 Session 不属于目标项目/);
   const joined = await as(worker, 'join');
   assert.equal(joined.sessionId, worker);
@@ -174,7 +179,7 @@ syncBuiltinESMExports();`);
     '--activity', 'working', '--request-id', queued.requestId);
   assert.equal(resumedReport.sessionId, next);
   assert.deepEqual((await as(worker, 'result', '--request-id', queued.requestId)).reports, [resumedReport]);
-  const status = await as(next, 'status');
+  const status = await as(next, 'status', '--include-sessions');
   assert.equal(status.coordinatorSessionId, next);
   assert.deepEqual(status.latestProgress, resumedReport);
   assert.equal(status.sessions.find((session: Session) => session.id === worker).status, 'running');
@@ -200,9 +205,8 @@ test('project coordinator persists delivery, progress, handoff queue and unknown
   });
   const app = new Hono();
   app.onError((error, c) => c.json({ error: error.message }, (error instanceof HttpError ? error.status : 400) as 400));
-  installProjectsRoutes(app, { projectCoordinator: service,
-    async listProjectsWithArchives() { const project = await store.getProject(id); return project ? [project] : []; },
-    async listStored() { return store.listSessions(); } } as never);
+  const manager = new SessionManager('/unused', { executionMode: 'sandbox' } as Settings, store);
+  installProjectsRoutes(app, { projectCoordinator: service, listProjectOverviews: manager.listProjectOverviews.bind(manager) } as never);
   const post = (path: string, body: object) => app.request(`/api/projects/${id}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   assert.equal((await post('/coordinator', { sessionId: worker })).status, 400);
   assert.equal((await post('/coordinator', { sessionId: old })).status, 200);
@@ -211,6 +215,13 @@ test('project coordinator persists delivery, progress, handoff queue and unknown
   assert.equal((await post('/join', { sessionId: worker })).status, 200);
   assert.equal((await post('/join', { sessionId: worker })).status, 200);
   assert.equal((await service.current(id)).participants.length, 1);
+  for (const activity of ['blocked', 'waiting_user', 'completed']) {
+    const report = await post('/report', { sessionId: old, generation: 1, summary: activity, activity, blockers: [] });
+    assert.equal(report.status, 200);
+    const [view] = await (await app.request(`/api/projects/overview?id=${id}`)).json();
+    assert.equal(view.activity, activity);
+    assert.equal(view.needsAttention, activity !== 'completed');
+  }
   const requestId = randomUUID(), messageId = randomUUID();
   const message = { requestId, messageId, message: 'start task' };
   assert.equal((await post('/messages', message)).status, 202);
@@ -220,8 +231,12 @@ test('project coordinator persists delivery, progress, handoff queue and unknown
   assert.equal((await post('/report', { sessionId: old, generation: 1, summary: 'progress', activity: 'working', blockers: ['waiting'], requestId })).status, 200);
   const result = await (await app.request(`/api/projects/${id}/messages/${requestId}`)).json() as { reports: unknown[] };
   assert.equal(result.reports.length, 1);
-  const overview = await (await app.request(`/api/projects/overview?id=${id}`)).json() as Array<{ latestProgress: { summary: string } }>;
-  assert.equal(overview[0].latestProgress.summary, 'progress');
+  const [overview] = await (await app.request(`/api/projects/overview?id=${id}`)).json();
+  assert.deepEqual(overview.latestProgress, result.reports[0]);
+  assert.equal(overview.activity, 'working');
+  assert.equal(overview.lastActivityAt, overview.latestProgress.reportedAt);
+  assert.deepEqual(overview.delivery, { queued: 0, submitting: 0, accepted: 1, unknown: 0 });
+  assert.deepEqual(overview.attentionReasons, ['reported_blocker']);
   const handoff = await service.handoff(id, next, 'handoff.md');
   const queued = randomUUID();
   await service.send(id, 'queued work', queued, queued);
@@ -253,6 +268,11 @@ test('project coordinator persists delivery, progress, handoff queue and unknown
   assert.equal(saved?.coordinator?.coordinatorSessionId, next);
   assert.equal(saved?.coordinator?.generation, 2);
   assert.equal(saved?.coordinator?.latestProgress?.summary, 'progress');
+
+  const [withUnknownDelivery] = await manager.listProjectOverviews([id]);
+  assert.equal(withUnknownDelivery.delivery.unknown, 1);
+  assert.equal(withUnknownDelivery.delivery.submitting, 1);
+  assert.ok(withUnknownDelivery.attentionReasons.includes('delivery_unknown'));
 });
 
 test('an unknown takeover blocks queued work on subsequent resume', async () => {
@@ -286,6 +306,12 @@ test('wake failure keeps a message queued and inactive projects are not resumed'
   await service.send(id, 'queued', messageId, messageId);
   await until(async () => wakes > 0 && (await service.result(id, messageId)).messages[0]?.status === 'queued');
   assert.equal(submits, 0);
+  const manager = new SessionManager('/unused', { executionMode: 'sandbox' } as Settings, store);
+  const [overview] = await manager.listProjectOverviews([id]);
+  assert.equal(overview.activity, 'queued');
+  assert.equal(overview.needsAttention, true);
+  assert.deepEqual(overview.attentionReasons, ['queued_delivery_error']);
+  assert.deepEqual(overview.delivery, { queued: 1, submitting: 0, accepted: 0, unknown: 0 });
   await store.mutateProject(id, project => { project.status = 'completed'; });
   await assert.rejects(service.resume(id), /活动状态/);
   assert.equal(wakes, 1);

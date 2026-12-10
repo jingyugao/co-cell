@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { Project, Session } from '../../protocol/types.js';
+import type { Project } from '../../protocol/types.js';
 import type { CoordinatorActor, CoordinatorProgress, ProjectCoordinatorState, ProjectMessage } from '../../protocol/project-coordinator.js';
 import { HttpError } from '../../util/errors.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
-import { projectOverview } from './overview.js';
 
 /** All claims and state transitions use the project row lock. Remote turns run outside it. */
 export class ProjectCoordinator {
@@ -18,27 +17,24 @@ export class ProjectCoordinator {
       fn(project.coordinator, project);
     });
   }
-  private async session(projectId: string, sessionId: string, coordinator = false): Promise<Session> {
+  private async session(projectId: string, sessionId: string, coordinator = false) {
     const session = await this.state.getSession(sessionId);
     if (!session || session.projectId !== projectId || session.archivedAt) throw new HttpError(400, '目标必须是同项目已有的活动 Session');
     const project = await this.state.getProject(projectId);
     if (!project || (session.settings.executionMode !== 'sandbox' && !project.workspaceId)) throw new HttpError(400, '目标 Session 不可执行');
     if (coordinator && session.agentKind !== 'claude-code') throw new HttpError(400, '一期协调者必须是 Claude Session');
-    return session;
+    return { session, project };
   }
   async current(id: string) {
     const project = await this.state.getProject(id);
     if (!project || project.removedAt) throw new HttpError(404, '项目不存在');
     return project.coordinator ?? this.empty();
   }
-  async overview(id: string) {
-    const project = await this.state.getProject(id);
-    if (!project || project.removedAt) throw new HttpError(404, '项目不存在');
-    return projectOverview(project, await this.state.listProjectSessions(id));
-  }
   async requireSandboxSession(id: string, sessionId: string) {
-    const session = await this.session(id, sessionId);
+    const { session, project } = await this.session(id, sessionId);
     if (session.settings.executionMode !== 'sandbox') throw new HttpError(400, '调用 Session 必须在项目 Sandbox 中执行');
+    if (project.removedAt) throw new HttpError(404, '项目不存在');
+    return project;
   }
   async assign(id: string, sessionId: string) {
     await this.session(id, sessionId, true);
@@ -162,7 +158,7 @@ export class ProjectCoordinator {
         return this.current(id);
       }
       try {
-        const context = `CoCell 项目 ${id}，当前协调者 Session ${selected.sessionId}，代际 ${selected.generation}，requestId ${selected.requestId}。在 Sandbox 中用 co-cell project <命令> ${id} --session ${selected.sessionId}，协调操作带 --generation ${selected.generation}，汇报时带上对应的 --request-id。需要已有 worker 加入时，在给它的 Join prompt 中提供它自己的 CoCell Session ID，沿用原会话。\n\n`;
+        const context = `CoCell 项目 ${id}，当前协调者 Session ${selected.sessionId}，代际 ${selected.generation}，requestId ${selected.requestId}。在 Sandbox 中用 co-cell project <命令> ${id} --session ${selected.sessionId}，协调操作带 --generation ${selected.generation}。完成、阻塞、等待用户或达成关键里程碑时，用 project report 简短汇报并带上对应的 --request-id，activity 分别填写 completed、blocked、waiting_user 或 milestone。状态和内容无变化时沿用上次汇报。需要已有 worker 加入时，在给它的 Join prompt 中提供它自己的 CoCell Session ID，沿用原会话。\n\n`;
         // Preserve the full original message if adding instructions would exceed the ACP input limit.
         const prompt = project.executionMode === 'sandbox' && context.length + selected.message.length <= 200_000
           ? context + selected.message : selected.message;

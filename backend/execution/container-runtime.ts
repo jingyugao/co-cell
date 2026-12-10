@@ -877,8 +877,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
 
   private sandboxObservation(sandbox: SandboxState, info?: SandboxInfo): SandboxState {
     if (!info) return { ...sandbox, status: 'unavailable' };
-    if (sandbox.creation) return { ...sandbox, status: 'starting' };
     const phase = info.metadata?.phase;
+    if (sandbox.creation) return { ...sandbox, status: 'starting', ...(phase === 'failed' ? { phase, observedAt: new Date().toISOString() } : {}) };
     // Disk capture holds a provider operation on a suspended box. That fence
     // prevents execution but does not change its paused runtime state.
     const status = info.state === 'running' ? 'ready' : info.state === 'paused' || phase === 'suspended' ? 'paused'

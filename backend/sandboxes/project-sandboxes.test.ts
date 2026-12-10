@@ -248,6 +248,10 @@ test('live Sandbox queries ignore reference status without preparing, connecting
     assert.equal((await runtime.querySandbox(source)).status, 'paused');
     provider.getInfo = async id => ({ ...await original(id), state: 'unknown', metadata: { phase: 'suspended', operationId: 'disk-capture' } });
     assert.equal((await runtime.querySandbox(source)).status, 'paused', 'background disk capture keeps the suspended runtime paused');
+    provider.getInfo = async id => ({ ...await original(id), state: 'unknown', metadata: { phase: 'failed' } });
+    const failedCreation = await runtime.querySandbox({ ...source, creation: { metadata: {} } });
+    assert.equal(failedCreation.phase, 'failed');
+    assert.ok(failedCreation.observedAt);
     provider.getInfo = async () => { throw new CellboxError('NOT_FOUND', 'gone'); };
     assert.equal((await runtime.querySandbox(source)).status, 'unavailable');
     provider.getInfo = async () => { throw new CellboxError('TRANSPORT', 'unreachable'); };

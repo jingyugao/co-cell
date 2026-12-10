@@ -11,7 +11,7 @@ import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type 
 import { CLAUDE_HOST_PORT, sandboxClaudeDefault, type ClaudeBoxClient } from '../execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
 import type { AgentKind } from '../../protocol/types.js';
-import type { SandboxRuntime, ServiceProxyAccess } from '../execution/container-runtime.js';
+import { mapAppServerTurn, type SandboxRuntime, type ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
 import { canAutoResumeProject, isCellboxProject, projectRuntimeType } from '../../util/project-sandbox.js';
@@ -1877,15 +1877,26 @@ export class SessionManager {
             const value = await abortable(this.claude.activity(session.sandbox!.id, session.id, deadline), deadline);
             activity.set(session.id, value);
           } else if (session.agentKind !== 'claude-code' && this.sandbox?.nativeRequest) {
+            const page = await abortable(this.sandbox.nativeRequest(session, 'thread/turns/list',
+              { threadId: session.threadId, itemsView: 'notLoaded', sortDirection: 'desc', limit: 1 }, undefined, deadline), deadline)
+              .catch(() => undefined);
+            const rawTurn = page?.data?.[0];
+            if (typeof rawTurn?.id === 'string' && ['inProgress', 'completed', 'failed', 'interrupted'].includes(rawTurn.status)) {
+              const turn = mapAppServerTurn(rawTurn);
+              activity.set(session.id, { threadId: session.threadId, turnId: turn.id, status: turn.status,
+                activityAt: turn.completedAt ?? (rawTurn.startedAt != null ? turn.startedAt : undefined) });
+              continue;
+            }
             const result = await abortable(this.sandbox.nativeRequest(session, 'thread/read',
               { threadId: session.threadId, includeTurns: false }, undefined, deadline), deadline);
             const thread = result?.thread;
             const status = thread?.status?.type;
-            if (thread?.id === session.threadId && (status === 'active' || status === 'idle')) {
+            if (thread?.id === session.threadId && (status === 'active' || status === 'idle' || status === 'notLoaded')) {
               const stored = currentForegroundTurn(session.turns);
               const storedStatus = stored?.status ?? session.status;
-              activity.set(session.id, { threadId: thread.id, status: status === 'active' ? 'running'
-                : storedStatus !== 'running' && storedStatus !== 'unknown' ? storedStatus : 'idle' });
+              const current = status === 'active' ? 'running' : storedStatus === 'running' || storedStatus === 'unknown' ? 'idle' : storedStatus;
+              activity.set(session.id, { threadId: thread.id, status: current,
+                turnId: stored?.status === current ? stored.nativeTurnId ?? stored.id : undefined });
             }
           }
         } catch { /* Fall back to the persisted Turn or Session state. */ }

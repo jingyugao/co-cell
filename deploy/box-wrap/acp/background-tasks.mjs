@@ -5,7 +5,7 @@ import { open, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { createClaudeCompletionReader, createClaudeTaskHistoryReader } from './native-history.mjs';
+import { claudeTaskStatus, createClaudeCompletionReader, createClaudeTaskHistoryReader, terminalClaudeTaskStatus } from './native-history.mjs';
 import { observeClaudeWriters } from './native-writer.mjs';
 
 const exec = promisify(execFile);
@@ -14,14 +14,11 @@ const taskLimit = 40;
 const idPattern = /^[a-z0-9][a-z0-9_-]{0,95}$/i;
 const nativeIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const active = status => status === 'running' || status === 'waiting';
-const terminal = status => ['completed', 'failed', 'stopped', 'cancelled'].includes(status);
-const statuses = new Map([
-  ['working', 'running'], ['running', 'running'], ['blocked', 'waiting'],
-  ['waiting', 'waiting'],
-  ['completed', 'completed'], ['done', 'completed'], ['failed', 'failed'], ['error', 'failed'],
-  ['stopped', 'stopped'], ['killed', 'stopped'], ['cancelled', 'cancelled'], ['canceled', 'cancelled'],
-]);
-const statusOf = value => statuses.get(value?.toLowerCase());
+const terminal = terminalClaudeTaskStatus;
+const statusOf = value => {
+  const status = claudeTaskStatus(value);
+  return status === 'killed' ? 'stopped' : status;
+};
 const text = value => typeof value === 'string' ? value.trim().slice(0, 512) || undefined : undefined;
 const date = value => {
   const ms = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
@@ -86,8 +83,10 @@ async function shellExitStatus({ file, stat, path }) {
   const end = Number(stat.size);
   const start = Math.max(0, end - 256);
   const tail = (await readBytes(file, end - start, start)).toString('utf8');
-  // Claude writes the exit code as a separate final line in shell task output.
-  const code = /(?:\r?\n)\[exited with code (-?\d+)\]\s*$/.exec(start ? tail : '\n' + tail)?.[1];
+  // Claude appends a final shell status line, including on an abrupt stop.
+  const lines = start ? tail : '\n' + tail;
+  if (/\r?\n\[killed\]\s*$/.test(lines)) return 'stopped';
+  const code = /\r?\n\[exited with code (-?\d+)\]\s*$/.exec(lines)?.[1];
   if (code !== undefined) return Number(code) === 0 ? 'completed' : 'failed';
 }
 
@@ -187,6 +186,17 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
       (b.lastActivityAt ?? b.startedAt ?? '').localeCompare(a.lastActivityAt ?? a.startedAt ?? '');
   }
 
+  async function shellStatus(task) {
+    const output = await openOutput(taskFiles(configDirectory, workspace, task));
+    if (!output) return;
+    try {
+      const modified = output.stat.mtime.toISOString();
+      const status = Date.parse(modified) >= Date.parse(task.startedAt ?? modified)
+        ? await shellExitStatus(output).catch(() => undefined) : undefined;
+      return { status, modified };
+    } finally { await output.file.close(); }
+  }
+
   async function inspect(state) {
     if (!nativeIdPattern.test(state?.threadId ?? '') || !state.cwd) return { status: 'available', entries: new Map() };
     const history = readHistory(state.cwd, state.threadId).catch(error =>
@@ -209,7 +219,7 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
       const reported = statusOf(item.status);
       const activity = date(item.lastActivityAt);
       let status = previous?.status ?? 'unknown';
-      if (terminal(reported) && (status === 'unknown' || (activity ?? '') >= (previous?.lastActivityAt ?? ''))) status = reported;
+      if (terminal(reported)) status = reported;
       if (!entry && !terminal(reported) && item.startedAt) {
         writer ??= await observeClaudeWriters(configDirectory, item.sessionId).catch(() => false);
         if (writer) status = reported === 'waiting' ? 'waiting' : 'running';
@@ -225,6 +235,19 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
   }
 
   return {
+    async hasUnfinishedNativeTasks(state, workerStartedAt) {
+      if (!nativeIdPattern.test(state.threadId ?? '') || !state.cwd) return false;
+      const tasks = await readHistory(state.cwd, state.threadId).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      for (const task of tasks) {
+        // Resuming a conversation does not make its older tasks children of this worker.
+        if (!(Date.parse(task.startedAt) >= workerStartedAt) || terminal(task.status)) continue;
+        if (!(await shellStatus(task))?.status) return true;
+      }
+      return false;
+    },
     async list(state) {
       const { entries, ...result } = await inspect(state);
       const newest = [...entries.values()].sort((a, b) => order(a.task, b.task)).slice(0, taskLimit);
@@ -238,14 +261,10 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
             lastActivityAt: [task.lastActivityAt, endedAt].filter(Boolean).sort().at(-1) };
         }
         if (!native) return task;
-        const output = await openOutput(taskFiles(configDirectory, workspace, native));
+        const output = await shellStatus(native);
         if (!output) return task;
-        try {
-          const modified = output.stat.mtime.toISOString();
-          const status = modified >= (task.startedAt ?? '') && await shellExitStatus(output).catch(() => undefined);
-          return { ...task, ...(status ? { status, action: undefined } : {}),
-            lastActivityAt: [task.lastActivityAt, modified].filter(Boolean).sort().at(-1) };
-        } finally { await output.file.close(); }
+        return { ...task, ...(output.status ? { status: output.status, action: undefined } : {}),
+          lastActivityAt: [task.lastActivityAt, output.modified].filter(Boolean).sort().at(-1) };
       }));
       tasks.sort(order);
       return { ...result, tasks };

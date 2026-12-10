@@ -185,9 +185,10 @@ test('default overview follows bound workers and pending request IDs across a ha
     async nativeRequest(session, method, params) {
       reads.push(session.id);
       assert.equal(session.sandbox?.id, 'box');
-      assert.equal(method, 'thread/read');
-      assert.deepEqual(params, { threadId: 'codex', includeTurns: false });
-      return { thread: { id: 'codex', status: { type: done ? 'idle' : 'active' } } };
+      assert.equal(method, 'thread/turns/list');
+      assert.deepEqual(params, { threadId: 'codex', itemsView: 'notLoaded', sortDirection: 'desc', limit: 1 });
+      return { data: [{ id: 'codex-turn', status: done ? 'completed' : 'inProgress', startedAt: Date.parse(at) / 1000,
+        completedAt: done ? Date.parse(finishedAt) / 1000 : null }] };
     } } satisfies Partial<SandboxRuntime>;
   const manager = new SessionManager('/unused', settings, store, runtime as unknown as SandboxRuntime);
   manager.setClaudeRuntime(new ClaudeBoxClient(async () => assert.fail('must use the bound Box'), undefined, undefined, async (box, path) => {
@@ -208,7 +209,7 @@ test('default overview follows bound workers and pending request IDs across a ha
   assert.equal(during.sessions, undefined);
   assert.deepEqual(Object.fromEntries(during.workers.map((w: { sessionId: string }) => [w.sessionId, w])), {
     claude: { sessionId: 'claude', threadId: nativeClaude, turnId: 'claude-turn', status: 'running', activityAt: at },
-    codex: { sessionId: 'codex', threadId: 'codex', status: 'running' },
+    codex: { sessionId: 'codex', threadId: 'codex', turnId: 'codex-turn', status: 'running', activityAt: new Date(at).toISOString() },
     stored: { sessionId: 'stored', threadId: 'stored', turnId: 'stored-turn', status: 'running', activityAt: at },
   });
   assert.deepEqual(during.pendingRequests, [
@@ -224,14 +225,19 @@ test('default overview follows bound workers and pending request IDs across a ha
     state.generation++;
     state.messages[1].status = 'submitting';
   });
+  const switched = await get();
+  assert.deepEqual(switched.workers.find((w: { sessionId: string }) => w.sessionId === 'codex'),
+    during.workers.find((w: { sessionId: string }) => w.sessionId === 'codex'));
   done = true;
   const after = await get('&includeSessions=true');
   assert.equal(after.activeWorkerCount, 1);
   assert.equal(after.workers.find((w: { sessionId: string }) => w.sessionId === 'claude').status, 'completed');
   assert.equal(after.sessions.find((s: { id: string }) => s.id === 'claude').status, 'completed');
   assert.equal(after.sessions.find((s: { id: string }) => s.id === 'unrelated').status, 'unknown');
+  assert.deepEqual(after.workers.find((w: { sessionId: string }) => w.sessionId === 'codex'),
+    { sessionId: 'codex', threadId: 'codex', turnId: 'codex-turn', status: 'completed', activityAt: new Date(finishedAt).toISOString() });
   assert.deepEqual(after.pendingRequests.map(({ status }: { status: string }) => status), ['submitting', 'accepted']);
-  assert.deepEqual([...reads].sort(), ['claude', 'claude', 'codex', 'codex', 'stored', 'stored']);
+  assert.deepEqual([...reads].sort(), ['claude', 'claude', 'claude', 'codex', 'codex', 'codex', 'stored', 'stored', 'stored']);
 });
 
 test('overview exposes partial, unavailable and offline native history separately from the last known time', async () => {

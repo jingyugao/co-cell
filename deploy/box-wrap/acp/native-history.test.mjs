@@ -9,7 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { startClaudeAcpHost } from './server.mjs';
-import { createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { createClaudeHistoryReader, createClaudeNotificationReader, createClaudeTaskHistoryReader, mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 
 test('multi-cwd notifications and unfinished reports retain their native branches', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-notice-fixture-'));
@@ -70,9 +70,11 @@ for (const [phase, outcome, label] of [
     await append(input, launch, launched, ...(phase === 'ended' ? [foreground] : []), queue, forged);
     await writeFile(output, 'Native report\n');
     const read = createClaudeNotificationReader(root);
+    const readTasks = createClaudeTaskHistoryReader(root);
     const before = await read(cwd, sessionId);
     assert.deepEqual(before.map(notice => [notice.prompt, notice.taskNotification.summary, notice.taskNotification.reporting, notice.taskNotification.report]),
       [[`后台任务通知 · task-one · ${label}`, summary, 'incomplete', 'Native report\n']]);
+    assert.deepEqual((await readTasks(cwd, sessionId)).map(task => [task.id, task.status]), [['task-one', outcome]]);
     const notice = phase === 'running'
       ? row('05', { type: 'attachment', parentUuid: launched.uuid, attachment: {
         type: 'queued_command', commandMode: 'task-notification', origin: { kind: 'task-notification', producer: 'session-task' }, prompt: header,
@@ -80,7 +82,8 @@ for (const [phase, outcome, label] of [
       : row('06', { type: 'user', turnOrigin: 'task_notification', parentUuid: foreground.uuid, message: { content: header } });
     const reply = row('07', { type: 'assistant', parentUuid: notice.uuid,
       message: { id: 'progress', stop_reason: null, content: [{ type: 'text', text: 'Partial progress' }] } });
-    await append(notice, reply);
+    await append(notice, reply, row('08', { type: 'system', subtype: 'task_progress', task_id: 'task-one', status: 'running' }));
+    assert.deepEqual((await readTasks(cwd, sessionId)).map(task => [task.id, task.status]), [['task-one', outcome]]);
     const after = await createClaudeHistoryReader(root)(cwd, sessionId);
     assert.deepEqual(after.notifications.map(n => [n.id, n.taskNotification.result, n.taskNotification.report, n.taskNotification.reporting, n.items.map(i => i.text)]),
       [[before[0].id, 'Native result', 'Native report\n', 'incomplete', ['Partial progress']]]);

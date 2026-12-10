@@ -252,7 +252,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     const childEnv = workerEnv(env, Boolean(env?.ANTHROPIC_BASE_URL));
     const child = spawn(command, [], { cwd: state.cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
-    const worker = { child, signature, id: 0, pending: new Map(), questions: new Map(), token: randomUUID(), sessionId: null, active: false, exited: false };
+    const worker = { child, signature, startedAt: Date.now(), id: 0, pending: new Map(), questions: new Map(), token: randomUUID(),
+      sessionId: null, active: false, exited: false };
     worker.done = new Promise(resolve => { worker.resolveExit = resolve; });
     worker.onError = error => redactWorkerError(error, childEnv);
     worker.send = message => {
@@ -482,6 +483,23 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (turn.answerRequestId) findRequest(state, turn.answerRequestId).request.deliveryStatus = 'unknown';
     await save(state);
   }
+  function reapIdleWorker(state, worker, delay = idleWorkerMs) {
+    clearTimeout(worker.idleTimer);
+    if (shuttingDown || worker.exited) return;
+    worker.idleTimer = setTimeout(() => {
+      void locked(state.id, async () => {
+        if (workers.get(state.id) !== worker || worker.active || state.turns.some(turn => turn.status === 'running')) return;
+        // The ACP process owns native background jobs even after session/prompt returns.
+        if (await background.hasUnfinishedNativeTasks(state, worker.startedAt).catch(() => true)) {
+          reapIdleWorker(state, worker, 15_000);
+          return;
+        }
+        workers.delete(state.id);
+        terminateWorker(worker);
+      }).catch(() => {});
+    }, delay);
+    worker.idleTimer.unref();
+  }
   async function startPrompt(state, turn, env, model, effort) {
     let worker;
     let promptDispatched = false;
@@ -553,16 +571,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (worker) {
         if (worker.promptTurn === turn) worker.promptTurn = undefined;
         worker.active = false;
-        clearTimeout(worker.idleTimer);
-        worker.idleTimer = setTimeout(() => {
-          void locked(state.id, async () => {
-            if (workers.get(state.id) === worker && !worker.active && !state.turns.some(value => value.status === 'running')) {
-              workers.delete(state.id);
-              terminateWorker(worker);
-            }
-          }).catch(() => {});
-        }, idleWorkerMs);
-        worker.idleTimer.unref();
+        reapIdleWorker(state, worker);
       }
       if (!shuttingDown) void dispatchAnswer(state).catch(() => {});
     }

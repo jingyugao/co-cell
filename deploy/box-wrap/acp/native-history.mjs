@@ -101,7 +101,7 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
   return value;
 }
 
-function importHistory(records, modifiedAt, itemSources) {
+function importHistory(records, modifiedAt, itemSources, itemRecords) {
   const turns = [];
   const tools = new Map();
   const parents = new Map();
@@ -158,6 +158,7 @@ function importHistory(records, modifiedAt, itemSources) {
           const messageId = record.message?.id;
           if (record.uuid) itemSources?.set(item, typeof messageId === 'string' && messageId
             ? (item.type === 'agent_message' ? 'agent_message_chunk:' : 'agent_thought_chunk:') + messageId : undefined);
+          if (record.uuid) itemRecords?.set(item, record.uuid);
           owner.items.push(item);
         } else if (part.type === 'tool_use') {
           const nativeId = typeof part.id === 'string' && part.id ? part.id : undefined;
@@ -176,8 +177,9 @@ function importHistory(records, modifiedAt, itemSources) {
   }
   for (const tool of tools.values()) {
     if (!tool?.recordId) continue;
-    const { item, result } = tool;
+    const { item, result, recordId } = tool;
     itemSources?.set(item, item.id);
+    itemRecords?.set(item, recordId);
     if (!result) continue;
     if (item.type === 'command_execution') item.aggregated_output = result.output;
     else item.result = { content: [{ type: 'text', text: result.output }] };
@@ -401,11 +403,11 @@ export function createClaudeHistoryReader(configDirectory) {
     const key = JSON.stringify([cwd, sessionId]);
     if (!pending.has(key)) pending.set(key, readTranscript(transcriptPath(configDirectory, cwd, sessionId), (bytes, modifiedAt) => {
       const records = [...transcriptRecords(bytes, cwd, sessionId, true)];
-      const itemSources = new Map();
-      const history = importHistory(records, modifiedAt, itemSources);
+      const itemSources = new Map(), itemRecords = new Map();
+      const history = importHistory(records, modifiedAt, itemSources, itemRecords);
       const notifications = projectNotifications(records);
       const userRecordIds = new Set(records.filter(record => record.type === 'user' && record.uuid).map(record => record.uuid));
-      return { ...history, notifications, userRecordIds, itemSources };
+      return { ...history, notifications, userRecordIds, itemSources, itemRecords, records: conversationLinks(records) };
     }, cache.get(key)).then(async entry => {
       cache.delete(key); cache.set(key, entry);
       if (cache.size > 16) cache.delete(cache.keys().next().value);
@@ -413,6 +415,90 @@ export function createClaudeHistoryReader(configDirectory) {
     }).finally(() => pending.delete(key)));
     return pending.get(key);
   };
+}
+
+function conversationLinks(records) {
+  const links = new Map(), children = new Map();
+  for (const record of records) {
+    const { uuid, parentUuid } = record;
+    if (!idPattern.test(uuid ?? '') || record.isSidechain || record.turnOrigin === 'task_notification'
+      || !['user', 'assistant', 'attachment', 'system'].includes(record.type)) continue;
+    const content = record.type === 'user' && !record.isMeta ? contentParts(record) : undefined;
+    const textInput = content?.length && content.every(part => part?.type === 'text' && typeof part.text === 'string');
+    links.set(uuid, links.has(uuid) ? null : { parentUuid, textInput });
+    children.set(parentUuid, (children.get(parentUuid) ?? 0) + 1);
+  }
+  for (const [uuid, link] of links) if (link) link.children = children.get(uuid) ?? 0;
+  return links;
+}
+
+/** Use native identities on both sides to establish which user records belong to an ACP Turn. */
+export function claudeSteerCorrections(saved, history, submissions = []) {
+  if (!saved.some(turn => turn.additionalUserInputs?.length)) return [];
+  const unresolved = submissions.filter(submission => submission.status === 'sending' || submission.status === 'unknown');
+  const nativeTurns = new Map(), matches = new Map(), webCounts = new Map(), claimed = new Map();
+  for (const turn of saved) {
+    for (const item of turn.items) webCounts.set(item.id, (webCounts.get(item.id) ?? 0) + 1);
+    for (const id of [turn.nativeTurnId, ...(turn.additionalUserInputPositions?.map(position => position.itemId) ?? [])]) {
+      if (id) claimed.set(id, claimed.has(id) ? null : turn.id);
+    }
+  }
+  for (const turn of history.turns) {
+    nativeTurns.set(turn.id, turn);
+    for (const item of turn.items) {
+      const source = history.itemSources.get(item);
+      if (source) matches.set(source, matches.has(source) ? null : { item, turnId: turn.id, record: history.itemRecords.get(item) });
+    }
+  }
+  return saved.flatMap(web => {
+    const inputs = web.additionalUserInputs;
+    if (!inputs?.length) return [];
+    // A matching user record may belong to an injection whose acknowledgment is missing.
+    if (unresolved.some(submission => submission.turnId === web.id && inputs.some((prompt, index) =>
+      prompt === submission.prompt && !web.additionalUserInputPositions?.[index]?.itemId))) return [];
+    const anchors = web.items.flatMap((item, index) => {
+      const native = matches.get(item.id);
+      return native?.record && webCounts.get(item.id) === 1 && native.item.type === item.type
+        && item.id !== `agent_message_chunk:${web.id}` && item.id !== `agent_thought_chunk:${web.id}`
+        ? [{ ...native, index }] : [];
+    });
+    if (!anchors.length) return [];
+    const root = web.nativeTurnId ?? anchors[0].turnId;
+    if (nativeTurns.get(root)?.prompt !== web.prompt || (claimed.has(root) && claimed.get(root) !== web.id)) return [];
+
+    // Read only the single parent chain inside the Turn. A missing/duplicated
+    // UUID, sibling branch, or activity beyond the final ACP anchor gives no placement evidence.
+    const path = [], seen = new Set();
+    for (let node = anchors.at(-1).record; node !== root;) {
+      const link = history.records.get(node);
+      if (!link || seen.has(node) || history.records.get(link.parentUuid)?.children !== 1) return [];
+      seen.add(node); path.push(node); node = link.parentUuid;
+    }
+    if (!history.records.get(root)) return [];
+    const order = new Map(path.reverse().map((uuid, index) => [uuid, index]));
+    const anchorIndexes = anchors.map(anchor => order.get(anchor.record));
+    if (anchorIndexes.some((index, i) => index === undefined || (i > 0 && index < anchorIndexes[i - 1]))) return [];
+    const users = path.filter(uuid => nativeTurns.has(uuid));
+    // The entire ordered set of user records must be accounted for by accepted
+    // steers. Text validates this correspondence but does not select a record.
+    if (users.length !== inputs.length) return [];
+    const positions = [];
+    let next = 0;
+    for (const [index, uuid] of users.entries()) {
+      const existing = web.additionalUserInputPositions?.[index];
+      if (!history.records.get(uuid)?.textInput || nativeTurns.get(uuid).prompt !== inputs[index] || (existing?.itemId && existing.itemId !== uuid)
+        || (claimed.has(uuid) && claimed.get(uuid) !== web.id)) return [];
+      const position = order.get(uuid);
+      if (!web.nativeTurnId && position <= anchorIndexes[0]) return [];
+      while (anchorIndexes[next] <= position) next++;
+      positions.push({ beforeItemIndex: anchors[next].index, itemId: uuid });
+    }
+    if (web.nativeTurnId === root && positions.every((position, index) => {
+      const previous = web.additionalUserInputPositions?.[index];
+      return previous?.itemId === position.itemId && previous.beforeItemIndex === position.beforeItemIndex;
+    })) return [];
+    return [{ web, nativeTurnId: root, positions }];
+  });
 }
 
 function extendWebItem(web, native) {
@@ -431,8 +517,10 @@ function extendWebItem(web, native) {
   return web;
 }
 
-function mergeLinkedItems(web, native, sources, turnId) {
-  if (!web.length) return native;
+function mergeLinkedItems(turn, nativeParts, sources) {
+  const web = turn.items;
+  const native = nativeParts.flatMap(part => part.items);
+  if (!web.length) return { items: native };
   const indexes = new Map();
   for (const [index, item] of web.entries()) indexes.set(item.id, indexes.has(item.id) ? -1 : index);
   const sourceCounts = new Map();
@@ -441,6 +529,7 @@ function mergeLinkedItems(web, native, sources, turnId) {
     if (id) sourceCounts.set(id, (sourceCounts.get(id) ?? 0) + 1);
   }
   const merged = [...web];
+  const projected = new Map();
   const insertions = Array.from({ length: web.length + 1 }, () => []);
   let pending = [], previous = -1;
   const addedIds = new Set();
@@ -448,7 +537,7 @@ function mergeLinkedItems(web, native, sources, turnId) {
     if (!sources.has(item)) continue;
     const source = sources.get(item);
     // ACP falls back to the web turn ID for chunks without a message ID.
-    const id = source?.endsWith(':' + turnId) && (item.type === 'agent_message' || item.type === 'reasoning')
+    const id = source?.endsWith(':' + turn.id) && (item.type === 'agent_message' || item.type === 'reasoning')
       ? undefined : source;
     const index = indexes.get(id);
     if (index !== undefined) {
@@ -458,25 +547,61 @@ function mergeLinkedItems(web, native, sources, turnId) {
       pending = [];
       previous = index;
       merged[index] = extendWebItem(web[index], item);
+      projected.set(item, merged[index]);
     } else if (!indexes.has(item.id) && !addedIds.has(item.id)) {
       pending.push(item);
       addedIds.add(item.id);
+      projected.set(item, item);
     }
   }
   const slot = previous < 0 ? web.length : previous + 1;
   insertions[slot] = insertions[slot].concat(pending);
-  return insertions.flatMap((items, index) => index < merged.length ? [...items, merged[index]] : items);
+  const items = insertions.flatMap((items, index) => index < merged.length ? [...items, merged[index]] : items);
+  if (!turn.additionalUserInputPositions?.length) return { items };
+  const itemIndexes = new Map(items.map((item, index) => [item, index]));
+  const firstAfter = new Map();
+  let next;
+  for (const part of [...nativeParts].reverse()) {
+    for (const nativeItem of [...part.items].reverse()) {
+      const index = itemIndexes.get(projected.get(nativeItem));
+      if (index !== undefined) next = index;
+    }
+    firstAfter.set(part.id, next);
+  }
+  const additionalUserInputPositions = turn.additionalUserInputPositions.map(position => {
+    const { itemId, beforeItemIndex } = position;
+    const successor = firstAfter.get(itemId);
+    const index = Math.min(beforeItemIndex, web.length);
+    // Live boundaries follow the last item already displayed. A calibrated
+    // boundary also accounts for items recovered from the native continuation.
+    return { ...position, beforeItemIndex: successor ?? (itemId && index < web.length
+      ? itemIndexes.get(merged[index]) : index ? itemIndexes.get(merged[index - 1]) + 1 : 0) };
+  });
+  return { items, additionalUserInputPositions };
 }
 
 /** Preserve ACP turns and their control state, while inserting native terminal turns. */
 export function mergeClaudeHistory(saved, native, userRecordIds = new Set(), itemSources = new Map()) {
-  const nativeIds = new Set(native.map(turn => turn.id));
+  const nativeById = new Map();
+  for (const turn of native) nativeById.set(turn.id, nativeById.has(turn.id) ? null : turn);
   const linked = new Map(saved.filter(turn => turn.nativeTurnId).map(turn => [turn.nativeTurnId, turn]));
+  const absorbed = new Set();
   const turns = native.map(turn => {
     const web = linked.get(turn.id);
-    return web ? { ...web, items: mergeLinkedItems(web.items, turn.items, itemSources, web.id) } : turn;
-  });
-  for (const turn of saved) if (!nativeIds.has(turn.id) && !nativeIds.has(turn.nativeTurnId) && !userRecordIds.has(turn.id)) turns.push(turn);
+    if (!web) return turn;
+    const parts = [turn];
+    for (const [index, position] of (web.additionalUserInputPositions ?? []).entries()) {
+      const part = nativeById.get(position.itemId);
+      if (part && part.prompt === web.additionalUserInputs?.[index] && !linked.has(part.id) && !absorbed.has(part.id)) {
+        parts.push(part);
+        absorbed.add(part.id);
+      }
+    }
+    return { ...web, ...mergeLinkedItems(web, parts, itemSources) };
+  }).filter(turn => !absorbed.has(turn.id));
+  for (const turn of saved) {
+    if (!nativeById.has(turn.id) && !nativeById.has(turn.nativeTurnId) && !userRecordIds.has(turn.id)) turns.push(turn);
+  }
   return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 }
 

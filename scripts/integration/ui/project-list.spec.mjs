@@ -326,6 +326,10 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
     const earliest = turn('earliest', '尚未加载的历史', '2025-12-31T00:00:00Z');
     if (cursor === 'before:older') return route.fulfill({ json: { nextCursor: null, turns: [earliest] } });
     const older = { ...turn('older', '更早消息', '2026-01-01T00:00:00Z'),
+      nativeTurnId: 'older-native', additionalUserInputs: ['改用测试模式'],
+      additionalUserInputPositions: [revised ? { beforeItemIndex: 1, itemId: 'steer-native' } : { beforeItemIndex: 2 }],
+      items: [{ id: 'progress', type: 'agent_message', text: '已检查环境' },
+        { id: 'result', type: 'agent_message', text: '已完成检查' }],
       userInputRequests: [revised ? { ...request, status: 'answered', deliveryStatus: 'accepted' } : request] };
     return route.fulfill({ json: { nextCursor: revised ? null : 'before:older', turns: revised ? [earliest, older, {
       ...turn('notice', '迟到的后台任务通知', '2026-01-01T12:00:00Z'), turnOrigin: 'task_notification',
@@ -339,10 +343,14 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
   await expect(page.getByText('更早消息', { exact: true })).toBeVisible();
   await expect(page.getByText('最近消息')).toBeVisible();
   await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('回答已收到');
+  const ordered = page.getByText('已检查环境', { exact: true })
+    .or(page.getByText('改用测试模式', { exact: true })).or(page.getByText('已完成检查', { exact: true }));
+  await expect(ordered).toHaveText(['已检查环境', '已完成检查', '改用测试模式']);
   revised = true;
   await page.evaluate(value => window.emitTestSession({ type: 'state', session: value }),
     { ...session, historyRevision: '2'.repeat(64) });
   await expect(page.getByRole('region', { name: 'CoCell 的问题' })).toContainText('已回答');
+  await expect(ordered).toHaveText(['已检查环境', '改用测试模式', '已完成检查']);
   await expect(page.getByText('迟到的后台任务通知')).toBeVisible();
   await expect(page.getByText('摘要：后台任务已完成')).toBeVisible();
   await expect(page.getByText('任务详细报告')).toBeVisible();

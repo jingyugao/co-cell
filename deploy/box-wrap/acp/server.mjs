@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { readClaudeModelSettings } from './model-settings.mjs';
-import { createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { claudeSteerCorrections, createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
 import { observeClaudeWriters } from './native-writer.mjs';
 import { createClaudeBackgroundTasks } from './background-tasks.mjs';
 
@@ -142,6 +142,23 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     }
     const value = { threadId: state.threadId ?? null, turns, claudeWriter };
     return clone ? structuredClone(value) : value;
+  }
+  async function saveSteerCorrections(state, history) {
+    const updates = claudeSteerCorrections(state.turns, history, state.steers);
+    if (!updates.length) return;
+    const previous = updates.map(({ web }) => [web, web.nativeTurnId, web.additionalUserInputPositions]);
+    for (const { web, nativeTurnId, positions } of updates) {
+      web.nativeTurnId = nativeTurnId;
+      web.additionalUserInputPositions = positions;
+    }
+    try { await save(state); }
+    catch (error) {
+      for (const [web, nativeTurnId, positions] of previous) {
+        web.nativeTurnId = nativeTurnId;
+        web.additionalUserInputPositions = positions;
+      }
+      throw error;
+    }
   }
   async function writerState(state) {
     const worker = workers.get(state.id);
@@ -731,7 +748,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       }
       if (local && state.threadId) await locked(id, () => reconcileObservedWriter(state));
       let history;
-      if (local && state.threadId && state.cwd) {
+      if (state.threadId && state.cwd && (local || state.turns.some(turn => turn.additionalUserInputs?.length))) {
         try { history = await readHistory(state.cwd, state.threadId); }
         catch (error) {
           // A new ACP session may not have written its first transcript yet.
@@ -739,12 +756,14 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           if (state.importSource || state.writer) throw error;
         }
       }
+      if (history && state.turns.some(turn => turn.additionalUserInputs?.length))
+        await locked(id, () => saveSteerCorrections(state, history));
       const native = history?.notifications ?? (state.threadId && typeof state.cwd === 'string' && isAbsolute(state.cwd)
         ? await readNotifications(state.cwd, state.threadId).catch(() => []) : []);
       // A direct import from an older Host saved these inputs as ordinary turns.
       const notificationIds = local ? new Set(native.map(turn => turn.id)) : undefined;
       const saved = notificationIds?.size ? state.turns.filter(turn => !notificationIds.has(turn.id)) : state.turns;
-      const base = history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds, history.itemSources) : saved;
+      const base = local && history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds, history.itemSources) : saved;
       const notifications = unmappedClaudeNotifications(base, native);
       const writer = local && state.threadId ? await writerState(state) : undefined;
       const version = versions.get(id);
@@ -754,13 +773,14 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
       const snapshot = publicState(state, notifications, base, writer, !local || pageLimit === null);
-      if (history?.title) snapshot.title = history.title;
+      if (local && history?.title) snapshot.title = history.title;
       if (local && pageLimit !== null) {
         const limit = Number(pageLimit);
         if (!Number.isInteger(limit) || limit < 1 || limit > 20 || (cursor && !cursor.startsWith('before:')))
           throw failure(400, '历史分页参数无效');
         const beforeId = cursor?.slice(7);
-        const end = cursor ? snapshot.turns.findIndex(turn => turn.id === beforeId || turn.nativeTurnId === beforeId)
+        const end = cursor ? snapshot.turns.findIndex(turn => turn.id === beforeId || turn.nativeTurnId === beforeId
+          || turn.additionalUserInputPositions?.some(position => position.itemId === beforeId))
           : snapshot.turns.length;
         if (end < 0) throw failure(409, '历史分页位置已变化，请重新加载');
         let start = end, size = 0;
@@ -910,7 +930,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           const submission = { id: body.id, prompt: body.prompt, turnId: running.id, status: 'sending' };
           (state.steers ??= []).push(submission);
           try { await save(state); } catch (error) { state.steers.pop(); throw error; }
-          return { steer: { state, worker, submission, turn: running } };
+          return { steer: { state, worker, submission, turn: running, beforeItemIndex: running.items.length } };
         }
         const turn = { id: body.id, prompt: body.prompt, images: body.images ?? [], status: 'running', items: [], startedAt: timestamp() };
         state.turns.push(turn);
@@ -1002,7 +1022,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       return { ok: true };
     }
     if (!operation.steer) return operation;
-    const { state, worker, submission, turn } = operation.steer;
+    const { state, worker, submission, turn, beforeItemIndex } = operation.steer;
     try {
       const result = await worker.rpc('_session/steering', { sessionId: worker.sessionId, prompt: inputText(submission.prompt),
         _meta: { steering: { idleBehavior: 'promptRequired' } } }, 15000);
@@ -1011,9 +1031,24 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         throw failure(422, '任务已结束，追加消息没有发送，请重新提交');
       }
       await locked(id, async () => {
+        const { additionalUserInputs, additionalUserInputPositions } = turn;
+        const inputs = [...additionalUserInputs ?? []];
+        const positions = inputs.map((_, index) => additionalUserInputPositions?.[index] ?? { beforeItemIndex });
+        // Keep dispatch order if ACP acknowledgments arrive out of order.
+        const later = state.steers.slice(state.steers.indexOf(submission) + 1)
+          .filter(item => item.turnId === turn.id && item.status === 'accepted').length;
+        inputs.splice(inputs.length - later, 0, submission.prompt);
+        positions.splice(positions.length - later, 0, { beforeItemIndex });
         submission.status = 'accepted';
-        (turn.additionalUserInputs ??= []).push(submission.prompt);
-        await save(state);
+        turn.additionalUserInputs = inputs;
+        turn.additionalUserInputPositions = positions;
+        try { await save(state); }
+        catch (error) {
+          submission.status = 'sending';
+          turn.additionalUserInputs = additionalUserInputs;
+          turn.additionalUserInputPositions = additionalUserInputPositions;
+          throw error;
+        }
       });
       void dispatchAnswer(state).catch(() => {});
       return { turnId: turn.id };

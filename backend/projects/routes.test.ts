@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { RegisteredHostExecution } from '../host-runtimes/execution.js';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
+import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { AppConfig, Project, ProjectSummary, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { createApp } from '../app.js';
@@ -47,6 +48,7 @@ test('project overview separates business and runtime status and opts into legac
   assert.deepEqual(first.sessionCounts, { running: 0, idle: 0, unknown: 1 });
   assert.equal(first.activity, 'not_observed');
   assert.equal(first.lastActivityAt, at);
+  assert.equal(first.historyCoverage, 'unavailable');
   assert.equal(first.latestProgress, null);
   assert.equal(first.coordinatorSessionId, null);
   assert.equal(first.generation, 0);
@@ -55,6 +57,7 @@ test('project overview separates business and runtime status and opts into legac
   assert.deepEqual(first.attentionReasons, ['box_failed']);
   assert.equal(second.activity, 'running');
   assert.equal(second.lastActivityAt, observedAt);
+  assert.equal(second.activitySource, 'stored_turn');
   assert.deepEqual(second.sessionCounts, { running: 1, idle: 1, unknown: 0 });
   assert.equal(second.needsAttention, false);
   boxPhase = 'running';
@@ -71,11 +74,12 @@ test('project overview separates business and runtime status and opts into legac
   const [empty] = await (await app.request('/api/projects/overview?id=p3')).json();
   assert.equal(empty.lastActivityAt, null);
   assert.equal(empty.activity, 'not_observed');
+  assert.equal(empty.activitySource, 'not_observed');
   assert.equal((await app.request('/api/projects/overview?id=missing')).status, 404);
   assert.equal((await app.request('/api/projects/overview?' + Array(101).fill('id=p1').join('&'))).status, 400);
 });
 
-test('concurrent single and bulk overviews observe Host Turns while Box reads are blocked', async () => {
+test('concurrent overviews of 1,041 bound Box sessions use stored activity while still observing Host Turns', async () => {
   const store = new MemoryWebStateStore();
   const staleAt = '2026-12-09T11:40:09.969Z';
   const boxAt = '2026-12-10T15:45:00.000Z';
@@ -87,22 +91,26 @@ test('concurrent single and bulk overviews observe Host Turns while Box reads ar
   await store.saveProject({ ...project, id: 'host', name: 'WSL', executionMode: 'local', workspaceId: 'workspace',
     runtimeId: 'runtime', createdAt: staleAt, updatedAt: staleAt });
   await store.saveSession({ ...session, turns: [] });
-  for (let i = 0; i < 12; i++) {
-    const id = 'box-' + i;
-    await store.saveProject({ ...project, id, name: id, executionMode: 'sandbox', updatedAt: boxAt, createdAt: boxAt,
-      sandbox: { id, status: 'ready', template: 'base', workingDirectory: '/workspace' } });
-    await store.saveSession({ ...session, id: id + '-session', projectId: id, threadId: id + '-thread',
-      updatedAt: boxAt, settings: { ...defaults, executionMode: 'sandbox' }, turns: [] });
+  await store.saveProject({ ...project, id: 'box', name: 'Box', executionMode: 'sandbox', updatedAt: boxAt, createdAt: staleAt,
+    sandbox: { id: 'box', status: 'ready', template: 'base', workingDirectory: '/workspace' } });
+  for (let i = 0; i < 1_041; i++) {
+    await store.saveSession({ ...session, id: 'box-session-' + i, projectId: 'box', threadId: 'box-thread-' + i,
+      updatedAt: i === 1_040 ? boxAt : staleAt, settings: { ...defaults, executionMode: 'sandbox' }, turns: [] });
   }
+  const reads: string[] = [];
+  const boxReads: string[] = [];
   const runtime = {
-    async querySandboxes(boxes) { return boxes; },
-    async history(_session, { signal } = {}) {
-      await delay(60_000, undefined, { signal });
-      assert.fail('blocked Box history should be cancelled');
+    async querySandboxes(boxes) {
+      await delay(30);
+      assert.ok(reads.length, 'Host observation starts before Box discovery completes');
+      return boxes;
+    },
+    async history(session) {
+      boxReads.push(session.id);
+      return { turns: [] };
     },
   } satisfies Partial<SandboxRuntime>;
   const manager = new SessionManager('/unused', defaults, store, runtime as unknown as SandboxRuntime);
-  const reads: string[] = [];
   manager.setRegisteredHostExecution({
     store: { async list() { return [{ id: 'runtime', status: 'online' }]; } },
     async history({ id }: { id: string }) {
@@ -114,16 +122,100 @@ test('concurrent single and bulk overviews observe Host Turns while Box reads ar
   const app = new Hono();
   installProjectsRoutes(app, manager);
 
-  // Both bulk reads have enough slow Box sessions to consume the batch budget.
-  const requests = ['', '?id=host&includeSessions=true', '?includeSessions=true'];
-  const rows = await Promise.all(requests.map(async query => {
+  const requests = ['', '?id=host&includeSessions=true', '?includeSessions=true', '?id=box'];
+  const batches = await Promise.all(requests.map(async query => {
     const response = await app.request('/api/projects/overview' + query);
     assert.equal(response.status, 200);
-    return (await response.json()).find((item: { id: string }) => item.id === 'host');
+    return await response.json() as ProjectOverview[];
   }));
-  assert.deepEqual(rows.map(row => row.lastActivityAt), [nativeAt, nativeAt, nativeAt]);
-  assert.deepEqual(rows.slice(1).map(row => row.sessions[0].status), ['completed', 'completed']);
+  assert.equal(boxReads.length, 0);
+  const rows = batches.slice(0, 3).map(batch => batch.find(item => item.id === 'host')!);
+  assert.deepEqual(rows.map(row => row.lastKnownActivityAt), [nativeAt, nativeAt, nativeAt]);
+  assert.ok(rows.every(row => row.activitySource === 'native_turn' && row.historyCoverage === 'complete'));
+  assert.deepEqual(rows.slice(1).map(row => row.sessions?.[0]?.status), ['completed', 'completed']);
   assert.deepEqual(reads, ['host-session', 'host-session', 'host-session']);
+  for (const batch of [batches[0], batches[2], batches[3]]) {
+    const box = batch.find(item => item.id === 'box')!;
+    assert.equal(box.runtime.status, 'ready');
+    assert.equal(box.sessionCount, 1_041);
+    assert.equal(box.lastKnownActivityAt, boxAt);
+    assert.equal(box.activitySource, 'session_metadata');
+    assert.equal(box.historyCoverage, 'not_observed');
+    assert.equal(box.observedAt, null);
+  }
+  assert.equal((await app.request('/api/projects/overview?refreshHistory=true')).status, 400);
+  const refreshed = await app.request('/api/projects/overview?id=box&refreshHistory=true');
+  assert.equal(refreshed.status, 200);
+  assert.equal(boxReads.length, 16);
+  assert.equal(boxReads[0], 'box-session-1040');
+  const [box] = await refreshed.json();
+  assert.equal(box.historyCoverage, 'partial');
+  assert.ok(box.observedAt);
+});
+
+test('overview exposes partial, unavailable and offline native history separately from the last known time', async () => {
+  const store = new MemoryWebStateStore();
+  const oldAt = '2026-12-10T15:59:00Z';
+  const storedAt = '2026-12-10T15:59:30Z';
+  const newAt = '2026-12-10T16:00:30Z';
+  const defaults = { executionMode: 'local', workingDirectory: '/workspace' } as Settings;
+  await store.saveProject({ id: 'host', name: 'WSL', workingDirectory: '/workspace', requirementUrl: null,
+    executionMode: 'local', workspaceId: 'workspace', runtimeId: 'runtime', createdAt: oldAt, updatedAt: oldAt });
+  const turn = { id: 'turn', status: 'completed' as const, startedAt: oldAt, completedAt: storedAt, items: [], images: [], prompt: '' };
+  const saved = { id: 'saved', projectId: 'host', threadId: 'old-thread', title: 'Saved', startedAt: oldAt,
+    createdAt: oldAt, updatedAt: oldAt, agentKind: 'claude-code', status: 'idle', archivedAt: null, settings: defaults } as const;
+  await store.saveSession({ ...saved, turns: [turn] });
+  await store.saveSession({ ...saved, id: 'native', threadId: 'new-thread', turns: [] });
+  let status = 'online';
+  let missing = new Set(['saved', 'native']);
+  let reads = 0;
+  const manager = new SessionManager('/unused', defaults, store);
+  manager.setRegisteredHostExecution({
+    store: { async list() { return [{ id: 'runtime', status }]; } },
+    async history({ id }: { id: string }) {
+      reads++;
+      if (missing.has(id)) throw new Error('native history unavailable');
+      return { turns: [{ ...turn, completedAt: id === 'saved' ? oldAt : newAt }] };
+    },
+  } as unknown as RegisteredHostExecution);
+  const app = new Hono();
+  installProjectsRoutes(app, manager);
+  const read = async () => {
+    const response = await app.request('/api/projects/overview?id=host&includeSessions=true');
+    assert.equal(response.status, 200);
+    return (await response.json())[0];
+  };
+  const lost = await read();
+  assert.equal(lost.runtime.status, 'online');
+  assert.equal(lost.lastKnownActivityAt, storedAt);
+  assert.equal(lost.lastActivityAt, storedAt);
+  assert.equal(lost.activitySource, 'stored_turn');
+  assert.equal(lost.historyCoverage, 'unavailable');
+  assert.equal(lost.observedAt, null);
+  assert.equal(lost.sessionCounts.unknown, 2);
+
+  status = 'offline';
+  reads = 0;
+  const offline = await read();
+  assert.equal(reads, 0);
+  assert.equal(offline.runtime.status, 'offline');
+  assert.equal(offline.historyCoverage, 'unavailable');
+  assert.equal(offline.lastKnownActivityAt, storedAt);
+  assert.equal(offline.observedAt, null);
+
+  status = 'online';
+  missing.delete('saved');
+  const partial = await read();
+  assert.equal(partial.historyCoverage, 'partial');
+  assert.equal(partial.lastKnownActivityAt, storedAt);
+  assert.equal(partial.activitySource, 'stored_turn');
+  const restoredAfter = Date.now();
+  missing.clear();
+  const restored = await read();
+  assert.equal(restored.historyCoverage, 'complete');
+  assert.equal(restored.activitySource, 'native_turn');
+  assert.equal(restored.lastKnownActivityAt, newAt);
+  assert.ok(Date.parse(restored.observedAt) >= restoredAfter);
 });
 
 function fixture(upstream: (request: Request) => Response, filePath = '/workspace/test.html') {

@@ -55,7 +55,8 @@ export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandb
     });
     app.get('/api/projects/overview', async c => {
       if (c.req.queries('id')?.some(id => id !== c.env.projectId)) throw new HttpError(403, 'Sandbox 只能访问所属项目');
-      return c.json(await sandboxOverview([c.env.projectId], c.req.query('includeSessions') === 'true', c.req.raw.signal));
+      return c.json(await sandboxOverview([c.env.projectId], c.req.query('includeSessions') === 'true', c.req.raw.signal,
+        c.req.query('refreshHistory') === 'true'));
     });
   } else {
     app.post(base + '/coordinator', async c => {

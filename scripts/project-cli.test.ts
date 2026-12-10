@@ -42,6 +42,7 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
   const requestId = 'd9c16f7a-1d18-49c5-a261-4d280135eaef';
   let directoryAvailable = true;
   let projectListed = true;
+  const refreshes: string[][] = [];
   const server = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer test-token') { res.writeHead(401).end(); return; }
     res.setHeader('content-type', 'application/json');
@@ -52,12 +53,16 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     }
     if (url.pathname === '/api/projects/overview') {
       const ids = url.searchParams.getAll('id');
+      if (url.searchParams.get('refreshHistory') === 'true') refreshes.push(ids);
       if (ids.includes('third')) { res.writeHead(503).end(JSON.stringify({ error: 'unavailable' })); return; }
       return res.end(JSON.stringify(projects.filter(project => !ids.length || ids.includes(project.id)).map(({ id, name, status, runtimeType, workingDirectory }) => ({
-        id, name, status, runtimeType, workingDirectory, activity: 'not_observed', lastActivityAt: latest.get(id) ?? null,
+        id, name, status, runtimeType, workingDirectory, activity: 'not_observed',
+        lastActivityAt: id === 'third' ? '2026-12-11T00:00:00Z' : latest.get(id) ?? null,
+        lastKnownActivityAt: latest.get(id) ?? null, activitySource: 'session_metadata', observedAt: null,
+        historyCoverage: name === 'one' ? 'unavailable' : 'not_observed',
         coordinatorSessionId: null, generation: 0, latestProgress: null, needsAttention: false, attentionReasons: [],
         sessionCount: 1, sessionCounts: { running: 0, idle: 0, unknown: 1 },
-        delivery: { queued: 0, submitting: 0, accepted: 0, unknown: 0 }, runtime: { status: 'unknown' },
+        delivery: { queued: 0, submitting: 0, accepted: 0, unknown: 0 }, runtime: { status: name === 'one' ? 'offline' : 'unknown' },
         ...(url.searchParams.get('includeSessions') === 'true' ? { sessions: [{ id: 'test-session', title: 'old-thread', status: 'unknown' }] } : {}),
       }))));
     }
@@ -105,10 +110,16 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     projectListed = true;
     const text = (await run(['overview', id])).stdout;
     assert.match(text, /not_observed/);
+    assert.match(text, /wsl\/offline/);
+    assert.match(text, /session_metadata/);
+    assert.match(text, /unavailable/);
     assert.doesNotMatch(text, /"sessionCounts"|old-thread/);
     assert.match((await run(['overview', id, '--include-sessions'])).stdout, /old-thread/);
     const included = JSON.parse((await run(['overview', id, '--include-sessions', '--json'])).stdout);
     assert.equal(included[0].sessions[0].title, 'old-thread');
+    await run(['current', id, '--refresh-history', '--json']);
+    assert.deepEqual(refreshes, [[id]]);
+    await assert.rejects(run(['overview', '--refresh-history']), /指定一个项目/);
     await assert.rejects(run(['overview', id, 'third', 'missing', '--json']), (error: Error & { code?: number; stdout?: string; stderr?: string }) => {
       assert.equal(error.code, 1);
       assert.deepEqual(JSON.parse(error.stdout ?? '').map((project: { id: string }) => project.id), [id]);
@@ -131,7 +142,20 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     const receipt = JSON.parse((await run(['send', id, '--message', 'hello', '--request-id', requestId, '--json'])).stdout);
     assert.equal(receipt.messageId, requestId);
     await runToday('overview').then(({ stdout }) => assert.deepEqual(JSON.parse(stdout).map((p: { id: string }) => p.id), [id, 'second']));
-    await runToday('list', ['--time-zone', 'UTC']).then(({ stdout }) => assert.deepEqual(JSON.parse(stdout).map((p: { id: string }) => p.id), ['second']));
+    await runToday('list').then(({ stdout, stderr }) => {
+      const rows = JSON.parse(stdout);
+      assert.deepEqual(rows.map((p: { id: string }) => p.id), [id, 'second']);
+      assert.equal(rows[0].runtime.status, 'offline');
+      assert.equal(rows[0].lastKnownActivityAt, latest.get(id));
+      assert.equal(rows[0].activitySource, 'session_metadata');
+      assert.equal(rows[0].historyCoverage, 'unavailable');
+      assert.equal(rows[0].observedAt, null);
+      assert.match(stderr, /not_observed.*1/);
+    });
+    await runToday('list', ['--time-zone', 'UTC']).then(({ stdout, stderr }) => {
+      assert.deepEqual(JSON.parse(stdout).map((p: { id: string }) => p.id), ['second']);
+      assert.match(stderr, /unavailable.*1/);
+    });
     const delivery = await run(['result', id, '--request-id', requestId]);
     assert.match(delivery.stdout, /投递.*未知.*connection lost/);
     assert.match(delivery.stdout, /汇报.*blocked.*人工汇报/);

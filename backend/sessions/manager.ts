@@ -25,7 +25,7 @@ import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
 import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
-import { latestTurnActivityAt, projectOverview } from '../projects/overview.js';
+import { latestTurnActivityAt, projectOverview, type OverviewHistoryObservation } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
@@ -1799,7 +1799,7 @@ export class SessionManager {
 
   observeRegisteredProject(id: string) { return this.projects.refreshOne(id, true); }
 
-  async listProjectOverviews(ids: string[], includeSessions = false, signal?: AbortSignal): Promise<ProjectOverview[]> {
+  async listProjectOverviews(ids: string[], includeSessions = false, signal?: AbortSignal, refreshHistory = false): Promise<ProjectOverview[]> {
     const selected = new Set(ids);
     const stored = ids.length === 1 ? [await this.state.getProject(ids[0])] : await this.state.listProjects();
     const projects = stored.filter((project): project is Project => Boolean(project && !project.removedAt
@@ -1819,35 +1819,38 @@ export class SessionManager {
     const byProject = new Map(projects.map(project => [project.id, [] as Session[]]));
     for (const session of sessions) {
       const group = session.projectId && byProject.get(session.projectId);
-      if (group) group.push(this.storedSessionView(session));
+      if (!group) continue;
+      const view = this.storedSessionView(session);
+      if (!view.turns.length && session.turns.length) view.turns = session.turns;
+      group.push(view);
     }
     const byHost = new Map(hosts.map(host => [host.id, host]));
-    const candidates = projects.filter(project => !project.archivedAt && project.status !== 'archived' && project.status !== 'deleting')
-      .flatMap(project => byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id))
-        .map(session => ({ session, project })))
-      .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt) || a.session.id.localeCompare(b.session.id));
-    // Start Host observation independently of Box discovery and the Box history budget.
-    const hostReads = candidates.filter(({ project }) => project.workspaceId && project.runtimeId
-      && byHost.get(project.runtimeId)?.status === 'online').map(({ session }) => session);
-    const hostActivity = this.observeOverviewHistory(hostReads,
-      (session, deadline) => this.registeredHost?.history(session, undefined, 1, deadline), 6_000, signal);
-    const observations = await observationsPromise;
-    const boxReads = candidates.flatMap(({ session, project }) => {
-      const box = !project.workspaceId && project.sandbox ? observations.get(project.sandbox.id) : undefined;
-      return box?.status === 'ready' && project.sandboxOperation?.status !== 'running' ? [{ ...session, sandbox: box }] : [];
-    });
-    const [hostHistory, boxHistory] = await Promise.all([hostActivity,
-      this.observeOverviewHistory(boxReads, (session, deadline) => session.agentKind === 'claude-code'
-        ? this.claude?.snapshot(session.sandbox!.id, session.id, undefined, deadline, { limit: 1 }).then(result => result?.snapshot)
-        : this.sandbox?.history?.(session, { limit: 1, signal: deadline }), 4_000, signal),
+    const observableProjects = projects.filter(project => !project.archivedAt && project.status !== 'archived' && project.status !== 'deleting');
+    const boundSessions = (project: Project) => byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id));
+    const recentFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
+    // Observe Host terminal activity independently of Box discovery.
+    const hostReads = observableProjects.filter(project => project.workspaceId && project.runtimeId
+      && byHost.get(project.runtimeId)?.status === 'online').flatMap(boundSessions).sort(recentFirst);
+    const [observations, history] = await Promise.all([
+      observationsPromise,
+      this.observeOverviewHistory(hostReads, (session, deadline) => this.registeredHost?.history(session, undefined, 1, deadline), 6_000, signal),
     ]);
-    const nativeActivity = new Map([...hostHistory, ...boxHistory]);
+    const target = refreshHistory && ids.length === 1 ? observableProjects[0] : undefined;
+    const box = target && !target.workspaceId && target.sandbox ? observations.get(target.sandbox.id) : undefined;
+    if (target && box?.status === 'ready' && target.sandboxOperation?.status !== 'running') {
+      // A manual refresh samples the most recently updated bindings.
+      const boxReads = boundSessions(target).sort(recentFirst).slice(0, 16);
+      const boxHistory = await this.observeOverviewHistory(boxReads, (session, deadline) => session.agentKind === 'claude-code'
+        ? this.claude?.snapshot(box.id, session.id, undefined, deadline, { limit: 1 }).then(result => result?.snapshot)
+        : this.sandbox?.history?.({ ...session, sandbox: box }, { limit: 1, signal: deadline }), 4_000, signal);
+      for (const [id, observation] of boxHistory) history.set(id, observation);
+    }
     return projects.map(project => {
       const sessions = byProject.get(project.id)!;
       if (includeSessions) sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       const box = project.sandbox && observations.get(project.sandbox.id);
       return projectOverview(project, sessions, {
-        includeSessions, nativeActivity, box: box?.status === 'unknown' ? undefined : box,
+        includeSessions, history, box: box?.status === 'unknown' ? undefined : box,
         host: project.runtimeId ? byHost.get(project.runtimeId) : undefined,
       });
     });
@@ -1856,17 +1859,22 @@ export class SessionManager {
   private async observeOverviewHistory(sessions: Session[],
     read: (session: Session, signal: AbortSignal) => Promise<Pick<SessionTurnPage, 'turns'> | undefined> | undefined,
     readTimeout: number, signal?: AbortSignal) {
-    const activity = new Map<string, { at: string; status: Session['status'] }>();
+    const activity = new Map<string, OverviewHistoryObservation | null>();
     const deadline = AbortSignal.any([AbortSignal.timeout(12_000), ...(signal ? [signal] : [])]);
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, sessions.length) }, async () => {
       while (next < sessions.length && !deadline.aborted) {
         const session = sessions[next++];
         const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(readTimeout)]);
-        const history = read(session, readSignal);
-        const page = history && await abortable(history, readSignal).catch(() => undefined);
-        const at = page && latestTurnActivityAt(page.turns);
-        if (page && at) activity.set(session.id, { at, status: sessionStatusFromTurns(page.turns) });
+        try {
+          const history = read(session, readSignal);
+          const page = history && await abortable(history, readSignal);
+          activity.set(session.id, page ? {
+            at: latestTurnActivityAt(page.turns), status: sessionStatusFromTurns(page.turns), observedAt: new Date().toISOString(),
+          } : null);
+        } catch {
+          activity.set(session.id, null);
+        }
       }
     }));
     return activity;

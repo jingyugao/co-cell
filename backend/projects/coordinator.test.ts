@@ -369,6 +369,7 @@ test('project coordinator persists delivery, progress, handoff queue and unknown
   assert.deepEqual(overview.latestProgress, result.reports[0]);
   assert.equal(overview.activity, 'working');
   assert.equal(overview.lastActivityAt, overview.latestProgress.reportedAt);
+  assert.equal(overview.activitySource, 'coordinator_progress');
   assert.deepEqual(overview.delivery, { queued: 0, submitting: 0, accepted: 2, unknown: 0 });
   assert.deepEqual(overview.attentionReasons, ['reported_blocker']);
   const handoff = await service.handoff(id, next, 'handoff.md');

@@ -3,7 +3,7 @@ import { constants as bufferConstants } from 'node:buffer';
 import { z } from 'zod';
 import type { AgentKind, Session, Settings, Turn } from '../../protocol/types.js';
 import type { UserInputRequest } from '../../protocol/user-input-types.js';
-import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeWriterState, type ClaudeWriterState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
+import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeWriterState, type ClaudeWriterChange, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import { mapAppServerTurn } from '../execution/container-runtime.js';
 import { claudeModelDefaults, claudeModelRequest } from '../execution/claude-box.js';
@@ -131,9 +131,9 @@ export class RegisteredHostExecution {
     await this.request(session, { action: 'stop', sessionId: session.id, agentKind: session.agentKind ?? 'codex', requestId });
   }
 
-  async changeClaudeWriter(session: Session, mode: ClaudeWriterState['mode'], confirmUnanchored?: true) {
+  async changeClaudeWriter(session: Session, change: ClaudeWriterChange) {
     return verify(z.object({ claudeWriter: claudeWriterState }),
-      await this.request(session, { action: 'claude-writer', sessionId: session.id, agentKind: 'claude-code', mode, confirmUnanchored }));
+      await this.request(session, { action: 'claude-writer', sessionId: session.id, agentKind: 'claude-code', ...change }));
   }
 
   private request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {

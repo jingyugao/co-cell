@@ -260,29 +260,46 @@ test('registered Host imports selected conversations with stable per-row request
 });
 
 test('WSL Claude handoff keeps a draft and prevents sending while the terminal owns the session', async ({ page, ui }) => {
+  const terminateExternal = 'a'.repeat(64);
   const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
     runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
     hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['claude-code'] } };
   ui.projects.set(project.id, project);
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code', archivedAt: null,
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'terminal' } };
+    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'cocell' } };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
   const requests = [];
+  let submissions = 0;
+  await page.route('**/api/sessions/old-session/turns', route => {
+    submissions++;
+    return route.fulfill({ status: 409, json: { error: '本机终端正在使用这个会话', code: 'SESSION_ACTIVE' } });
+  });
   await page.route('**/api/sessions/old-session/claude-writer', route => {
-    const { mode, confirmUnanchored } = route.request().postDataJSON();
-    requests.push({ mode, confirmUnanchored });
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    const { mode } = body;
     session.claudeWriter = { mode, owner: 'idle' };
     return route.fulfill({ json: { claudeWriter: session.claudeWriter } });
   });
   await page.goto('/sessions/old-session');
-  await expect(page.getByText('本机 Claude 进程正在占用')).toBeVisible();
-  await expect(button(page, '退出终端后接回网页')).toBeDisabled();
-  session.claudeWriter = { mode: 'cocell', owner: 'cocell' };
-  await page.reload();
   await expect(page.getByText('CoCell 持有写入权')).toBeVisible();
   await ui.editor.fill('保留草稿');
+  const blocked = page.waitForResponse(response => response.url().endsWith('/old-session/turns') && response.status() === 409);
+  await button(page, '发送任务').click();
+  await blocked;
+  await expect(ui.editor).toBeEnabled();
+  await expect(ui.editor).toHaveValue('保留草稿');
+  session.claudeWriter = { mode: 'terminal', owner: 'terminal', headUuid: session.threadId, terminateExternal };
+  await page.reload();
+  await expect(page.getByText('本机终端正在使用这个会话', { exact: true })).toBeVisible();
+  await expect(button(page, '发送任务')).toBeDisabled();
+  await expect(ui.editor).toHaveValue('保留草稿');
+  expect(requests).toEqual([]);
+  await button(page, '结束本机 Claude 进程并接回网页').click();
+  await expect(button(page, '发送任务')).toBeEnabled();
+  await expect(ui.editor).toHaveValue('保留草稿');
   await button(page, '交给终端').click();
   await expect(page.getByText('claude --resume ' + session.threadId)).toBeVisible();
   await expect(button(page, '发送任务')).toBeDisabled();
@@ -293,8 +310,8 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
   page.once('dialog', dialog => dialog.accept());
   await button(page, '退出终端后接回网页').click();
   await expect(button(page, '发送任务')).toBeEnabled();
-  expect(requests).toEqual([{ mode: 'terminal', confirmUnanchored: undefined }, { mode: 'cocell', confirmUnanchored: true }]);
-  expect(ui.count('POST', '/api/sessions/old-session/turns')).toBe(0);
+  expect(requests).toEqual([{ mode: 'cocell', terminateExternal }, { mode: 'terminal' }, { mode: 'cocell', confirmUnanchored: true }]);
+  expect(submissions).toBe(1);
 });
 
 test('WSL Claude pagination loads older history after empty SSE and refreshes it on revision changes', async ({ page, ui }) => {

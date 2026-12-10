@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { readClaudeModelSettings } from './model-settings.mjs';
 import { claudeSteerCorrections, createClaudeHistoryReader, createClaudeNotificationReader, mergeClaudeHistory, readClaudeConversationHead, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
-import { observeClaudeWriters } from './native-writer.mjs';
+import { findClaudeWriters, stopClaudeWriters } from './native-writer.mjs';
 import { createClaudeBackgroundTasks } from './background-tasks.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -160,20 +160,29 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       throw error;
     }
   }
-  async function writerState(state) {
+  function workerGroups() {
+    return new Set([...allWorkers].map(worker => worker.child.pid));
+  }
+  async function observeWriter(state) {
     const worker = workers.get(state.id);
     const own = worker && !worker.exited;
-    let owner;
+    const writer = { mode: state.writer?.mode ?? 'cocell', headUuid: state.writer?.headUuid, owner: 'unknown' };
     try {
-      const external = state.threadId && await observeClaudeWriters(configDirectory, state.threadId, own ? worker.child.pid : undefined);
-      owner = external ? (own ? 'conflict' : 'terminal') : (own ? 'cocell' : 'idle');
-    } catch { owner = 'unknown'; }
-    return { mode: state.writer?.mode ?? 'cocell', owner, headUuid: state.writer?.headUuid };
+      const external = state.threadId ? await findClaudeWriters(configDirectory, state.threadId, workerGroups(), claude) : [];
+      writer.owner = external.length ? (own ? 'conflict' : 'terminal') : (own ? 'cocell' : 'idle');
+      if (external.length && external.every(process => process.executable)) {
+        writer.terminateExternal = createHash('sha256').update(JSON.stringify([epoch, state.id, state.threadId, external])).digest('hex');
+      }
+      return { writer, external };
+    } catch { return { writer, external: [] }; }
+  }
+  async function writerState(state) {
+    return (await observeWriter(state)).writer;
   }
   function checkWriter(writer) {
     if (writer.owner === 'unknown') throw failure(409, '无法确认 Claude 当前写入方，请稍后重试', 'ACTIVITY_UNKNOWN');
     if (writer.owner === 'terminal' || writer.owner === 'conflict')
-      throw failure(409, '此 Claude 会话正在被本机进程占用。请先退出对应的 Claude 终端。', 'SESSION_ACTIVE');
+      throw failure(409, '本机终端正在使用这个会话', 'SESSION_ACTIVE');
   }
   async function requireWebWriter(state) {
     if (!local || !state.threadId) return;
@@ -183,24 +192,32 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (state.writer?.mode === 'terminal')
       throw failure(409, '此会话已交给终端。请先退出终端，再在网页接回写入权。', 'SESSION_ACTIVE');
   }
-  async function changeWriter(state, mode, confirmUnanchored) {
+  async function changeWriter(state, { mode, confirmUnanchored, terminateExternal }) {
     if (!state?.threadId) throw failure(404, '原生会话不存在');
-    const writer = await writerState(state);
-    checkWriter(writer);
+    const { writer, external } = await observeWriter(state);
+    await reconcileObservedWriter(state, writer);
+    if (!terminateExternal) checkWriter(writer);
+    else if (terminateExternal !== writer.terminateExternal)
+      throw failure(409, '本机 Claude 进程身份已变化或无法确认，请刷新会话状态后重试。', 'ACTIVITY_UNKNOWN');
     if (workers.get(state.id)?.active || state.turns.some(turn => turn.status === 'running' ||
       turn.userInputRequests?.some(request => ['queued', 'sending'].includes(request.deliveryStatus))) ||
       state.steers?.some(steer => steer.status === 'sending'))
       throw failure(409, '请等待 CoCell 回合及待发送输入处理完毕，再切换 Claude 写入方。', 'SESSION_ACTIVE');
+    if (mode === 'cocell' && state.writer?.mode === 'terminal' && !state.writer.headUuid && !confirmUnanchored)
+      throw failure(409, '缺少网页最后写入的 Claude 历史锚点，请先核对原生历史并确认接回。', 'ACTIVITY_UNKNOWN');
+    if (terminateExternal) {
+      try { await stopClaudeWriters(configDirectory, state.threadId, external, workerGroups); }
+      catch { throw failure(409, '无法确认已结束对应的本机 Claude 进程，网页暂不能写入。', 'ACTIVITY_UNKNOWN'); }
+      checkWriter(await writerState(state));
+    }
     const worker = workers.get(state.id);
     if (worker) await retireWorker(state, worker);
     checkWriter(await writerState(state));
     if (writer.mode === mode && mode === 'terminal') return { claudeWriter: { ...writer, owner: 'idle' } };
-    if (mode === 'cocell' && writer.mode === 'terminal' && !writer.headUuid && !confirmUnanchored)
-      throw failure(409, '缺少网页最后写入的 Claude 历史锚点，请先核对原生历史并确认接回。', 'ACTIVITY_UNKNOWN');
     let head;
     try {
       head = await readClaudeConversationHead(configDirectory, state.cwd, state.threadId,
-        writer.headUuid);
+        state.writer?.headUuid);
     } catch { throw failure(409, '无法确认 Claude 原生会话父链，写入方保持不变。', 'ACTIVITY_UNKNOWN'); }
     if (!head.follows)
       throw failure(409, '终端历史已切换到另一条父链。请在终端恢复交接时的分支，再接回网页。', 'BRANCH_DIVERGED');
@@ -826,13 +843,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure(400, '请求格式无效');
     if (group === 'sessions' && action === 'writer') {
       if (!local) throw failure(404, '未找到');
-      if (!['terminal', 'cocell'].includes(body.mode) || Object.keys(body).some(key => !['mode', 'confirmUnanchored'].includes(key))
-        || (body.confirmUnanchored !== undefined && (body.mode !== 'cocell' || body.confirmUnanchored !== true))) throw failure(400, '写入方无效');
-      return locked(id, async () => {
-        const state = sessions.get(id);
-        if (state) await reconcileObservedWriter(state);
-        return changeWriter(state, body.mode, body.confirmUnanchored);
-      });
+      if (!['terminal', 'cocell'].includes(body.mode) || Object.keys(body).some(key => !['mode', 'confirmUnanchored', 'terminateExternal'].includes(key))
+        || (body.confirmUnanchored !== undefined && (body.mode !== 'cocell' || body.confirmUnanchored !== true))
+        || (body.terminateExternal !== undefined && (body.mode !== 'cocell' || typeof body.terminateExternal !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(body.terminateExternal)))) throw failure(400, '写入方无效');
+      return locked(id, () => changeWriter(sessions.get(id), body));
     }
     if (local && group === 'sessions' && action === 'import') {
       if (Object.keys(body).some(key => key !== 'sourceNativeId')) throw failure(400, '请求格式无效');

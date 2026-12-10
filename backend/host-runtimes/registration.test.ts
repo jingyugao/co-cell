@@ -164,7 +164,9 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   await once(ws, 'message');
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
-  let writer = { mode: 'cocell', owner: 'idle' };
+  const terminateExternal = 'a'.repeat(64);
+  let writer: { mode: string; owner: string; terminateExternal?: string } = { mode: 'cocell', owner: 'idle' };
+  const writerRequests: unknown[] = [];
   let claudeNextCursor: string | null = 'before:first';
   let holdHistory = false;
   let historyRevision = '1'.repeat(64);
@@ -186,7 +188,10 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     }
     if (operation.action === 'submit') submitted.push(operation);
     if (operation.action.startsWith('claude-background-')) backgroundReads.push(operation);
-    if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
+    if (operation.action === 'claude-writer') {
+      writerRequests.push(operation.terminateExternal);
+      writer = { mode: operation.mode, owner: 'idle' };
+    }
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
       : operation.action === 'claude-background-tasks' ? { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] }
@@ -320,7 +325,15 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           } finally { controller.abort(); holdFragment = false; }
         });
       }
-      assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
+      writer = { mode: 'terminal', owner: 'terminal', terminateExternal };
+      const occupied = await (await f.request(path, 'GET', operator)).json();
+      assert.deepEqual(occupied.claudeWriter, writer);
+      const reattached = await f.request(path + '/claude-writer', 'POST', operator, {
+        mode: 'cocell', terminateExternal: occupied.claudeWriter.terminateExternal,
+      });
+      assert.equal(reattached.status, 200);
+      assert.deepEqual((await reattached.json()).claudeWriter, { mode: 'cocell', owner: 'idle' });
+      assert.deepEqual(writerRequests, [undefined, terminateExternal]);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');
     const rejected = await f.request(path, 'PATCH', operator, { settings: { model: 'hidden', modelEntryId: 'hidden' } });

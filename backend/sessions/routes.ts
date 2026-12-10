@@ -4,7 +4,7 @@ import { HttpError } from '../../util/errors.js';
 import { streamSSE } from 'hono/streaming';
 import { claudeEffortLevels, SESSION_ACTIVITY_BATCH_LIMIT, type AppConfig, type StreamMessage, type SubmitTurnResponse } from '../../protocol/types.js';
 import type { SessionManager } from './manager.js';
-import { claudeWriterMode } from '../../protocol/runtime-connector.js';
+import { claudeWriterChange } from '../../protocol/runtime-connector.js';
 import { claudeBackgroundLogQuery, claudeBackgroundTaskId } from '../../protocol/claude-background-tasks.js';
 
 const settingsSchema = z.object({
@@ -106,10 +106,9 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
     return c.json({ ok: true });
   });
   app.post('/api/sessions/:id/claude-writer', async c => {
-    const { mode, confirmUnanchored } = z.strictObject({ mode: claudeWriterMode, confirmUnanchored: z.literal(true).optional() })
-      .refine(value => !value.confirmUnanchored || value.mode === 'cocell').parse(await c.req.json());
+    const change = claudeWriterChange.parse(await c.req.json());
     await requireSessionExecution(c.req.param('id'));
-    return c.json(await manager.changeClaudeWriter(c.req.param('id'), mode, confirmUnanchored));
+    return c.json(await manager.changeClaudeWriter(c.req.param('id'), change));
   });
   app.post('/api/sessions/:id/turns/:turnId/user-input/:requestId', async c => {
     const { answer, answers } = z.object({ answer: z.string().trim().min(1).max(20_000), answers: z.array(z.string().trim().min(1).max(20_000)).min(1).max(10).optional() }).strict().parse(await c.req.json());

@@ -260,7 +260,8 @@ export class ConnectorExecution {
       signal.throwIfAborted();
       if (operation.action === 'claude-writer') {
         if (!binding) throw new HostOperationError(404, 'NATIVE_NOT_FOUND', 'Claude 原生会话尚未绑定');
-        return this.claudeCall(workspace, path + '/writer', signal, { mode: operation.mode, confirmUnanchored: operation.confirmUnanchored });
+        const { mode, confirmUnanchored, terminateExternal } = operation;
+        return this.claudeCall(workspace, path + '/writer', signal, { mode, confirmUnanchored, terminateExternal });
       }
       if (operation.action === 'import') {
         const { sourceNativeId, sessionId, requestId } = operation;

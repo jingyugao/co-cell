@@ -84,10 +84,22 @@ export type NativeConversationImportResult = {
   code?: string;
 };
 export const claudeWriterMode = z.enum(['cocell', 'terminal']);
+const terminateExternal = z.string().regex(/^[a-f0-9]{64}$/).optional();
+const claudeWriterChangeFields = {
+  mode: claudeWriterMode,
+  confirmUnanchored: z.literal(true).optional(),
+  terminateExternal,
+};
+const claudeWriterChangeBody = z.strictObject(claudeWriterChangeFields);
+export type ClaudeWriterChange = z.infer<typeof claudeWriterChangeBody>;
+const validClaudeWriterChange = (value: ClaudeWriterChange) =>
+  value.mode === 'cocell' || (!value.confirmUnanchored && !value.terminateExternal);
+export const claudeWriterChange = claudeWriterChangeBody.refine(validClaudeWriterChange);
 export const claudeWriterState = z.object({
   mode: claudeWriterMode,
   owner: z.enum(['idle', 'cocell', 'terminal', 'conflict', 'unknown']),
   headUuid: z.uuid().optional(),
+  terminateExternal,
 });
 export type ClaudeWriterState = z.infer<typeof claudeWriterState>;
 export const nativeConversationDiscovery = operation.extend({ cursor });
@@ -110,15 +122,15 @@ export const executionOperation = z.discriminatedUnion('action', [
   conversation.extend({ action: z.literal('claude-background-tasks'), agentKind: z.literal('claude-code'), nativeId: z.uuid().optional() }),
   conversation.extend({ action: z.literal('claude-background-log'), agentKind: z.literal('claude-code'), nativeId: z.uuid().optional(),
     taskId: claudeBackgroundTaskId, ...claudeBackgroundLogQuery.shape }),
-  conversation.extend({ action: z.literal('claude-writer'), agentKind: z.literal('claude-code'), mode: claudeWriterMode,
-    confirmUnanchored: z.literal(true).optional() }),
+  conversation.extend({ action: z.literal('claude-writer'), agentKind: z.literal('claude-code'), ...claudeWriterChangeFields }),
   mutation.extend({ action: z.literal('submit'), prompt: z.string().min(1).max(200_000), claudeConfig: claudeConfig.optional(),
     codexModel: z.string().min(1).max(200).optional() }),
   mutation.extend({ action: z.literal('stop') }),
   mutation.extend({ action: z.literal('answer'), turnId: z.string().min(1).max(191), inputId: z.string().min(1).max(191),
     answers: z.array(z.string().min(1).max(20_000)).min(1).max(10), claudeConfig: claudeConfig.optional() }),
 ]).refine(value => (!('claudeConfig' in value && value.claudeConfig) || value.agentKind === 'claude-code')
-  && (!('codexModel' in value && value.codexModel) || value.agentKind === 'codex'));
+  && (!('codexModel' in value && value.codexModel) || value.agentKind === 'codex')
+  && (value.action !== 'claude-writer' || validClaudeWriterChange(value)));
 export type HostExecutionOperation = z.infer<typeof executionOperation>;
 export const readsClaudeBackground = (action: HostExecutionOperation['action']) =>
   action === 'claude-background-tasks' || action === 'claude-background-log';

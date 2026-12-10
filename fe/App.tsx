@@ -397,9 +397,9 @@ export default function App() {
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
   const claudeWriter = hostProject ? session?.claudeWriter : undefined;
-  const claudeTerminalHandoff = claudeWriter && (claudeWriter.mode === 'terminal' || ['terminal', 'conflict'].includes(claudeWriter.owner));
-  const claudeWriterBlocked = claudeWriter && (session?.historyError || claudeWriter.mode === 'terminal'
-    || ['terminal', 'conflict', 'unknown'].includes(claudeWriter.owner));
+  const claudeTerminalOccupied = claudeWriter?.owner === 'terminal' || claudeWriter?.owner === 'conflict';
+  const claudeTerminalHandoff = claudeWriter?.mode === 'terminal' || claudeTerminalOccupied;
+  const claudeWriterBlocked = claudeWriter && (session?.historyError || claudeTerminalHandoff || claudeWriter.owner === 'unknown');
   const sessionId = session?.id;
   const sessionTitle = session?.title;
   useEffect(() => {
@@ -733,6 +733,10 @@ export default function App() {
     } catch (err) {
       if (!selectionCurrent(target?.id ?? selected)) return;
       const reason = message(err);
+      if (hostProject && target?.agentKind === 'claude-code' && err instanceof ApiError && err.code === 'SESSION_ACTIVE') {
+        setError(reason);
+        return;
+      }
       // Keep the submission visible in browser memory when the response is lost or
       // rejected; the server outcome may be uncertain until history is refreshed.
       if (target && !(config?.capabilities.nativeWebSocket && target.agentKind !== 'claude-code' && target.settings.executionMode === 'sandbox')) {
@@ -752,15 +756,15 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function stop() { if (!session || (projectReadOnly && !projectDeleting)) return; setBusy(true); try { if (nativeEnabled && !projectDeleting) await native.stop(); else await api(`/api/sessions/${session.id}/stop`, { method: 'POST' }); } catch (err) { setError(message(err)); } finally { setBusy(false); } }
-  async function changeClaudeWriter(mode: NonNullable<Session['claudeWriter']>['mode']) {
+  async function changeClaudeWriter(mode: NonNullable<Session['claudeWriter']>['mode'], terminateExternal?: string) {
     if (!session || !claudeWriter || busy || running || archivedSession || projectReadOnly) return;
-    const unanchored = mode === 'cocell' && claudeWriter.mode === 'terminal' && !claudeWriter.headUuid;
-    if (unanchored && !window.confirm('此会话缺少先前的交接锚点。请先在终端核对原生历史并退出 Claude。确认以当前原生历史为起点接回网页？')) return;
+    const unanchored = mode === 'cocell' && claudeTerminalHandoff && !claudeWriter.headUuid;
+    if (unanchored && !window.confirm('此会话缺少先前的交接锚点。请核对原生历史。确认以当前原生历史为起点接回网页？')) return;
     const id = session.id;
     setBusy(true); setError('');
     try {
       const result = await api<Pick<Session, 'claudeWriter'>>(`/api/sessions/${id}/claude-writer`, {
-        method: 'POST', body: JSON.stringify({ mode, ...(unanchored && { confirmUnanchored: true }) }),
+        method: 'POST', body: JSON.stringify({ mode, terminateExternal, ...(unanchored && { confirmUnanchored: true }) }),
       });
       if (selectionCurrent(id)) setSession(current => current?.id === id ? { ...current, ...result } : current);
     } catch (err) { if (selectionCurrent(id)) setError(message(err)); }
@@ -927,16 +931,17 @@ export default function App() {
         <div className="composer-area">{claudeWriter && session?.threadId && <div className="project-entry-status" role="status">
           <strong>{session.historyError ? 'Claude 写入状态暂不可用' : {
             cocell: 'CoCell 持有写入权',
-            terminal: '本机 Claude 进程正在占用',
-            conflict: 'CoCell 和本机 Claude 同时占用，请退出本机 Claude',
+            terminal: '本机终端正在使用这个会话',
+            conflict: '本机终端正在使用这个会话',
             unknown: '无法确认 Claude 写入方',
             idle: claudeWriter.mode === 'terminal' ? '已交给终端，当前空闲' : '网页可写，当前空闲',
           }[claudeWriter.owner]}</strong>
-          {claudeWriter.mode === 'terminal' && <><span>请关闭旧进程并重新运行</span><code>claude --resume {session.threadId}</code></>}
+          {claudeWriter.mode === 'terminal' && claudeWriter.owner === 'idle' && <code>claude --resume {session.threadId}</code>}
+          {claudeTerminalOccupied && !claudeWriter.terminateExternal && <span>请在本机退出此会话后接回网页</span>}
           {!session.historyError && <button type="button" disabled={busy || running || archivedSession || projectReadOnly
-            || ['terminal', 'conflict', 'unknown'].includes(claudeWriter.owner)}
-            onClick={() => void changeClaudeWriter(claudeTerminalHandoff ? 'cocell' : 'terminal')}>
-            {claudeTerminalHandoff ? '退出终端后接回网页' : '交给终端'}
+            || claudeWriter.owner === 'unknown' || (claudeTerminalOccupied && !claudeWriter.terminateExternal)}
+            onClick={() => void changeClaudeWriter(claudeTerminalHandoff ? 'cocell' : 'terminal', claudeWriter.terminateExternal)}>
+            {claudeTerminalOccupied ? '结束本机 Claude 进程并接回网页' : claudeTerminalHandoff ? '退出终端后接回网页' : '交给终端'}
           </button>}
         </div>}{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
           {environmentPending ? <><span className="spinner" aria-hidden="true" /><span>{project?.sandboxOperation?.kind === 'resume' || project?.sandbox?.status === 'paused' ? '正在恢复环境' : '正在准备环境'}，可以先输入任务…</span></>

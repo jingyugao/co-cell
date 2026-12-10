@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { appendFile, mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -333,6 +335,7 @@ test('local Claude direct import merges notifications read-only and hands off a 
   const calls = join(root, 'adapter-calls'), registry = join(config, 'sessions');
   const token = 'x'.repeat(40), previousConfig = process.env.CLAUDE_CONFIG_DIR;
   let host;
+  const terminals = [];
   const fsPromises = createRequire(import.meta.url)('node:fs/promises');
   try {
     await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(registry);
@@ -402,7 +405,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 });
 `, { mode: 0o755 });
     process.env.CLAUDE_CONFIG_DIR = config;
-    const start = () => startClaudeAcpHost({ directory: state, workspace, command: adapter, localToken: token, port: 0 });
+    const start = () => startClaudeAcpHost({ directory: state, workspace, command: adapter, claude: process.execPath, localToken: token, port: 0 });
     host = await start();
     const request = (path, body) => fetch(`http://127.0.0.1:${host.port}${path}`, { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const listed = await (await request('/conversations/list', {})).json();
@@ -496,13 +499,30 @@ createInterface({ input: process.stdin }).on('line', line => {
         resume();
       }
     });
-    const writer = (mode, confirmUnanchored) => request(`/sessions/${webId}/writer`, { mode, confirmUnanchored });
+    const writer = (mode, confirmUnanchored, terminateExternal) => request(`/sessions/${webId}/writer`, { mode, confirmUnanchored, terminateExternal });
+    const launchTerminal = async ({ ignoreTerm = false } = {}) => {
+      const child = spawn(process.execPath, ['-e', `
+        ${ignoreTerm ? "process.on('SIGTERM', () => {});" : ''}
+        console.log('ready'); setInterval(() => {}, 1000);
+      `], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const exited = once(child, 'exit');
+      terminals.push({ child, exited });
+      await once(child.stdout, 'data');
+      const stat = await readFile(`/proc/${child.pid}/stat`, 'utf8');
+      const row = { pid: child.pid, sessionId: nativeId, procStart: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19],
+        entrypoint: 'cli', kind: 'interactive' };
+      const register = (overrides = {}) => writeFile(join(registry, child.pid + '.json'), JSON.stringify({ ...row, ...overrides }));
+      await register();
+      return { child, exited, register };
+    };
     const pidFile = join(registry, process.pid + '.json');
     const stat = await readFile('/proc/self/stat', 'utf8');
     const procStart = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
     const registerTerminal = () => writeFile(pidFile, JSON.stringify({ pid: process.pid, sessionId: nativeId, procStart }));
     await registerTerminal();
-    assert.equal((await read()).claudeWriter.owner, 'conflict');
+    const conflictWriter = (await read()).claudeWriter;
+    assert.equal(conflictWriter.owner, 'conflict');
+    assert.equal(conflictWriter.terminateExternal, undefined, 'the ACP host itself cannot be signalled as a CLI');
     assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).writer.mode, 'terminal', 'observed conflict persists reattach requirement');
     assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).writer.headUuid, webHead.uuid, 'successful web turn persists its native head');
     const sameMode = await writer('cocell');
@@ -518,22 +538,50 @@ createInterface({ input: process.stdin }).on('line', line => {
     const rejected = await writer('cocell');
     assert.equal(rejected.status, 409);
     assert.equal((await rejected.json()).code, 'BRANCH_DIVERGED', 'reattach checks the last web head, not the older handoff head');
+    await t.test('the external CLI must still match the confirmed identity; a divergent head stays read-only after exit', async () => {
+      const { child, exited, register } = await launchTerminal();
+      const blockedPrompt = { ...prompt, id: randomUUID(), prompt: 'must never be replayed' };
+      const bytes = await readFile(transcript);
+      assert.equal((await request(`/sessions/${webId}/turns`, blockedPrompt)).status, 409);
+      assert.equal((await writer('cocell')).status, 409);
+      const observed = (await read()).claudeWriter;
+      assert.equal(observed.owner, 'terminal');
+      assert.match(observed.terminateExternal ?? '', /^[a-f0-9]{64}$/);
+      assert.equal((await writer('terminal', undefined, observed.terminateExternal)).status, 400);
+      assert.equal(child.kill(0), true);
+      for (const mismatch of [{ sessionId: wrongId }, { procStart: '0' }, { entrypoint: 'sdk-ts' }]) {
+        await register(mismatch);
+        assert.equal((await writer('cocell', undefined, observed.terminateExternal)).status, 409);
+        assert.equal(child.kill(0), true);
+      }
+      await register();
+      const result = await writer('cocell', undefined, observed.terminateExternal);
+      assert.equal(result.status, 409);
+      assert.equal((await result.json()).code, 'BRANCH_DIVERGED');
+      assert.deepEqual(await exited, [null, 'SIGTERM']);
+      assert.equal((await read()).claudeWriter.mode, 'terminal');
+      assert.equal((await request(`/sessions/${webId}/turns`, blockedPrompt)).status, 409);
+      assert.deepEqual(await readFile(transcript), bytes);
+      assert.ok(!(await read()).turns.some(turn => turn.id === blockedPrompt.id));
+    });
     await appendFile(transcript, encode([{ ...webHead, uuid: randomUUID(), parentUuid: webHead.uuid, message: { content: 'correct branch' } }]));
     const release = await writer('terminal');
     assert.equal(release.status, 200);
     assert.deepEqual((await release.json()).claudeWriter, { mode: 'terminal', owner: 'idle', headUuid: webHead.uuid });
     await host.close(); host = await start();
     assert.equal((await read()).claudeWriter.mode, 'terminal');
-    await registerTerminal();
-    assert.equal((await read()).claudeWriter.owner, 'terminal');
+    const terminal = await launchTerminal({ ignoreTerm: true });
+    const occupied = (await read()).claudeWriter;
+    assert.equal(occupied.owner, 'terminal');
     const blocked = await request(`/sessions/${webId}/turns`, { ...prompt, id: randomUUID() });
     assert.equal(blocked.status, 409);
     assert.equal((await blocked.json()).code, 'SESSION_ACTIVE');
     assert.equal((await writer('cocell')).status, 409);
     const cli = { ...webHead, uuid: randomUUID(), parentUuid: webHead.uuid, message: { content: 'resumed on web' } };
     await appendFile(transcript, encode([cli]));
-    await unlink(pidFile);
-    assert.equal((await writer('cocell')).status, 200);
+    assert.equal((await writer('cocell', undefined, occupied.terminateExternal)).status, 200);
+    assert.deepEqual(await terminal.exited, [null, 'SIGKILL']);
+    assert.equal((await read()).claudeWriter.mode, 'cocell');
     const nextId = randomUUID();
     const next = await request(`/sessions/${webId}/turns`, { ...prompt, id: nextId, prompt: 'resumed on web' });
     assert.equal(next.status, 200);
@@ -617,6 +665,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       assert.deepEqual(await readFile(transcript), bytes);
     });
   } finally {
+    for (const { child, exited } of terminals) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    }
     await host?.close();
     if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfig;
     await rm(root, { recursive: true, force: true });

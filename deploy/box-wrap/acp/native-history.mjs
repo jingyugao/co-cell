@@ -54,6 +54,27 @@ function contentParts(record) {
 }
 const validTimestamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 
+export function createClaudeCompletionReader(configDirectory) {
+  const cache = new Map();
+  return async (cwd, sessionId) => {
+    const path = transcriptPath(configDirectory, cwd, sessionId);
+    const entry = await readTranscript(path, bytes => {
+      let head;
+      for (const record of transcriptRecords(bytes, cwd, sessionId, true)) {
+        if (record.isMeta || record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
+        if (record.type === 'assistant' || record.type === 'user') head = record;
+      }
+      if (head?.type === 'assistant' && head.sessionId === sessionId && head.message?.stop_reason === 'end_turn'
+        && head.message.model !== '<synthetic>' && validTimestamp(head.timestamp)
+        && contentParts(head)?.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())) return head.timestamp;
+    }, cache.get(path), 64 * 1024 * 1024);
+    cache.delete(path);
+    cache.set(path, entry);
+    if (cache.size > 40) cache.delete(cache.keys().next().value);
+    return entry.value;
+  };
+}
+
 /** Read a native Claude transcript without starting Claude or changing its files. */
 export async function readClaudeNativeHistory(configDirectory, cwd, sessionId) {
   const { value } = await readTranscript(transcriptPath(configDirectory, cwd, sessionId),

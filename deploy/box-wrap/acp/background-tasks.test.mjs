@@ -88,6 +88,24 @@ else process.exit(5);
   const cli = await readLog('project-job');
   await appendFile(log, 'cli next\n');
   assert.equal((await readLog('project-job', cli.cursor)).text, 'cli next\n');
+  const jobDir = join(config, 'projects', childCwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(jobDir);
+  const jobTranscript = join(jobDir, jobSession + '.jsonl');
+  const jobRow = value => row({ sessionId: jobSession, ...value });
+  const prompt = randomUUID();
+  const reply = { type: 'assistant', parentUuid: prompt, message: { model: 'gpt-6.2-sol',
+    stop_reason: 'end_turn', content: [{ type: 'text', text: 'Native report' }] } };
+  await writeFile(jobTranscript, jobRow({ type: 'user', uuid: prompt, parentUuid: null, message: { content: 'Run the task' } }) + jobRow(reply));
+  await writeFile(jobsFile, JSON.stringify([{ ...job, state: 'blocked', status: 'idle' }]));
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  const reported = (await list()).tasks.find(task => task.id === job.id);
+  assert.equal(reported.status, 'completed');
+  assert.equal(reported.action, undefined);
+  assert.equal((await readLog('project-job')).text, 'cli first\ncli next\n');
+  await appendFile(jobTranscript, jobRow({ type: 'user', message: { content: 'Continue' } }) + jobRow({ ...reply,
+    cwd: workspace, message: { ...reply.message, stop_reason: null } }));
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  assert.equal((await list()).tasks.find(task => task.id === job.id).status, 'waiting');
   await writeFile(jobsFile, JSON.stringify([{ ...job, state: 'done', pid: undefined }]));
   await new Promise(resolve => setTimeout(resolve, 1600));
   const finished = await list();

@@ -5,7 +5,7 @@ import { open, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { createClaudeTaskHistoryReader } from './native-history.mjs';
+import { createClaudeCompletionReader, createClaudeTaskHistoryReader } from './native-history.mjs';
 import { observeClaudeWriters } from './native-writer.mjs';
 
 const exec = promisify(execFile);
@@ -116,6 +116,7 @@ async function filePage({ file, stat }, key, cursor) {
 
 export function createClaudeBackgroundTasks({ workspace, configDirectory, command, env }) {
   const readHistory = createClaudeTaskHistoryReader(configDirectory);
+  const readCompletion = createClaudeCompletionReader(configDirectory);
   const recent = new Map();
   const tails = new Map();
   let cached, pending;
@@ -144,21 +145,31 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
               typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || !within(root, resolve(row.cwd))) continue;
           const cwd = await realpath(row.cwd).catch(error => error.code === 'ENOENT' ? resolve(row.cwd) : undefined);
           if (!cwd || !within(root, cwd)) continue;
-          inScope.push(row);
+          inScope.push({ ...row, cwd });
         }
         // PTY-backed shell jobs can be working without a CLI-reported PID.
         const daemonReachable = inScope.some(row => active(statusOf(text(row.state))) && !row.pid)
           && await run(['daemon', 'status'], undefined, 1500).then(() => true, () => false);
-        rows = new Map();
-        for (const row of inScope) {
-          const job = cliJob(row, daemonReachable);
+        const latest = inScope.map(row => ({ row, job: cliJob(row, daemonReachable) }))
+          .sort((a, b) => order(a.job, b.job)).slice(0, taskLimit);
+        for (const { row, job } of latest) {
+          // Native CLI keeps its PTY alive for follow-up input after a turn ends.
+          // A prompt echoed in `claude logs` cannot establish completion.
+          if (job.sessionId && job.startedAt && !row.waitingFor
+            && (job.status === 'waiting' || (job.status === 'running' && row.status === 'idle'))) {
+            const endedAt = date(await readCompletion(row.cwd, job.sessionId).catch(() => undefined));
+            if (endedAt && endedAt >= job.startedAt) {
+              job.status = 'completed';
+              job.action = undefined;
+              job.lastActivityAt = [job.lastActivityAt, endedAt].filter(Boolean).sort().at(-1);
+            }
+          }
           const previous = recent.get(job.id)?.task;
           job.lastActivityAt ??= previous && (job.status !== previous.status || job.action !== previous.action) ?
             date(observedAt) : previous?.lastActivityAt ?? job.startedAt;
-          rows.set(job.id, job);
         }
         // Retain recent observations briefly when a job disappears without a terminal state.
-        const newest = [...rows.values()].sort(order).slice(0, taskLimit);
+        const newest = latest.map(({ job }) => job).sort(order);
         rows = new Map(newest.map(row => [row.id, row]));
         for (const row of newest) { recent.delete(row.id); recent.set(row.id, { seen: observedAt, task: row }); }
       } catch { rows = undefined; }
@@ -200,7 +211,7 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
         if (writer) status = reported === 'waiting' ? 'waiting' : 'running';
       }
       const task = { id: previous?.id ?? item.id, sessionId: previous?.sessionId ?? item.childSessionId ?? item.sessionId,
-        status, name: previous?.name ?? item.description, action: previous?.action ?? (active(status) ? item.description : undefined),
+        status, name: previous?.name ?? item.description, action: active(status) ? previous?.action ?? item.description : undefined,
         startedAt: previous?.startedAt ?? date(item.startedAt),
         lastActivityAt: [previous?.lastActivityAt, activity].filter(Boolean).sort().at(-1),
         summary: item.summary ?? previous?.summary };

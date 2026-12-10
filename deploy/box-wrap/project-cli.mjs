@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { readProxyOrigin } from './api-resource-client.mjs';
 
+function compact(text) {
+  const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
+  return line.length > 120 ? line.slice(0, 119) + '…' : line;
+}
+
 function printOverview(projects) {
-  const compact = (text) => {
-    const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
-    return line.length > 120 ? line.slice(0, 119) + '…' : line;
-  };
   if (!projects.length) console.log('没有可显示的项目');
   for (const project of projects) {
     const { id, name, status, activity, runtimeType, runtime, sessionCount, sessionCounts, delivery, latestProgress } = project;
@@ -24,20 +25,42 @@ function printOverview(projects) {
   }
 }
 
+function printResult({ requestId, messages, reports }) {
+  console.log(`请求 ${requestId}`);
+  const labels = { queued: '排队', submitting: '提交中', accepted: '已接收', unknown: '未知' };
+  for (const { status, kind, generation, sessionId, turnId, error } of messages) {
+    const details = [kind, generation && `generation ${generation}`, sessionId && `Session ${sessionId}`, turnId && `Turn ${turnId}`, error && compact(error)];
+    console.log(`  投递 ${labels[status] ?? status} · ${details.filter(Boolean).join(' · ')}`);
+  }
+  if (!messages.length) console.log('  暂无投递记录');
+  for (const { activity, summary, blockers, generation, reportedAt } of reports) {
+    console.log('  汇报 ' + [compact(activity), compact(summary), `generation ${generation}`, reportedAt].filter(Boolean).join(' · '));
+    if (blockers.length) console.log(`    阻塞 ${compact(blockers.join(' / '))}`);
+  }
+  if (!reports.length) console.log('  暂无汇报');
+}
+
 export async function projectCommand(args, context, { sandbox = false } = {}) {
   const { values, positionals: [action, ...selectors] } = parseArgs({ args, allowPositionals: true,
     options: { server: { type: 'string' }, json: { type: 'boolean' }, 'include-sessions': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      today: { type: 'boolean' }, 'time-zone': { type: 'string' },
       session: { type: 'string' }, message: { type: 'string' }, 'request-id': { type: 'string' }, 'message-id': { type: 'string' },
       generation: { type: 'string' }, summary: { type: 'string' }, activity: { type: 'string' }, blocker: { type: 'string', multiple: true },
       target: { type: 'string' }, document: { type: 'string' }, 'handoff-id': { type: 'string' } } });
   const usage = sandbox
     ? 'co-cell project list|overview|current|status|send|result|report|join|handoff|complete|resume [PROJECT] --session SESSION [--json]\nPROJECT defaults to the Box project. Use your own CoCell Session ID.\nsend: --message TEXT [--request-id UUID] [--message-id UUID]\nresult: --request-id UUID\nreport: --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\nhandoff: --generation N --target SESSION --document PATH\ncomplete: --generation N --handoff-id UUID\nresume: --generation N'
     : 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project ensure PROJECT [--session SESSION]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
-  if (values.help || !action) { console.log(usage + '\noverview/current/status: --include-sessions'); return; }
+  if (values.help || !action) { console.log(usage + '\noverview/current/status: --include-sessions\nlist/overview: --today [--time-zone Asia/Shanghai]'); return; }
   const single = ['current', 'status', 'ensure', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
   if (!['list', 'overview', ...single].includes(action) || action === 'list' && selectors.length ||
     single.includes(action) && selectors.length > 1) throw new Error(usage);
   if (sandbox && (values.server !== undefined || action === 'assign' || action === 'ensure')) throw new Error(usage);
+  if ((values.today && !['list', 'overview'].includes(action)) || (values['time-zone'] !== undefined && !values.today))
+    throw new Error('仅 list 和 overview 支持 --today [--time-zone TIME_ZONE]');
+  const calendar = values.today ? new Intl.DateTimeFormat('en-CA', {
+    timeZone: values['time-zone'] ?? 'Asia/Shanghai', dateStyle: 'short',
+  }) : undefined;
+  const today = calendar?.format(Date.now());
   const { request: transport, resolveDefaultProject, env = process.env } = await context(values);
   const caller = (projectId) => {
     if (sandbox ? values.session?.trim() : values.session) return values.session;
@@ -49,9 +72,9 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
   const sandboxSession = sandbox ? caller() : undefined;
   const request = (path, body) => transport(path, body, sandboxSession);
   const listProjects = () => request('/api/projects');
-  const readsOverview = ['overview', 'current', 'status'].includes(action);
+  const readsOverview = Boolean(calendar) || ['overview', 'current', 'status'].includes(action);
   let projects;
-  if (sandbox || !readsOverview || !selectors.length && action !== 'overview') projects = await listProjects();
+  if (sandbox || !readsOverview || !selectors.length && ['current', 'status'].includes(action)) projects = await listProjects();
   else projects = selectors.length ? await listProjects().catch(() => undefined) : [];
   if (sandbox) caller(projects[0]?.id);
   const select = (input) => {
@@ -68,7 +91,7 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
     selectors.push(await resolveDefaultProject(projects));
   }
   let output;
-  if (action === 'list') output = projects.map(({ id, name, status, runtimeType, workingDirectory }) => ({ id, name, status, runtimeType, workingDirectory }));
+  if (action === 'list' && !calendar) output = projects.map(({ id, name, status, runtimeType, workingDirectory }) => ({ id, name, status, runtimeType, workingDirectory }));
   else if (single.includes(action) && action !== 'current' && action !== 'status') {
     const id = select(selectors[0]);
     const base = `/api/projects/${encodeURIComponent(id)}`;
@@ -81,7 +104,18 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
     else if (action === 'send') {
       const requestId = values['request-id'] ?? randomUUID();
       output = await request(base + '/messages', { message: required(values.message, '--message'), requestId, messageId: values['message-id'] ?? requestId });
-    } else if (action === 'result') output = await request(base + '/messages/' + encodeURIComponent(required(values['request-id'], '--request-id')));
+    } else if (action === 'result') {
+      output = await request(base + '/messages/' + encodeURIComponent(required(values['request-id'], '--request-id')));
+      output.found ??= Boolean(output.messages.length || output.reports.length);
+      if (!output.found) {
+        console.error(`not_found · 未找到请求 ${output.requestId}`);
+        process.exitCode = 1;
+        if (!values.json) return;
+      } else if (!values.json) {
+        printResult(output);
+        return;
+      }
+    }
     else if (action === 'report') output = await request(base + '/report', { sessionId: caller(id), generation: version(), summary: required(values.summary, '--summary'), activity: required(values.activity, '--activity'), blockers: values.blocker ?? [], ...(values['request-id'] ? { requestId: values['request-id'] } : {}) });
     else if (action === 'handoff') output = await request(base + '/handoff', { targetSessionId: required(values.target, '--target'), documentRef: required(values.document, '--document'), ...(sandbox ? { generation: version() } : {}) });
     else if (action === 'complete') output = await request(base + '/handoff/complete', { sessionId: caller(id), generation: version(), handoffId: required(values['handoff-id'], '--handoff-id') });
@@ -122,8 +156,17 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
         }
       }
     }
-    if (!values.json) { printOverview(rows); return; }
-    output = action === 'overview' ? rows : rows[0];
+    if (calendar) rows = rows.filter(({ lastActivityAt }) => {
+      const at = Date.parse(lastActivityAt);
+      return Number.isFinite(at) && calendar.format(at) === today;
+    });
+    if (action === 'list') output = rows.map(({ id, name, status, runtimeType, workingDirectory, lastActivityAt }) => ({
+      id, name, status, runtimeType, workingDirectory, lastActivityAt,
+    }));
+    else {
+      if (!values.json) { printOverview(rows); return; }
+      output = action === 'overview' ? rows : rows[0];
+    }
   }
   console.log(JSON.stringify(output, null, values.json ? 0 : 2));
 }

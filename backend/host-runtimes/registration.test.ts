@@ -15,7 +15,7 @@ import { getRequestListener } from '@hono/node-server';
 import type { Pool } from 'mysql2/promise';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connectorV1 as v1, type HostRuntimeSummary, type WorkspaceRegistration } from '../../protocol/runtime-connector.js';
-import type { AppConfig } from '../../protocol/types.js';
+import type { AppConfig, Turn } from '../../protocol/types.js';
 import { createApp } from '../app.js';
 import { PROJECT_COLUMNS, SESSION_COLUMNS } from '../infra/storage/relational-records.js';
 import { MySqlWebStateStore } from '../infra/storage/web-state.js';
@@ -175,7 +175,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const backgroundReads: any[] = [];
   const fragmentCursor = 'fragment:00000000-0000-4000-8000-000000000001:524288';
   const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
-  const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
+  const claudeTurns: Turn[] = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
     if (holdHistory && operation.action === 'history') return;
@@ -238,7 +238,13 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       const reader = stream.body!.getReader();
       try {
         await reader.read();
-        claudeTurns.push({ id: 'terminal', prompt: 'terminal continuation', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:01Z' });
+        const completedAt = new Date(Date.now() + 60_000).toISOString();
+        claudeTurns.push({ id: 'terminal', prompt: 'terminal continuation', images: [], status: 'completed', items: [],
+          startedAt: new Date(Date.parse(completedAt) - 1_000).toISOString(), completedAt });
+        const [overview] = await (await f.request('/api/projects/overview?id=' + workspace.projectId, 'GET', operator)).json();
+        assert.equal(overview.runtime.status, 'online');
+        assert.equal(overview.activity, 'not_observed');
+        assert.equal(Date.parse(overview.lastActivityAt), Date.parse(completedAt));
         const next = async () => {
           for (;;) {
             const event = await reader.read();
@@ -248,7 +254,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
         };
         await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
         await t.test('SSE forwards a notification and its later incomplete report', async () => {
-          const notice = { id: 'notice', prompt: '后台任务通知', images: [], status: 'completed', items: [],
+          const notice: Turn = { id: 'notice', prompt: '后台任务通知', images: [], status: 'completed', items: [],
             startedAt: '2026-01-01T00:00:02Z', turnOrigin: 'task_notification',
             taskNotification: { reporting: 'incomplete', report: '' } };
           claudeTurns.push(notice);
@@ -260,7 +266,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
             }
           };
           await Promise.race([waitFor('后台任务通知'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE notification timed out')), 4000))]);
-          notice.taskNotification.report = 'notification report';
+          notice.taskNotification!.report = 'notification report';
           await Promise.race([waitFor('notification report'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE report timed out')), 4000))]);
         });
         claudeNextCursor = 'before:changed';

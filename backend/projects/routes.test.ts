@@ -26,7 +26,8 @@ test('project overview separates business and runtime status and opts into legac
   await store.saveSession({ ...session, id: 's1', projectId: 'p1', title: 'session', agentKind: 'claude-code',
     threadId: 'thread', status: 'idle', settings: { ...defaults, executionMode: 'sandbox' } });
   await store.saveSession({ ...session, id: 's2', projectId: 'p2', title: 'worker', threadId: null, status: 'running', settings: defaults });
-  await store.saveSession({ ...session, id: 's3', projectId: 'p2', title: 'done', threadId: null, status: 'completed', settings: defaults });
+  await store.saveSession({ ...session, id: 's3', projectId: 'p2', title: 'done', threadId: null, status: 'completed', settings: defaults,
+    turns: [{ id: 'turn', prompt: 'run', images: [], items: [], status: 'completed', startedAt: at, completedAt: observedAt }] });
   let boxPhase = 'failed';
   const runtime = { async querySandboxes(boxes) {
     return boxes.map(value => ({ ...value, phase: boxPhase, status: boxPhase === 'failed' ? 'unavailable' : 'ready', observedAt }));
@@ -51,6 +52,7 @@ test('project overview separates business and runtime status and opts into legac
   assert.equal(first.needsAttention, true);
   assert.deepEqual(first.attentionReasons, ['box_failed']);
   assert.equal(second.activity, 'running');
+  assert.equal(second.lastActivityAt, observedAt);
   assert.deepEqual(second.sessionCounts, { running: 1, idle: 1, unknown: 0 });
   assert.equal(second.needsAttention, false);
   boxPhase = 'running';

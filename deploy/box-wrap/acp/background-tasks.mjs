@@ -65,7 +65,7 @@ async function openOutput(paths) {
       file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const stat = await file.stat({ bigint: true });
       if (stat.isFile() && stat.size <= BigInt(Number.MAX_SAFE_INTEGER) &&
-          (process.platform !== 'linux' || await realpath('/proc/self/fd/' + file.fd) === path)) return { file, stat };
+          (process.platform !== 'linux' || await realpath('/proc/self/fd/' + file.fd) === path)) return { file, stat, path };
     } catch { /* The native output can be missing or inaccessible. */ }
     await file?.close();
   }
@@ -79,6 +79,16 @@ async function readBytes(file, size, start) {
     offset += bytesRead;
   }
   return bytes;
+}
+
+async function shellExitStatus({ file, stat, path }) {
+  if (!path.endsWith('.output')) return;
+  const end = Number(stat.size);
+  const start = Math.max(0, end - 256);
+  const tail = (await readBytes(file, end - start, start)).toString('utf8');
+  // Claude writes the exit code as a separate final line in shell task output.
+  const code = /(?:\r?\n)\[exited with code (-?\d+)\]\s*$/.exec(start ? tail : '\n' + tail)?.[1];
+  if (code !== undefined) return Number(code) === 0 ? 'completed' : 'failed';
 }
 
 const isContinuation = byte => (byte & 0xc0) === 0x80;
@@ -150,35 +160,24 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
         // PTY-backed shell jobs can be working without a CLI-reported PID.
         const daemonReachable = inScope.some(row => active(statusOf(text(row.state))) && !row.pid)
           && await run(['daemon', 'status'], undefined, 1500).then(() => true, () => false);
-        const latest = inScope.map(row => ({ row, job: cliJob(row, daemonReachable) }))
-          .sort((a, b) => order(a.job, b.job)).slice(0, taskLimit);
-        for (const { row, job } of latest) {
-          // Native CLI keeps its PTY alive for follow-up input after a turn ends.
-          // A prompt echoed in `claude logs` cannot establish completion.
-          if (job.sessionId && job.startedAt && !row.waitingFor
-            && (job.status === 'waiting' || (job.status === 'running' && row.status === 'idle'))) {
-            const endedAt = date(await readCompletion(row.cwd, job.sessionId).catch(() => undefined));
-            if (endedAt && endedAt >= job.startedAt) {
-              job.status = 'completed';
-              job.action = undefined;
-              job.lastActivityAt = [job.lastActivityAt, endedAt].filter(Boolean).sort().at(-1);
-            }
-          }
+        const latest = inScope.map(row => ({ row, job: cliJob(row, daemonReachable) }));
+        for (const { job } of latest) {
           const previous = recent.get(job.id)?.task;
           job.lastActivityAt ??= previous && (job.status !== previous.status || job.action !== previous.action) ?
             date(observedAt) : previous?.lastActivityAt ?? job.startedAt;
         }
         // Retain recent observations briefly when a job disappears without a terminal state.
-        const newest = latest.map(({ job }) => job).sort(order);
-        rows = new Map(newest.map(row => [row.id, row]));
-        for (const row of newest) { recent.delete(row.id); recent.set(row.id, { seen: observedAt, task: row }); }
+        rows = new Map(latest.map(({ row, job }) => [job.id, { task: job, row, cli: true }]));
+        const newest = latest.map(({ job }) => job).sort(order).slice(0, taskLimit);
+        for (const task of newest.reverse()) { recent.delete(task.id); recent.set(task.id, { seen: observedAt, task }); }
       } catch { rows = undefined; }
       for (const [id, value] of recent) if (observedAt - value.seen > 5 * 60_000) recent.delete(id);
       while (recent.size > taskLimit) recent.delete(recent.keys().next().value);
-      const tasks = [...recent.values()].map(({ task }) => rows?.get(task.id) ?? {
-        ...task, status: terminal(task.status) ? task.status : 'unknown',
-      });
-      return { at: Date.now(), status: rows ? 'available' : 'unavailable', tasks, current: rows };
+      const entries = new Map(rows);
+      for (const [id, { task }] of recent) {
+        if (!entries.has(id)) entries.set(id, { task: { ...task, status: terminal(task.status) ? task.status : 'unknown' }, cli: true });
+      }
+      return { at: Date.now(), status: rows ? 'available' : 'unavailable', entries };
     })().then(result => cached = result).finally(() => { pending = undefined; });
     return pending;
   }
@@ -189,18 +188,23 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
   }
 
   async function inspect(state) {
-    const history = state?.threadId && state.cwd ? readHistory(state.cwd, state.threadId).catch(error =>
-      error.code === 'ENOENT' && !state.importSource ? [] : null) : [];
+    if (!nativeIdPattern.test(state?.threadId ?? '') || !state.cwd) return { status: 'available', entries: new Map() };
+    const history = readHistory(state.cwd, state.threadId).catch(error =>
+      error.code === 'ENOENT' && !state.importSource ? [] : null);
     const [observed, native] = await Promise.all([jobs(), history]);
-    const entries = new Map(observed.tasks.map(task => [task.id, { task, cli: true, current: observed.current?.has(task.id) }]));
+    const entries = new Map();
     const bySession = new Map();
-    for (const entry of entries.values()) {
+    for (const entry of observed.entries.values()) {
       const id = entry.task.sessionId;
+      if (id === state.threadId) entries.set(entry.task.id, entry);
       if (id) bySession.set(id, bySession.has(id) ? null : entry);
     }
     let writer;
     for (const item of native ?? []) {
-      const entry = entries.get(item.id) ?? bySession.get(item.childSessionId ?? item.id);
+      // The bound transcript can link a CLI job by native conversation ID.
+      // A shared workspace or a matching display name establishes no ownership.
+      const linked = bySession.get(item.childSessionId ?? item.id);
+      const entry = linked ? entries.get(linked.task.id) ?? linked : entries.get(item.id);
       const previous = entry?.task;
       const reported = statusOf(item.status);
       const activity = date(item.lastActivityAt);
@@ -224,13 +228,24 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
     async list(state) {
       const { entries, ...result } = await inspect(state);
       const newest = [...entries.values()].sort((a, b) => order(a.task, b.task)).slice(0, taskLimit);
-      const tasks = await Promise.all(newest.map(async ({ task, native }) => {
-        if (!native || terminal(task.status)) return task;
+      const tasks = await Promise.all(newest.map(async ({ task, native, row }) => {
+        if (terminal(task.status)) return task;
+        // The CLI can keep a PTY alive for follow-up input after the native turn ends.
+        if (row && task.sessionId && task.startedAt && !row.waitingFor
+          && (task.status === 'waiting' || (task.status === 'running' && row.status === 'idle'))) {
+          const endedAt = date(await readCompletion(row.cwd, task.sessionId).catch(() => undefined));
+          if (endedAt && endedAt >= task.startedAt) return { ...task, status: 'completed', action: undefined,
+            lastActivityAt: [task.lastActivityAt, endedAt].filter(Boolean).sort().at(-1) };
+        }
+        if (!native) return task;
         const output = await openOutput(taskFiles(configDirectory, workspace, native));
         if (!output) return task;
-        await output.file.close();
-        const modified = output.stat.mtime.toISOString();
-        return modified > (task.lastActivityAt ?? '') ? { ...task, lastActivityAt: modified } : task;
+        try {
+          const modified = output.stat.mtime.toISOString();
+          const status = modified >= (task.startedAt ?? '') && await shellExitStatus(output).catch(() => undefined);
+          return { ...task, ...(status ? { status, action: undefined } : {}),
+            lastActivityAt: [task.lastActivityAt, modified].filter(Boolean).sort().at(-1) };
+        } finally { await output.file.close(); }
       }));
       tasks.sort(order);
       return { ...result, tasks };
@@ -245,8 +260,7 @@ export function createClaudeBackgroundTasks({ workspace, configDirectory, comman
         const output = await openOutput(taskFiles(configDirectory, workspace, entry.native));
         if (output) return filePage(output, key, cursor).catch(() => ({ status: 'unavailable' }));
       }
-      if (!entry.cli) return { status: 'missing' };
-      if (!entry.current) return { status: 'unavailable' };
+      if (!entry.row) return { status: entry.cli ? 'unavailable' : 'missing' };
       try {
         // Claude's CLI exposes a recent terminal window. Cache only bounded
         // windows behind opaque cursors so append-only responses omit old bytes.

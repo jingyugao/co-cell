@@ -22,6 +22,8 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     { id: 'second', name: 'duplicate', status: 'active', workingDirectory: '/other' },
     { id: 'third', name: 'duplicate', status: 'active', workingDirectory: '/other2' }];
   const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const latest = new Map([[id, '2026-12-10T16:30:00Z'], ['second', '2026-12-11T00:00:00Z'], ['third', '2026-12-10T15:59:59Z']]);
+  const requestId = 'd9c16f7a-1d18-49c5-a261-4d280135eaef';
   let directoryAvailable = true;
   let projectListed = true;
   const server = createServer((req, res) => {
@@ -36,12 +38,20 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
       const ids = url.searchParams.getAll('id');
       if (ids.includes('third')) { res.writeHead(503).end(JSON.stringify({ error: 'unavailable' })); return; }
       return res.end(JSON.stringify(projects.filter(project => !ids.length || ids.includes(project.id)).map(({ id, name, status, runtimeType, workingDirectory }) => ({
-        id, name, status, runtimeType, workingDirectory, activity: 'not_observed', lastActivityAt: null,
+        id, name, status, runtimeType, workingDirectory, activity: 'not_observed', lastActivityAt: latest.get(id) ?? null,
         coordinatorSessionId: null, generation: 0, latestProgress: null, needsAttention: false, attentionReasons: [],
         sessionCount: 1, sessionCounts: { running: 0, idle: 0, unknown: 1 },
         delivery: { queued: 0, submitting: 0, accepted: 0, unknown: 0 }, runtime: { status: 'unknown' },
         ...(url.searchParams.get('includeSessions') === 'true' ? { sessions: [{ id: 'test-session', title: 'old-thread', status: 'unknown' }] } : {}),
       }))));
+    }
+    if (url.pathname.startsWith(`/api/projects/${id}/messages/`)) {
+      const requested = url.pathname.split('/').at(-1);
+      if (requested === 'invalid') return res.writeHead(400).end(JSON.stringify({ error: 'invalid request ID' }));
+      const found = requested === requestId;
+      return res.end(JSON.stringify({ requestId: requested, found,
+        messages: found ? [{ status: 'unknown', kind: 'message', error: 'connection lost' }] : [],
+        reports: found ? [{ activity: 'blocked', summary: '人工汇报', blockers: [], generation: 1 }] : [] }));
     }
     if (req.method === 'POST' && url.pathname.startsWith(`/api/projects/${id}/`)) {
       let body = '';
@@ -59,6 +69,10 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
   const run = (args: string[]) => exec(process.execPath, ['scripts/cocell.ts', 'project', ...args], {
     cwd: process.cwd(), env, timeout: 10_000,
   });
+  const runToday = (action: string, options: string[] = []) => exec(process.execPath, [
+    '--import=data:text/javascript,Date.now=()=>Date.parse("2026-12-11T00:30:00Z")',
+    'scripts/cocell.ts', 'project', action, '--today', '--json', ...options,
+  ], { env, timeout: 10_000 });
   // Execute via an absolute script path to exercise an arbitrary caller cwd.
   const runAt = (args: string[], cwd = workspace) => exec(process.execPath, [join(process.cwd(), 'scripts/cocell.ts'), 'project', ...args], { cwd, env, timeout: 10_000 });
   try {
@@ -98,9 +112,20 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     assert.deepEqual(writes.at(-1)?.body, { sessionId });
     await run(['assign', id, '--session', sessionId, '--json']);
     assert.equal(writes.at(-1)?.body.sessionId, sessionId);
-    const requestId = 'd9c16f7a-1d18-49c5-a261-4d280135eaef';
     const receipt = JSON.parse((await run(['send', id, '--message', 'hello', '--request-id', requestId, '--json'])).stdout);
     assert.equal(receipt.messageId, requestId);
+    await runToday('overview').then(({ stdout }) => assert.deepEqual(JSON.parse(stdout).map((p: { id: string }) => p.id), [id, 'second']));
+    await runToday('list', ['--time-zone', 'UTC']).then(({ stdout }) => assert.deepEqual(JSON.parse(stdout).map((p: { id: string }) => p.id), ['second']));
+    const delivery = await run(['result', id, '--request-id', requestId]);
+    assert.match(delivery.stdout, /投递.*未知.*connection lost/);
+    assert.match(delivery.stdout, /汇报.*blocked.*人工汇报/);
+    const missingId = '00000000-0000-4000-8000-000000000000';
+    await assert.rejects(run(['result', id, '--request-id', missingId, '--json']), (error: { code: number; stdout: string }) => {
+      assert.equal(error.code, 1);
+      assert.equal(JSON.parse(error.stdout).found, false);
+      return true;
+    });
+    await assert.rejects(run(['result', id, '--request-id', 'invalid']), /HTTP 400/);
     await assert.rejects(run(['report', id, '--generation', '1', '--summary', 's', '--activity', 'working']), /无法识别调用 Session/);
     await run(['report', id, '--session', sessionId, '--generation', '1', '--summary', 's', '--activity', 'working', '--request-id', requestId, '--json']);
     assert.equal(writes.at(-1)?.body.generation, 1);

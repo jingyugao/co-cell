@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../../protocol/types.js';
-import type { CoordinatorActor, CoordinatorProgress, ProjectCoordinatorState, ProjectMessage } from '../../protocol/project-coordinator.js';
+import type { CoordinatorActor, CoordinatorProgress, ProjectCoordinatorState, ProjectMessage, ProjectRequestResult } from '../../protocol/project-coordinator.js';
 import { HttpError } from '../../util/errors.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 
@@ -172,10 +172,12 @@ export class ProjectCoordinator {
     this.schedule(id);
     return project.coordinator!;
   }
-  async result(id: string, requestId: string) {
+  async result(id: string, requestId: string): Promise<ProjectRequestResult> {
     const state = await this.current(id);
-    return { requestId, messages: state.messages.filter(item => item.requestId === requestId).map(item => item.status === 'submitting' ? { ...item, status: 'unknown' as const } : item),
-      reports: state.reports.filter(item => item.requestId === requestId) };
+    const messages = state.messages.filter(item => item.requestId === requestId)
+      .map(item => item.status === 'submitting' ? { ...item, status: 'unknown' as const } : item);
+    const reports = state.reports.filter(item => item.requestId === requestId);
+    return { requestId, found: Boolean(messages.length || reports.length), messages, reports };
   }
   private schedule(id: string) { setImmediate(() => { void this.deliver(id, undefined, true).catch(() => {}); }); }
   async resume(id: string, actor?: CoordinatorActor) { return this.deliver(id, actor, false); }

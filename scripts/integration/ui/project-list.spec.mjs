@@ -296,6 +296,13 @@ test('WSL Claude confirms terminal exit and clears a draft only after an accepte
   await expect(button(page, '发送任务')).toBeDisabled();
   await expect(ui.editor).toHaveValue('保留草稿');
   expect(requests).toEqual([]);
+  session.status = 'running';
+  await page.reload();
+  await expect(page.getByText('会话运行中，暂时无法接回网页')).toBeVisible();
+  await expect(button(page, '结束本机 Claude 进程并接回网页')).toHaveCount(0);
+  await expect(button(page, '追加消息')).toBeDisabled();
+  session.status = 'completed';
+  await page.reload();
   page.once('dialog', dialog => dialog.dismiss());
   await button(page, '结束本机 Claude 进程并接回网页').click();
   await expect(button(page, '发送任务')).toBeDisabled();

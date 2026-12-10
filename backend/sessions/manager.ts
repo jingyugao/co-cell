@@ -25,7 +25,7 @@ import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
 import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
-import { projectOverview } from '../projects/overview.js';
+import { latestTurnActivityAt, projectOverview } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
@@ -1578,6 +1578,7 @@ export class SessionManager {
     const session = await this.refreshSessionSandbox(stored);
     if (session.agentKind !== 'claude-code') throw new HttpError(404, '此会话没有 Claude 后台任务');
     signal.throwIfAborted();
+    if (!session.threadId) return log ? { status: 'missing' as const } : { status: 'available' as const, tasks: [] };
     if (this.registeredHostSession(session)) return this.requireRegisteredHost().backgroundTasks(session, signal, log);
     if (session.settings.executionMode !== 'sandbox' || !session.sandbox || !this.claude)
       throw new HttpError(503, 'Claude 运行环境暂不可用');
@@ -1798,7 +1799,7 @@ export class SessionManager {
 
   observeRegisteredProject(id: string) { return this.projects.refreshOne(id, true); }
 
-  async listProjectOverviews(ids: string[], includeSessions = false): Promise<ProjectOverview[]> {
+  async listProjectOverviews(ids: string[], includeSessions = false, signal?: AbortSignal): Promise<ProjectOverview[]> {
     const selected = new Set(ids);
     const stored = ids.length === 1 ? [await this.state.getProject(ids[0])] : await this.state.listProjects();
     const projects = stored.filter((project): project is Project => Boolean(project && !project.removedAt
@@ -1821,12 +1822,36 @@ export class SessionManager {
       if (group) group.push(this.storedSessionView(session));
     }
     const byHost = new Map(hosts.map(host => [host.id, host]));
+    const nativeActivity = new Map<string, string>();
+    const deadline = AbortSignal.any([AbortSignal.timeout(12_000), ...(signal ? [signal] : [])]);
+    const queue = projects.flatMap(project => {
+      if (project.archivedAt || project.status === 'archived' || project.status === 'deleting') return [];
+      const box = project.sandbox && observations.get(project.sandbox.id);
+      const online = project.workspaceId && project.runtimeId && byHost.get(project.runtimeId)?.status === 'online';
+      if (!online && (box?.status !== 'ready' || project.sandboxOperation?.status === 'running')) return [];
+      return byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id))
+        .map(session => ({ session, box, online }));
+    }).sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt));
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length && !deadline.aborted) {
+        const { session, box, online } = queue.shift()!;
+        const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
+        const history = online
+          ? this.registeredHost?.history(session, undefined, 1, readSignal)
+          : box && (session.agentKind === 'claude-code'
+            ? this.claude?.snapshot(box.id, session.id, undefined, readSignal, { limit: 1 }).then(result => result?.snapshot)
+            : this.sandbox?.history?.({ ...session, sandbox: box }, { limit: 1, signal: readSignal }));
+        const page = history && await abortable(history, readSignal).catch(() => undefined);
+        const activity = page && latestTurnActivityAt(page.turns);
+        if (activity) nativeActivity.set(session.id, activity);
+      }
+    }));
     return projects.map(project => {
       const sessions = byProject.get(project.id)!;
       if (includeSessions) sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       const box = project.sandbox && observations.get(project.sandbox.id);
       return projectOverview(project, sessions, {
-        includeSessions, box: box?.status === 'unknown' ? undefined : box,
+        includeSessions, nativeActivity, box: box?.status === 'unknown' ? undefined : box,
         host: project.runtimeId ? byHost.get(project.runtimeId) : undefined,
       });
     });

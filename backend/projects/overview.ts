@@ -1,11 +1,27 @@
 import type { ProjectAttentionReason, ProjectOverview } from '../../protocol/project-overview.js';
 import type { HostRuntimeSummary } from '../../protocol/runtime-connector.js';
 import type { SandboxState } from '../../protocol/sandbox-types.js';
-import type { Project, SessionSummary } from '../../protocol/types.js';
+import type { Project, Session, Turn } from '../../protocol/types.js';
 import { projectRuntimeType } from '../../util/project-sandbox.js';
 
-export function projectOverview(project: Project, sessions: SessionSummary[], options: {
+export function latestTurnActivityAt(turns: Turn[]): string | undefined {
+  let latestAt: string | undefined;
+  let latest = -Infinity;
+  for (const { startedAt, completedAt, itemTimestamps } of turns) {
+    for (const timestamp of [startedAt, completedAt, ...Object.values(itemTimestamps ?? {})]) {
+      const time = Date.parse(timestamp ?? '');
+      if (time > latest) {
+        latestAt = timestamp;
+        latest = time;
+      }
+    }
+  }
+  return latestAt;
+}
+
+export function projectOverview(project: Project, sessions: Session[], options: {
   includeSessions: boolean;
+  nativeActivity: ReadonlyMap<string, string>;
   box?: SandboxState;
   host?: HostRuntimeSummary;
 }): ProjectOverview {
@@ -15,17 +31,26 @@ export function projectOverview(project: Project, sessions: SessionSummary[], op
   const delivery = { queued: 0, submitting: 0, accepted: 0, unknown: 0 };
   const attentionReasons: ProjectAttentionReason[] = [];
   let lastActivityAt = latestProgress?.reportedAt ?? null;
+  let lastActivity = lastActivityAt ? Date.parse(lastActivityAt) : -Infinity;
+  const recordActivity = (value?: string) => {
+    if (!value) return;
+    const time = Date.parse(value);
+    if (time > lastActivity) {
+      lastActivityAt = value;
+      lastActivity = time;
+    }
+  };
   for (const session of sessions) {
     if (session.archivedAt) sessionCounts.idle++;
     else if (session.status === 'running' || session.status === 'unknown') sessionCounts[session.status]++;
     else sessionCounts.idle++;
-    if (session.updatedAt && (!lastActivityAt || session.updatedAt > lastActivityAt)) lastActivityAt = session.updatedAt;
+    recordActivity(options.nativeActivity.get(session.id) ?? latestTurnActivityAt(session.turns) ?? session.updatedAt);
   }
   let queuedError = false;
   for (const message of state?.messages ?? []) {
     delivery[message.status]++;
     if (message.status === 'queued' && message.error) queuedError = true;
-    if (!lastActivityAt || message.createdAt > lastActivityAt) lastActivityAt = message.createdAt;
+    recordActivity(message.createdAt);
   }
   const reportedActivity = latestProgress?.activity.trim().toLowerCase();
   if (reportedActivity === 'blocked' || reportedActivity === 'waiting_user') attentionReasons.push(reportedActivity);

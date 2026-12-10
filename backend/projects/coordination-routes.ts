@@ -55,7 +55,7 @@ export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandb
     });
     app.get('/api/projects/overview', async c => {
       if (c.req.queries('id')?.some(id => id !== c.env.projectId)) throw new HttpError(403, 'Sandbox 只能访问所属项目');
-      return c.json(await sandboxOverview([c.env.projectId], c.req.query('includeSessions') === 'true'));
+      return c.json(await sandboxOverview([c.env.projectId], c.req.query('includeSessions') === 'true', c.req.raw.signal));
     });
   } else {
     app.post(base + '/coordinator', async c => {
@@ -83,7 +83,7 @@ export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandb
       sandbox ? c.get('sessionId') : undefined), 202);
   });
   app.get('/api/projects/:id/messages/:requestId', async c =>
-    c.json(await coordinator.result(projectId(c), c.req.param('requestId'))));
+    c.json(await coordinator.result(projectId(c), z.uuid().parse(c.req.param('requestId')))));
   app.post(base + '/report', async c => {
     const input = caller.extend({ summary: z.string().trim().min(1).max(20000), activity: z.string().trim().min(1).max(2000), blockers: z.array(z.string().max(2000)).max(50), requestId: z.string().uuid().optional() }).parse(await c.req.json());
     const { sessionId: id, generation: version, ...report } = input;

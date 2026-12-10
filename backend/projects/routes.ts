@@ -159,7 +159,7 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
   app.get('/api/projects/overview', async c => {
     const ids = z.array(z.string().min(1).max(191)).max(100).parse(c.req.queries('id') ?? []);
     c.header('Cache-Control', 'no-store');
-    return c.json(await manager.listProjectOverviews(ids, c.req.query('includeSessions') === 'true'));
+    return c.json(await manager.listProjectOverviews(ids, c.req.query('includeSessions') === 'true', c.req.raw.signal));
   });
   app.route('/', projectCoordinationRoutes(manager.projectCoordinator));
   const createSchema = projectSchema.extend({ ...cellboxProjectRegistration.shape,

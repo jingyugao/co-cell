@@ -479,6 +479,11 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [loading, selected, session?.id, loadingHistory, historyReady, nativeHistoryManaged, nativeConnectEnabled, native.connected, conversationTurns.length]);
   const archivedSession = Boolean((session ?? selectedSummary)?.archivedAt);
+  const claudeReattachUnavailable = archivedSession ? '会话已归档，请取消归档后再接回网页'
+    : projectReadOnly ? '项目当前只读，暂时无法接回网页'
+    : busy ? '正在处理会话操作，请稍候'
+    : running ? '会话运行中，暂时无法接回网页'
+    : !terminateExternal || session?.historyError ? '请在本机退出此会话，再回到网页继续' : undefined;
   const sandbox = settings?.executionMode === 'sandbox';
   const localReadOnly = Boolean(config?.sandbox?.enabled && settings && !sandbox && !hostProject);
   function applySelection(target: Selection) {
@@ -758,7 +763,7 @@ export default function App() {
   }
   async function stop() { if (!session || (projectReadOnly && !projectDeleting)) return; setBusy(true); try { if (nativeEnabled && !projectDeleting) await native.stop(); else await api(`/api/sessions/${session.id}/stop`, { method: 'POST' }); } catch (err) { setError(message(err)); } finally { setBusy(false); } }
   async function reattachClaude() {
-    if (!session || !terminateExternal || busy || running || archivedSession || projectReadOnly) return;
+    if (!session || !terminateExternal || claudeReattachUnavailable) return;
     if (!window.confirm('结束正在使用此会话的本机 Claude 进程，并在网页继续？')) return;
     const id = session.id;
     setBusy(true); setError('');
@@ -931,8 +936,8 @@ export default function App() {
         <div className="composer-area">{claudeTerminalBlocked && <div className="project-entry-status" role="status">
           <strong>{session?.historyError ? 'Claude 原生历史暂不可用'
             : claudeTerminal?.status === 'occupied' ? '本机终端正在使用这个会话' : '无法确认 Claude 终端占用状态'}</strong>
-          {terminateExternal && !session?.historyError && <button type="button" disabled={busy || running || archivedSession || projectReadOnly}
-            onClick={() => void reattachClaude()}>结束本机 Claude 进程并接回网页</button>}
+          {claudeReattachUnavailable ? <span>{claudeReattachUnavailable}</span>
+            : <button type="button" onClick={() => void reattachClaude()}>结束本机 Claude 进程并接回网页</button>}
         </div>}{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
           {environmentPending ? <><span className="spinner" aria-hidden="true" /><span>{project?.sandboxOperation?.kind === 'resume' || project?.sandbox?.status === 'paused' ? '正在恢复环境' : '正在准备环境'}，可以先输入任务…</span></>
             : <><span>{project && canAutoResumeProject(project) ? '环境已暂停，输入任务时会自动恢复。' : entry.error || '环境暂不可用，请重新读取状态。'}</span>{canResumeProject && <button disabled={entry.pending || Boolean(resumingProject)} onClick={() => void resumeCurrentProject()}>恢复运行</button>}<button onClick={entry.retry}>重新读取状态</button><button onClick={() => navigate('projects')}>项目管理</button></>}

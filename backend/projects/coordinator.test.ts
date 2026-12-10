@@ -75,14 +75,12 @@ test('Sandbox CLI coordinates through the shared Box without changing the old ch
     override async snapshot(boxId: string, sessionId: string) {
       assert.equal(boxId, box.id);
       if (sessionId === old) {
-        assert(initialization);
-        observedInitialization = true;
-        return { snapshot: { threadId: old, turns: [initialization] } };
+        if (initialization) observedInitialization = true;
+        return { snapshot: { threadId: old, turns: initialization ? [initialization] : [] } };
       }
       assert.equal(sessionId, next);
-      assert(takeover);
-      observedTakeover = true;
-      return { snapshot: { threadId: next, turns: [takeover] } };
+      if (takeover) observedTakeover = true;
+      return { snapshot: { threadId: next, turns: takeover ? [takeover] : [] } };
     }
   }
   manager.setModelService({ async claudeSelection() { return {}; } } as unknown as ModelService);
@@ -359,8 +357,14 @@ test('project coordinator persists delivery, progress, handoff queue and unknown
   await until(async () => (await service.result(id, requestId)).messages[0]?.status === 'accepted');
   assert.equal(calls.filter(call => call.prompt.endsWith('\n\nstart task')).length, 1);
   assert.equal((await post('/report', { sessionId: old, generation: 1, summary: 'progress', activity: 'working', blockers: ['waiting'], requestId })).status, 200);
-  const result = await (await app.request(`/api/projects/${id}/messages/${requestId}`)).json() as { reports: unknown[] };
+  const resultUrl = `/api/projects/${id}/messages/`;
+  const result = await (await app.request(resultUrl + requestId)).json() as { found: boolean; reports: unknown[] };
+  assert.equal(result.found, true);
   assert.equal(result.reports.length, 1);
+  const missingId = randomUUID();
+  assert.deepEqual(await (await app.request(resultUrl + missingId)).json(),
+    { requestId: missingId, found: false, messages: [], reports: [] });
+  assert.equal((await app.request(resultUrl + 'invalid')).status, 400);
   const [overview] = await (await app.request(`/api/projects/overview?id=${id}`)).json();
   assert.deepEqual(overview.latestProgress, result.reports[0]);
   assert.equal(overview.activity, 'working');

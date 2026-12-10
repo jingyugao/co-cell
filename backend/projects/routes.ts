@@ -17,7 +17,7 @@ import type { ProjectArchiveRequest, ProjectRestoreRequest } from '../../protoco
 const projectArchiveRequest = z.strictObject({ useExistingBackup: z.boolean().optional() }) satisfies z.ZodType<ProjectArchiveRequest>;
 const projectRestoreRequest = z.strictObject({ imageVersionId: z.string().min(1).max(256).optional() }) satisfies z.ZodType<ProjectRestoreRequest>;
 
-type ProjectRoutesManager = Pick<SessionManager, 'listProjects' | 'listProjectsWithArchives' | 'getProject' | 'readProject' | 'enterProject' | 'createProject' | 'updateProject' | 'deleteProject' | 'preview' | 'projectService' | 'projectFileResponse' | 'createProjectSandbox' | 'restoreProjectSandbox' | 'restoreArchivedProject' | 'rebuildProjectSandbox' | 'resumeProjectSandbox' | 'ensureProjectAwake' | 'releaseProjectSandbox' | 'checkpointProjectSandbox' | 'archiveProjectNow' | 'backupProjectNow' | 'refreshProjectSandboxRuntime'>;
+type ProjectRoutesManager = Pick<SessionManager, 'listProjects' | 'listProjectsWithArchives' | 'listStored' | 'getProject' | 'readProject' | 'enterProject' | 'createProject' | 'updateProject' | 'deleteProject' | 'preview' | 'projectService' | 'projectFileResponse' | 'createProjectSandbox' | 'restoreProjectSandbox' | 'restoreArchivedProject' | 'rebuildProjectSandbox' | 'resumeProjectSandbox' | 'ensureProjectAwake' | 'releaseProjectSandbox' | 'checkpointProjectSandbox' | 'archiveProjectNow' | 'backupProjectNow' | 'refreshProjectSandboxRuntime'>;
 
 function projectOperationResponse(c: Context, project: Awaited<ReturnType<ProjectRoutesManager['enterProject']>>) {
   return c.json(project, 200);
@@ -154,6 +154,23 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
         if (error instanceof HttpError && error.status === 409) return project;
         throw error;
       }))));
+  });
+  app.get('/api/projects/overview', async c => {
+    const ids = z.array(z.string().min(1).max(191)).max(100).parse(c.req.queries('id') ?? []);
+    const [projects, sessions] = await Promise.all([manager.listProjectsWithArchives(), manager.listStored()]);
+    const selected = ids.length ? new Set(ids) : undefined;
+    if (selected && [...selected].some(id => !projects.some(project => project.id === id)))
+      throw new HttpError(404, '一个或多个项目不存在');
+    const overview: import('../../protocol/project-overview.js').ProjectOverview[] = projects
+      .filter(project => !selected || selected.has(project.id))
+      .map(project => ({ id: project.id, name: project.name, status: project.status ?? 'active',
+        workingDirectory: project.workingDirectory, runtimeType: project.runtimeType,
+        sessions: sessions.filter(session => session.projectId === project.id).map(session => ({
+          id: session.id, title: session.title, agentKind: session.agentKind ?? 'codex',
+          status: session.status, archivedAt: session.archivedAt,
+        })) }));
+    c.header('Cache-Control', 'no-store');
+    return c.json(overview);
   });
   const createSchema = projectSchema.extend({ ...cellboxProjectRegistration.shape,
     imageId: z.string().min(1).max(4096).optional(), imageVersionId: z.string().min(1).max(200).optional(), name: z.string().trim().max(100).optional(), type: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional() })

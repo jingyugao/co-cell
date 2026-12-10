@@ -30,5 +30,5 @@ export interface ProjectOverview {
   delivery: Record<ProjectMessage['status'], number>;
   needsAttention: boolean;
   attentionReasons: ProjectAttentionReason[];
-  sessions?: Array<{ id: string; title: string; agentKind: AgentKind; status: SessionStatus; archivedAt: string | null }>;
+  sessions?: Array<{ id: string; threadId: string | null; title: string; agentKind: AgentKind; status: SessionStatus; archivedAt: string | null }>;
 }

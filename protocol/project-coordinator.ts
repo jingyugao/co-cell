@@ -13,17 +13,24 @@ export interface CoordinatorHandoff {
   documentRef: string;
   generation: number;
 }
+export interface CoordinatorBinding {
+  coordinatorSessionId: string | null;
+  generation: number;
+  handoff?: CoordinatorHandoff;
+}
 export interface ProjectMessage {
   messageId: string;
   requestId: string;
   message: string;
-  kind: 'message' | 'handoff' | 'takeover';
+  kind: 'message' | 'handoff' | 'takeover' | 'initialize';
   status: 'queued' | 'submitting' | 'accepted' | 'unknown';
   createdAt: string;
   sessionId?: string;
   sourceSessionId?: string;
   generation?: number;
   turnId?: string;
+  turnReady?: true;
+  /** Completion flag on older takeover messages. */
   takeoverReady?: true;
   error?: string;
 }

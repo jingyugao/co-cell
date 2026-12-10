@@ -23,13 +23,14 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     { id: 'third', name: 'duplicate', status: 'active', workingDirectory: '/other2' }];
   const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
   let directoryAvailable = true;
+  let projectListed = true;
   const server = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer test-token') { res.writeHead(401).end(); return; }
     res.setHeader('content-type', 'application/json');
     const url = new URL(req.url!, 'http://localhost');
     if (url.pathname === '/api/projects') {
       if (!directoryAvailable) return res.writeHead(503).end(JSON.stringify({ error: 'directory unavailable' }));
-      return res.end(JSON.stringify(projects));
+      return res.end(JSON.stringify(projectListed ? projects : projects.filter(project => project.id !== id)));
     }
     if (url.pathname === '/api/projects/overview') {
       const ids = url.searchParams.getAll('id');
@@ -66,7 +67,12 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     assert.equal(overviews.some((project: { sessions?: unknown }) => 'sessions' in project), false);
     directoryAvailable = false;
     assert.deepEqual(JSON.parse((await run(['overview', id, 'second', '--json'])).stdout), overviews);
+    assert.equal(JSON.parse((await run(['current', id, '--json'])).stdout).coordinatorSessionId, null);
+    assert.match((await run(['current', id])).stdout, /未分配/);
     directoryAvailable = true;
+    projectListed = false;
+    assert.equal(JSON.parse((await run(['current', id, '--json'])).stdout).coordinatorSessionId, null);
+    projectListed = true;
     const text = (await run(['overview', id])).stdout;
     assert.match(text, /not_observed/);
     assert.doesNotMatch(text, /"sessionCounts"|old-thread/);
@@ -86,6 +92,10 @@ test('project CLI resolves explicit projects and only trusted registered cwd bin
     await writeFile(join(config, 'workspaces', `${workspaceId}-${id}`), JSON.stringify({ workspaceId, projectId: id, path: workspace }), { mode: 0o600 });
     assert.equal(JSON.parse((await runAt(['status', '--json'])).stdout).id, id);
     const sessionId = '7c777b12-8a4e-4f11-b28a-27fb63a489ad';
+    await run(['ensure', id, '--json']);
+    assert.deepEqual(writes.at(-1), { path: `/api/projects/${id}/coordinator/ensure`, body: {} });
+    await run(['ensure', id, '--session', sessionId, '--json']);
+    assert.deepEqual(writes.at(-1)?.body, { sessionId });
     await run(['assign', id, '--session', sessionId, '--json']);
     assert.equal(writes.at(-1)?.body.sessionId, sessionId);
     const requestId = 'd9c16f7a-1d18-49c5-a261-4d280135eaef';

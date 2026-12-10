@@ -146,10 +146,21 @@ export class SessionManager {
     this.autoCheckpointAfterMs = lifecycleOptions.autoCheckpointAfterMs ?? 60 * 60 * 1000;
     this.notifications = notifications;
     this.projects = new ProjectService(state, lifecycleOptions.requirementInfo, undefined, Boolean(coordinator), lifecycleOptions.onProjectCreate);
-    this.projectCoordinator = new ProjectCoordinator(state, (id, prompt, images, requestId) => this.startTurn(id, prompt, images, requestId), async id => {
-      const project = await this.state.getProject(id);
-      if (project && !project.workspaceId && project.executionMode === 'sandbox') await this.ensureProjectAwake(id);
-    }, (sessionId, turnId) => this.waitForProjectTakeover(sessionId, turnId));
+    this.projectCoordinator = new ProjectCoordinator(state, (id, prompt, images, requestId) => this.startTurn(id, prompt, images, requestId), {
+      prepare: async id => {
+        const project = await this.state.getProject(id);
+        if (project && !project.workspaceId && project.executionMode === 'sandbox') await this.ensureProjectAwake(id);
+      },
+      serializeInitialization: (id, initialize) => this.withProjectOperation(id, initialize),
+      createSession: async projectId => {
+        // Reuse the reserved session if saving the project binding failed.
+        const id = stableHostId('project-coordinator', projectId);
+        if (!await this.state.getSession(id))
+          await this.createLocal({ projectId, title: '项目协调者', agentKind: 'claude-code' }, id);
+        return id;
+      },
+      waitForTurn: (sessionId, turnId, allowFailed) => this.waitForProjectCoordinatorTurn(sessionId, turnId, allowFailed),
+    });
     if (sandbox) {
       this.sandboxOperations = new ProjectSandboxOperations({
         projects: this.projects, runtime: sandbox,
@@ -1418,7 +1429,7 @@ export class SessionManager {
     }
   }
 
-  private async waitForProjectTakeover(id: string, turnId: string): Promise<boolean> {
+  private async waitForProjectCoordinatorTurn(id: string, turnId: string, allowFailed: boolean): Promise<boolean> {
     const signal = AbortSignal.timeout(120_000);
     while (!this.closing && !signal.aborted) {
       const metadata = await abortable(this.readMetadata(id), signal).catch(() => undefined);
@@ -1429,7 +1440,7 @@ export class SessionManager {
       const session = await abortable(read, signal).catch(() => undefined);
       const status = session?.turns.find(turn => turn.id === turnId)?.status;
       if (status === 'completed') return true;
-      if (status === 'failed' || status === 'cancelled') return false;
+      if (status === 'failed' || status === 'cancelled') return allowFailed;
       await delay(1000, undefined, { signal }).catch(() => {});
     }
     return false;
@@ -1873,7 +1884,13 @@ export class SessionManager {
     if (input.status !== undefined) {
       // A restore-to-active request must serialize with automatic archival,
       // including across API replicas. Ordinary metadata edits remain available.
-      await this.withProjectOperation(id, async () => { await this.projects.update(id, input); });
+      let restored = false;
+      await this.withProjectOperation(id, async () => {
+        const before = await this.state.getProject(id);
+        const after = await this.projects.update(id, input);
+        restored = after.status === 'active' && (before?.status === 'completed' || before?.status === 'archived');
+      });
+      if (restored) await this.ensureCoordinatorAfterLifecycle(id);
       return this.readProject(id);
     }
     return this.updateProjectLocal(id, input);
@@ -1914,6 +1931,7 @@ export class SessionManager {
 
   async restoreArchivedProject(id: string, imageVersionId?: string): Promise<ProjectSummary> {
     await this.runProjectSandboxOperation(id, 'restore', { imageVersionId, archivedProject: true });
+    await this.ensureCoordinatorAfterLifecycle(id);
     return this.readProject(id);
   }
 
@@ -1996,6 +2014,19 @@ export class SessionManager {
   private async submitProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'], options: { imageVersionId?: string; onResumeProgress?: ProjectResumeObserver } = {}) {
     await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
       this.runProjectSandboxOperation(id, kind, options));
+    if (kind === 'create' || kind === 'restore' || kind === 'resume') await this.ensureCoordinatorAfterLifecycle(id);
+  }
+
+  private async ensureCoordinatorAfterLifecycle(id: string) {
+    if (!this.claude || !(this.models || this.agentModels)) return;
+    try {
+      const project = await this.state.getProject(id);
+      if (project?.status === 'active' && isCellboxProject(project) && project.sandbox && !project.sandbox.creation)
+        await this.projectCoordinator.ensure(id);
+    } catch (error) {
+      // A missing Claude setup should not fail project creation or restoration.
+      void this.logger?.write({ event: 'project.coordinator_initialization_failed', projectId: id, error });
+    }
   }
 
   async refreshProjectSandboxRuntime(id: string, harnessRevision?: string): Promise<ProjectSummary> {
@@ -2332,7 +2363,7 @@ export class SessionManager {
       if (project?.workspaceId) {
         if (project.status !== 'active') throw new HttpError(409, '项目当前不可执行');
         const kind = input.agentKind ?? 'codex';
-        const id = input.clientRequestId ? stableHostId('create-session', project.id, input.clientRequestId) : randomUUID();
+        const id = reservedId ?? (input.clientRequestId ? stableHostId('create-session', project.id, input.clientRequestId) : randomUUID());
         const prior = input.clientRequestId ? await this.state.getSession(id) : undefined;
         if (prior) {
           if (prior.projectId !== project.id || prior.agentKind !== kind) throw new HttpError(409, '创建请求已用于其他会话');

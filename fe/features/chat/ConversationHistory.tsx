@@ -27,12 +27,15 @@ export function ConversationHistory({ session, billingSelection, projectReadOnly
   return <div className="turn-list">{session.turns.map(turn => <article key={turn.id} id={`turn-${turn.id}`} className="turn">
     {turn.turnOrigin === 'task_notification' ? <div className="muted turn-note" role="note">
       {turn.prompt} <time className="message-time" dateTime={turn.startedAt}>{dateTime(turn.startedAt)}</time>
+      {turn.taskNotification?.summary && <p>摘要：{turn.taskNotification.summary}</p>}
+      {turn.taskNotification?.result && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.taskNotification.result}</pre>}
+      {turn.taskNotification?.report && <><p>处理结果 / 报告：</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.taskNotification.report}</pre></>}
     </div> : <div id={`turn-${turn.id}-item-user-input`} className={`user-message${billingSelection?.turnId === turn.id && billingSelection.itemIds?.includes('user-input') ? ' billing-item-selected' : ''}`}>
       <p>{userInputReplyDisplayText(turn.prompt)}</p><TurnContextStatus turn={turn} agentKind={session.agentKind} />
       <time className="message-time user-time" dateTime={turn.startedAt}>{dateTime(turn.startedAt)}</time>
       {turn.images.length > 0 && <div className="sent-images">{turn.images.map((path, index) => <span key={index}><Icon name="attach" size={13} />{basename(path)}</span>)}</div>}
     </div>}
-    <div className="assistant-header"><Mark small /><strong>CoCell</strong><span>{turn.clientFailure ? '发送未确认' : turn.status === 'running' ? '正在处理你的任务' : statusLabels[turn.status]}</span>{turn.completedAt && <time className="message-time" dateTime={turn.completedAt}>{dateTime(turn.completedAt)}</time>}</div>
+    <div className="assistant-header"><Mark small /><strong>CoCell</strong><span>{turn.taskNotification ? (turn.taskNotification.reporting === 'completed' ? '汇报已完成' : '汇报未完成') : turn.clientFailure ? '发送未确认' : turn.status === 'running' ? '正在处理你的任务' : statusLabels[turn.status]}</span>{turn.completedAt && <time className="message-time" dateTime={turn.completedAt}>{dateTime(turn.completedAt)}</time>}</div>
     <div className="turn-items">
       <TurnItems sessionId={session.id} readOnly={projectReadOnly} onUserInputAnswered={onUserInputAnswered} onNativeAnswer={onNativeAnswer}
         highlightedItemIds={billingSelection?.turnId === turn.id ? billingSelection.itemIds : undefined}

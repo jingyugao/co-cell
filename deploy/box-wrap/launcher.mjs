@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, open, readFile, readlink, rename, rm, symlink, unl
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { WebSocket } from 'ws';
 
 const exec = promisify(execFile);
 
@@ -27,6 +28,7 @@ export function extendModelCatalog(catalog, metadata) {
 
 const DEFAULT_WORKSPACE = '/home/agent/workspace';
 const SHARED_DIRECTORY = '/var/lib/cellbox/shared';
+const APP_SERVER_URL = 'ws://127.0.0.1:4500';
 const POLL_MS = 250;
 const MAX_CONFIG_BYTES = 64 * 1024;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -162,6 +164,36 @@ function delay(ms, signal) {
   });
 }
 
+export async function waitForAppServer(signal) {
+  while (!signal.aborted) {
+    const ready = await new Promise(resolve => {
+      const socket = new WebSocket(APP_SERVER_URL, { handshakeTimeout: 500, maxPayload: 64 * 1024, perMessageDeflate: false });
+      const stop = () => socket.terminate();
+      const timer = setTimeout(stop, 500);
+      let initialized = false;
+      socket.on('error', stop);
+      socket.once('close', () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        resolve(initialized);
+      });
+      socket.once('open', () => socket.send(JSON.stringify({ method: 'initialize', id: 1,
+        params: { clientInfo: { name: 'cocell_harness_health', version: '1' } } })));
+      socket.on('message', data => {
+        try {
+          const response = JSON.parse(data.toString());
+          if (response.id !== 1) return;
+          initialized = Boolean(response.result);
+        } catch { /* A malformed response is not ready. */ }
+        stop();
+      });
+      signal.addEventListener('abort', stop, { once: true });
+    });
+    if (ready) return;
+    await delay(POLL_MS, signal);
+  }
+}
+
 async function runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log, codexOverrides }) {
   // Keep image-provided language environments (PATH, VIRTUAL_ENV, etc.) while
   // withholding Cellbox control variables and Node process injection options.
@@ -181,12 +213,13 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
   env.PATH = [join(sharedDirectory, 'tools/current/bin'), env.PATH].filter(Boolean).join(':');
   // Cellbox is the Sandbox boundary; Codex must not start its nested Linux sandbox.
   const args = ['app-server', ...config.appServerArgs, ...codexOverrides, '-c', 'sandbox_mode="danger-full-access"',
-    '--listen', 'ws://127.0.0.1:4500'];
+    '--listen', APP_SERVER_URL];
   if (env.CODEX_MODEL_METADATA_JSON) {
     if (config.appServerArgs.some(value => /^\s*model_catalog_json\s*=/.test(value))) throw new Error('Use model metadata or an explicit model catalog, not both');
     let metadata;
     try { metadata = JSON.parse(env.CODEX_MODEL_METADATA_JSON); } catch { throw new Error('model metadata is not valid JSON'); }
-    const { stdout } = await exec(codex, ['debug', 'models'], { env, cwd: workspace, timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await exec(codex, ['debug', 'models'], { env, cwd: workspace, signal, killSignal: 'SIGKILL',
+      timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
     const catalog = extendModelCatalog(JSON.parse(stdout), metadata);
     const destination = join(codexHome, '.cocell-models.json');
     const temporary = join(codexHome, `.models-${randomUUID()}.tmp`);
@@ -197,16 +230,19 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
     args.push('-c', `model_catalog_json=${JSON.stringify(destination)}`);
     delete env.CODEX_MODEL_METADATA_JSON;
   }
+  if (signal.aborted) return 0;
   log('provisioning accepted; starting Codex App Server on 127.0.0.1:4500');
   return new Promise((resolve, reject) => {
-    const child = spawn(codex, args, { cwd: workspace, env, stdio: 'inherit' });
+    // Native diagnostics can include provider settings or model credentials.
+    const child = spawn(codex, args, { cwd: workspace, env, stdio: 'ignore' });
     let stopped = false;
     let killTimer;
     const stop = () => {
       if (stopped) return;
       stopped = true;
       child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+      // Cellbox gives the workload process group three seconds to stop.
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 2_000);
       killTimer.unref();
     };
     signal.addEventListener('abort', stop, { once: true });
@@ -227,7 +263,8 @@ async function runCodex(config, { workspace, agentHome, codex, codexHome, shared
 
 export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex, codexOverrides = [],
   agentHome = '/home/agent', sharedDirectory = SHARED_DIRECTORY,
-  assets, pollMs = POLL_MS, signal, acpHost, log = message => console.error(`cocell launcher: ${message}`) } = {}) {
+  assets, pollMs = POLL_MS, signal, acpHost, connector, requireAcp = false,
+  log = message => console.error(`cocell launcher: ${message}`) } = {}) {
   if (!signal) throw new Error('an AbortSignal is required');
   const cocellDir = join(workspace, '.cocell');
   const codexHome = join(cocellDir, 'codex');
@@ -242,12 +279,30 @@ export async function startLauncher({ workspace = DEFAULT_WORKSPACE, codex, code
     const config = await readConfig(configPath);
     if (config) {
       let host;
+      const lifetime = new AbortController();
+      const running = AbortSignal.any([signal, lifetime.signal]);
       if (acpHost) {
-        try { host = await acpHost({ workspace, agentHome, sharedDirectory, signal }); }
-        catch { log('Claude ACP host unavailable; continuing with Codex App Server'); }
+        try { host = await acpHost({ workspace, agentHome, sharedDirectory, signal: running }); }
+        catch {
+          if (signal.aborted) return 0;
+          log('Claude ACP host unavailable');
+          if (requireAcp) return 1;
+        }
       }
-      try { return await runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal, log, codexOverrides }); }
-      finally { await host?.close(); }
+      const app = runCodex(config, { workspace, agentHome, codex, codexHome, sharedDirectory, signal: running, log, codexOverrides })
+        .catch(error => {
+          if (signal.aborted && error.name === 'AbortError') return 0;
+          throw error;
+        });
+      const connection = Promise.resolve().then(() => {
+        if (!running.aborted) return connector?.({ sharedDirectory, signal: running, log });
+      });
+      try { return await Promise.race([app, connection.then(() => app)]); }
+      finally {
+        lifetime.abort();
+        await Promise.allSettled([app, connection]);
+        await host?.close();
+      }
     }
     await delay(pollMs, signal);
   }

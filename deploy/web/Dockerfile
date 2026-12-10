@@ -1,6 +1,8 @@
+FROM ghcr.io/oras-project/oras:v1.3.0 AS oras
 FROM node:22.18.0-bookworm-slim
 
 WORKDIR /app
+COPY --from=oras /bin/oras /usr/local/bin/oras
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git tar util-linux \

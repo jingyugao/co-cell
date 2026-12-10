@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { appendFile, mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,13 +9,187 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { startClaudeAcpHost } from './server.mjs';
-import { mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+import { createClaudeHistoryReader, mergeClaudeHistory, readClaudeNativeHistory, unmappedClaudeNotifications } from './native-history.mjs';
+
+test('multi-cwd notifications and unfinished reports retain their native branches', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-notice-fixture-'));
+  const cwd = '/home/agent/workspace', sessionId = '10000000-0000-4000-8000-000000000002';
+  const project = join(root, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  try {
+    await mkdir(project, { recursive: true });
+    const output = join(root, 'task-3.output');
+    const fixture = (await readFile(new URL('./fixtures/task-notifications-multi-cwd.jsonl', import.meta.url), 'utf8'))
+      .replace('<status>cancelled</status>', `<output-file>${output}</output-file><status>cancelled</status>`);
+    await writeFile(join(project, sessionId + '.jsonl'), fixture);
+    const read = createClaudeHistoryReader(root);
+    const history = await read(cwd, sessionId);
+    assert.deepEqual(history.turns.map(turn => [turn.prompt, turn.items.map(item => item.text)]),
+      [['Question', ['Ordinary answer']], ['Next question', ['Next answer']]]);
+    assert.deepEqual(history.notifications.map(turn => [turn.prompt, turn.taskNotification.reporting, turn.taskNotification.summary, turn.taskNotification.result, turn.taskNotification.report, turn.items.map(item => item.text)]), [
+      ['后台任务通知 · task-1 · 已完成', 'incomplete', 'Job finished', 'Result inline', 'Detailed report', ['Checking the report', 'More progress']],
+      ['后台任务通知 · task-2 · 失败', 'incomplete', 'Job failed', undefined, undefined, []],
+      ['后台任务通知 · task-3 · 已取消', 'incomplete', undefined, undefined, undefined, []],
+    ]);
+    const visible = unmappedClaudeNotifications([{ id: 'web', items: [{ id: 'agent_message_chunk:msg_check', type: 'agent_message' }] }], history.notifications);
+    assert.equal(visible.length, 3);
+    assert.deepEqual(visible[0].items.map(item => item.text), ['More progress']);
+    await writeFile(output, 'Report without a Claude reply');
+    const refreshed = await read(cwd, sessionId);
+    assert.equal(refreshed.notifications[2].taskNotification.report, 'Report without a Claude reply');
+    assert.equal(refreshed.notifications[2].taskNotification.reporting, 'incomplete');
+    await writeFile(join(project, sessionId + '.jsonl'), fixture.replace(sessionId, '10000000-0000-4000-8000-000000000099'));
+    await assert.rejects(readClaudeNativeHistory(root, cwd, sessionId), /ID 不匹配/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test('same content and time cannot prove web and terminal turns are identical', () => {
   const turn = (id, startedAt) => ({ id, startedAt, prompt: 'same question', items: [] });
   const native = [turn('cli', '2026-01-01T00:00:00Z'), turn('web-native', '2026-01-01T00:00:10Z')];
   const web = turn('web', '2026-01-01T00:00:09Z');
   assert.deepEqual(mergeClaudeHistory([web], native).map(t => t.id), ['cli', 'web', 'web-native']);
+});
+
+for (const scenario of ['late transcript', 'same text twice', 'fork', 'ambiguous identity', 'unaccounted user record', 'unknown same-text steer']) {
+  test(`Host steer history preserves Turn ownership and item order with ${scenario}`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'cocell-claude-steer-'));
+    const workspace = join(root, 'workspace'), config = join(root, 'config'), directory = join(root, 'state');
+    const project = join(config, 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'));
+    await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(directory);
+    const nativeId = randomUUID(), session = randomUUID(), webId = randomUUID(), token = 'x'.repeat(40);
+    const transcript = join(project, nativeId + '.jsonl'), stateFile = join(directory, session + '.json');
+    const stamp = '2026-01-01T00:00:00.000Z', nextStamp = '2026-01-01T00:01:00.000Z';
+    const record = (type, content, parentUuid = null, id, timestamp = stamp) => ({ type, uuid: randomUUID(), parentUuid,
+      cwd: workspace, sessionId: nativeId, timestamp, message: { role: type, id, content } });
+    const initial = record('user', 'initial prompt');
+    const tool = record('assistant', [{ type: 'tool_use', id: 'tool', name: 'Read', input: {} }], initial.uuid);
+    const parent = record('user', [{ type: 'tool_result', tool_use_id: 'tool', content: 'read output' }], tool.uuid);
+    const beforeSteer = record('assistant', [{ type: 'text', text: 'Native-only progress' }], parent.uuid, 'msg-progress');
+    const steer = record('user', 'follow up', beforeSteer.uuid);
+    const thought = record('assistant', [{ type: 'thinking', thinking: 'Continue' }], steer.uuid, 'msg-thought');
+    const twice = scenario === 'same text twice';
+    const second = record('user', steer.message.content, thought.uuid);
+    const nativeOnly = record('assistant', [{ type: 'text', text: 'Native-only continuation' }], twice ? second.uuid : thought.uuid, 'msg-native');
+    const answer = record('assistant', [{ type: 'text', text: 'Final' }], nativeOnly.uuid, 'msg-answer');
+    const next = record('user', steer.message.content, answer.uuid, undefined, nextStamp);
+    const nextAnswer = record('assistant', [{ type: 'text', text: 'Independent next answer' }], next.uuid, 'msg-next', nextStamp);
+    const failedItem = { id: 'web-only', type: 'mcp_tool_call', server: 'claude', tool: 'Read', arguments: {}, status: 'failed' };
+    const items = [{ id: 'tool', type: 'mcp_tool_call', server: 'claude', tool: 'Read', arguments: {}, status: 'completed' }, failedItem,
+      { id: 'agent_thought_chunk:msg-thought', type: 'reasoning', text: 'Continue' },
+      { id: 'agent_message_chunk:msg-answer', type: 'agent_message', text: 'Final' }];
+    // Legacy accepted steering had text but no persisted position or native Turn link.
+    const saved = { id: webId, prompt: initial.message.content, images: [], startedAt: stamp, status: 'completed', items,
+      additionalUserInputs: Array(twice ? 2 : 1).fill(steer.message.content) };
+    // The first submission may have been injected before losing its reply.
+    // The only native user record could belong to either submission.
+    const unknown = scenario === 'unknown same-text steer';
+    const steers = unknown ? ['unknown', 'accepted'].map(status => ({
+      id: randomUUID(), prompt: steer.message.content, turnId: webId, status,
+    })) : undefined;
+    await writeFile(stateFile, JSON.stringify({ id: session, cwd: workspace, threadId: nativeId, turns: [saved],
+      steers, writer: { mode: 'terminal', headUuid: answer.uuid, headConfirmed: true } }));
+    const encode = rows => rows.map(row => JSON.stringify(row) + '\n').join('');
+    await writeFile(transcript, encode([initial, tool, parent]));
+    const oldConfig = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = config;
+    let host;
+    t.after(async () => {
+      await host?.close();
+      if (oldConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = oldConfig;
+      await rm(root, { recursive: true, force: true });
+    });
+    const start = () => startClaudeAcpHost({ directory, workspace, command: '/does-not-exist', port: 0, localToken: token });
+    const read = async (query = '') => {
+      const response = await fetch(`http://127.0.0.1:${host.port}/sessions/${session}${query}`, { headers: { authorization: 'Bearer ' + token } });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    host = await start();
+    assert.equal((await read()).turns.find(turn => turn.id === webId).additionalUserInputPositions, undefined);
+    const branch = scenario === 'fork' ? [record('user', 'other branch', parent.uuid)] : [];
+    const duplicate = scenario === 'ambiguous identity' ? [{ ...steer }] : [];
+    const unmatched = scenario === 'unaccounted user record' ? [second] : [];
+    if (unmatched.length) nativeOnly.parentUuid = second.uuid;
+    await appendFile(transcript, encode([beforeSteer, steer, ...duplicate, thought, ...(twice ? [second] : unmatched), nativeOnly, answer, ...branch, next, nextAnswer]));
+    const before = await readFile(transcript);
+    const full = await read();
+    const owner = full.turns.find(turn => turn.id === webId);
+    if (branch.length || duplicate.length || unmatched.length || unknown) {
+      assert.equal(owner.additionalUserInputPositions, undefined);
+      assert.ok(full.turns.some(turn => turn.id === steer.uuid));
+      return;
+    }
+    assert.deepEqual(full.turns.map(turn => turn.id), [webId, next.uuid]);
+    assert.equal(owner.nativeTurnId, initial.uuid);
+    assert.deepEqual(owner.additionalUserInputs, saved.additionalUserInputs);
+    assert.deepEqual(owner.items.map(item => item.id), [items[0].id, failedItem.id, `${beforeSteer.uuid}-0`, items[2].id, `${nativeOnly.uuid}-0`, items[3].id]);
+    assert.deepEqual(owner.items[1], failedItem);
+    assert.deepEqual(owner.additionalUserInputPositions, [{ beforeItemIndex: 3, itemId: steer.uuid },
+      ...(twice ? [{ beforeItemIndex: 4, itemId: second.uuid }] : [])]);
+    const persisted = JSON.parse(await readFile(stateFile, 'utf8')).turns[0];
+    assert.deepEqual(persisted.additionalUserInputPositions, [{ beforeItemIndex: 2, itemId: steer.uuid },
+      ...(twice ? [{ beforeItemIndex: 3, itemId: second.uuid }] : [])]);
+    await host.close(); host = await start();
+    const first = await read('?limit=1');
+    assert.deepEqual(first.turns.map(turn => turn.id), [next.uuid]);
+    const older = await read('?limit=1&cursor=' + first.nextCursor);
+    assert.deepEqual(older.turns, [owner]);
+    assert.deepEqual(await readFile(transcript), before);
+  });
+}
+
+test('accepted ACP steering persists the live item boundary and later publishes native identity', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-acp-steer-'));
+  const directory = join(root, 'state'), adapter = join(root, 'adapter.mjs'), threadId = randomUUID();
+  await writeFile(adapter, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const sessionId = ${JSON.stringify(threadId)};
+const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }));
+const update = (messageId, text) => send({ method: 'session/update', params: { sessionId,
+  update: { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } } } });
+let promptId;
+createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/prompt') { promptId = m.id; update('before', 'Before steer'); return; }
+  if (m.method === '_session/steering') {
+    send({ id: m.id, result: { outcome: 'injected' } });
+    update('after', 'After steer');
+    send({ id: promptId, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  send({ id: m.id, result: m.method === 'session/new' ? { sessionId } : {} });
+});
+`, { mode: 0o700 });
+  const host = await startClaudeAcpHost({ directory, workspace: root, command: adapter, port: 0 });
+  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
+  const id = randomUUID(), turnId = randomUUID(), steerId = randomUUID(), url = `http://127.0.0.1:${host.port}/sessions/${id}`;
+  const submit = (id, prompt) => fetch(url + '/turns', { method: 'POST', body: JSON.stringify({ id, prompt, cwd: root }) });
+  const read = async () => (await (await fetch(url)).json()).turns[0];
+  assert.equal((await submit(turnId, 'start')).status, 200);
+  for (let i = 0; i < 100 && !(await read()).items.length; i++) await delay(10);
+  assert.equal((await submit(steerId, 'follow up')).status, 200);
+  assert.equal((await submit(steerId, 'follow up')).status, 200);
+  for (let i = 0; i < 100 && (await read()).status === 'running'; i++) await delay(10);
+  const turn = await read();
+  assert.equal(turn.status, 'completed');
+  assert.deepEqual(turn.items.map(item => item.text), ['Before steer', 'After steer']);
+  assert.deepEqual(turn.additionalUserInputs, ['follow up']);
+  assert.deepEqual(turn.additionalUserInputPositions, [{ beforeItemIndex: 1 }]);
+  assert.deepEqual(JSON.parse(await readFile(join(directory, id + '.json'), 'utf8')).turns[0].additionalUserInputPositions,
+    turn.additionalUserInputPositions);
+  const etag = (await fetch(url)).headers.get('etag');
+  const project = join(root, 'claude', 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(project, { recursive: true });
+  const rows = [
+    { type: 'user', message: { content: 'start' } },
+    { type: 'assistant', message: { id: 'before', content: [{ type: 'text', text: 'Before steer' }] } },
+    { type: 'user', message: { content: 'follow up' } },
+    { type: 'assistant', message: { id: 'after', content: [{ type: 'text', text: 'After steer' }] } },
+  ].map(row => ({ ...row, uuid: randomUUID(), sessionId: threadId }));
+  await writeFile(join(project, threadId + '.jsonl'), rows.map((row, index) => JSON.stringify({ ...row,
+    parentUuid: rows[index - 1]?.uuid ?? null }) + '\n').join(''));
+  const response = await fetch(url, { headers: { 'if-none-match': etag } });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).turns[0].additionalUserInputPositions, [{ beforeItemIndex: 1, itemId: rows[2].uuid }]);
 });
 
 test('interleaved notification replies stay on their native parent branches', async () => {
@@ -159,6 +335,7 @@ test('local Claude direct import merges notifications read-only and hands off a 
   const calls = join(root, 'adapter-calls'), registry = join(config, 'sessions');
   const token = 'x'.repeat(40), previousConfig = process.env.CLAUDE_CONFIG_DIR;
   let host;
+  const terminals = [];
   const fsPromises = createRequire(import.meta.url)('node:fs/promises');
   try {
     await mkdir(workspace); await mkdir(project, { recursive: true }); await mkdir(registry);
@@ -181,7 +358,7 @@ test('local Claude direct import merges notifications read-only and hands off a 
     const first = notification('before', '03', rows.at(-1).uuid);
     rows.push(...first);
     await writeFile(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
-    await writeFile(join(project, wrongId + '.jsonl'), JSON.stringify({ ...rows[0], cwd: root, sessionId: wrongId }) + '\n');
+    await writeFile(join(project, wrongId + '.jsonl'), JSON.stringify({ ...rows[0], cwd: root }) + '\n');
     const before = createHash('sha256').update(await readFile(transcript)).digest('hex');
     await writeFile(adapter, `#!${process.execPath}
 import { createInterface } from 'node:readline';
@@ -228,7 +405,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 });
 `, { mode: 0o755 });
     process.env.CLAUDE_CONFIG_DIR = config;
-    const start = () => startClaudeAcpHost({ directory: state, workspace, command: adapter, localToken: token, port: 0 });
+    const start = () => startClaudeAcpHost({ directory: state, workspace, command: adapter, claude: process.execPath, localToken: token, port: 0 });
     host = await start();
     const request = (path, body) => fetch(`http://127.0.0.1:${host.port}${path}`, { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const listed = await (await request('/conversations/list', {})).json();
@@ -322,13 +499,30 @@ createInterface({ input: process.stdin }).on('line', line => {
         resume();
       }
     });
-    const writer = (mode, confirmUnanchored) => request(`/sessions/${webId}/writer`, { mode, confirmUnanchored });
+    const writer = (mode, confirmUnanchored, terminateExternal) => request(`/sessions/${webId}/writer`, { mode, confirmUnanchored, terminateExternal });
+    const launchTerminal = async ({ ignoreTerm = false } = {}) => {
+      const child = spawn(process.execPath, ['-e', `
+        ${ignoreTerm ? "process.on('SIGTERM', () => {});" : ''}
+        console.log('ready'); setInterval(() => {}, 1000);
+      `], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const exited = once(child, 'exit');
+      terminals.push({ child, exited });
+      await once(child.stdout, 'data');
+      const stat = await readFile(`/proc/${child.pid}/stat`, 'utf8');
+      const row = { pid: child.pid, sessionId: nativeId, procStart: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19],
+        entrypoint: 'cli', kind: 'interactive' };
+      const register = (overrides = {}) => writeFile(join(registry, child.pid + '.json'), JSON.stringify({ ...row, ...overrides }));
+      await register();
+      return { child, exited, register };
+    };
     const pidFile = join(registry, process.pid + '.json');
     const stat = await readFile('/proc/self/stat', 'utf8');
     const procStart = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
     const registerTerminal = () => writeFile(pidFile, JSON.stringify({ pid: process.pid, sessionId: nativeId, procStart }));
     await registerTerminal();
-    assert.equal((await read()).claudeWriter.owner, 'conflict');
+    const conflictWriter = (await read()).claudeWriter;
+    assert.equal(conflictWriter.owner, 'conflict');
+    assert.equal(conflictWriter.terminateExternal, undefined, 'the ACP host itself cannot be signalled as a CLI');
     assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).writer.mode, 'terminal', 'observed conflict persists reattach requirement');
     assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).writer.headUuid, webHead.uuid, 'successful web turn persists its native head');
     const sameMode = await writer('cocell');
@@ -344,22 +538,50 @@ createInterface({ input: process.stdin }).on('line', line => {
     const rejected = await writer('cocell');
     assert.equal(rejected.status, 409);
     assert.equal((await rejected.json()).code, 'BRANCH_DIVERGED', 'reattach checks the last web head, not the older handoff head');
+    await t.test('the external CLI must still match the confirmed identity; a divergent head stays read-only after exit', async () => {
+      const { child, exited, register } = await launchTerminal();
+      const blockedPrompt = { ...prompt, id: randomUUID(), prompt: 'must never be replayed' };
+      const bytes = await readFile(transcript);
+      assert.equal((await request(`/sessions/${webId}/turns`, blockedPrompt)).status, 409);
+      assert.equal((await writer('cocell')).status, 409);
+      const observed = (await read()).claudeWriter;
+      assert.equal(observed.owner, 'terminal');
+      assert.match(observed.terminateExternal ?? '', /^[a-f0-9]{64}$/);
+      assert.equal((await writer('terminal', undefined, observed.terminateExternal)).status, 400);
+      assert.equal(child.kill(0), true);
+      for (const mismatch of [{ sessionId: wrongId }, { procStart: '0' }, { entrypoint: 'sdk-ts' }]) {
+        await register(mismatch);
+        assert.equal((await writer('cocell', undefined, observed.terminateExternal)).status, 409);
+        assert.equal(child.kill(0), true);
+      }
+      await register();
+      const result = await writer('cocell', undefined, observed.terminateExternal);
+      assert.equal(result.status, 409);
+      assert.equal((await result.json()).code, 'BRANCH_DIVERGED');
+      assert.deepEqual(await exited, [null, 'SIGTERM']);
+      assert.equal((await read()).claudeWriter.mode, 'terminal');
+      assert.equal((await request(`/sessions/${webId}/turns`, blockedPrompt)).status, 409);
+      assert.deepEqual(await readFile(transcript), bytes);
+      assert.ok(!(await read()).turns.some(turn => turn.id === blockedPrompt.id));
+    });
     await appendFile(transcript, encode([{ ...webHead, uuid: randomUUID(), parentUuid: webHead.uuid, message: { content: 'correct branch' } }]));
     const release = await writer('terminal');
     assert.equal(release.status, 200);
     assert.deepEqual((await release.json()).claudeWriter, { mode: 'terminal', owner: 'idle', headUuid: webHead.uuid });
     await host.close(); host = await start();
     assert.equal((await read()).claudeWriter.mode, 'terminal');
-    await registerTerminal();
-    assert.equal((await read()).claudeWriter.owner, 'terminal');
+    const terminal = await launchTerminal({ ignoreTerm: true });
+    const occupied = (await read()).claudeWriter;
+    assert.equal(occupied.owner, 'terminal');
     const blocked = await request(`/sessions/${webId}/turns`, { ...prompt, id: randomUUID() });
     assert.equal(blocked.status, 409);
     assert.equal((await blocked.json()).code, 'SESSION_ACTIVE');
     assert.equal((await writer('cocell')).status, 409);
     const cli = { ...webHead, uuid: randomUUID(), parentUuid: webHead.uuid, message: { content: 'resumed on web' } };
     await appendFile(transcript, encode([cli]));
-    await unlink(pidFile);
-    assert.equal((await writer('cocell')).status, 200);
+    assert.equal((await writer('cocell', undefined, occupied.terminateExternal)).status, 200);
+    assert.deepEqual(await terminal.exited, [null, 'SIGKILL']);
+    assert.equal((await read()).claudeWriter.mode, 'cocell');
     const nextId = randomUUID();
     const next = await request(`/sessions/${webId}/turns`, { ...prompt, id: nextId, prompt: 'resumed on web' });
     assert.equal(next.status, 200);
@@ -443,6 +665,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       assert.deepEqual(await readFile(transcript), bytes);
     });
   } finally {
+    for (const { child, exited } of terminals) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    }
     await host?.close();
     if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfig;
     await rm(root, { recursive: true, force: true });

@@ -23,6 +23,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import tomllib
 import uuid
 
 def in_initial_root_namespace():
@@ -50,12 +51,15 @@ def trusted_path(path, include_file=False):
 SCRIPT_DIR = Path(__file__).absolute().parent
 if __name__ == '__main__' and in_initial_root_namespace():
     trusted_path(os.path.realpath(sys.executable), include_file=True)
-    for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'harness_release.py', 'claude_plugins.py'):
+    for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'agent_docker_build.py', 'agent_modules.py',
+                     'harness_release.py', 'claude_plugins.py'):
         trusted_path(SCRIPT_DIR / filename, include_file=True)
 sys.path.append(str(SCRIPT_DIR))
 
 import harness_release as release
 from claude_plugins import open_directory, plugin_tree
+from agent_modules import assemble_modules, module_metadata, verify_inputs, verify_platform
+import agent_docker_build as docker_build
 
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 SHA = re.compile(r'(?:sha256:)?[0-9a-f]{64}\Z')
@@ -215,7 +219,9 @@ def base_digest(entry):
 
 def heartbeat(spool_fd, config):
     bases = [{'name': name, 'digest': base_digest(value)} for name, value in config['bases'].items()]
-    write_atomic(spool_fd, 'worker.json', {'bases': bases, 'marketplaces': list(config.get('marketplaces', {})),
+    write_atomic(spool_fd, 'worker.json', {'bases': bases, 'marketplaces': list(config.get('marketplaces', {})), 'fileDrafts': True,
+        'moduleImports': True, 'dockerBuilds': 'docker' in config and 'records' in config and
+        docker_build.socket_available(config['docker']),
         'seenAt': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')})
 
 
@@ -316,6 +322,47 @@ def yaml_to_json(root, home, *, budget=None):
     return unique_json(output)
 
 
+def read_module_yaml(root, home, paths, *, budget):
+    # YAML parsing runs in the same networkless subprocess as native installers.
+    code = """
+import json, sys, yaml
+from pathlib import Path
+
+class Loader(yaml.BaseLoader):
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError('YAML aliases are disabled')
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep)
+        if len(result) != len(node.value):
+            raise ValueError('duplicate YAML key')
+        return result
+
+def load(path):
+    with path.open(encoding='utf-8') as file:
+        data = file.read(65537)
+    if path.name == 'SKILL.md':
+        lines = data.splitlines()
+        if not lines or lines[0].strip() != '---':
+            return None
+        for index, line in enumerate(lines[1:], 1):
+            if line.strip() == '---':
+                data = '\\n'.join(lines[1:index])
+                break
+        else:
+            return None
+    if len(data) > 65536:
+        raise ValueError('module YAML exceeds size limit')
+    return yaml.load(data, Loader=Loader)
+
+print(json.dumps([load(Path(path)) for path in sys.argv[1:]], allow_nan=False))
+"""
+    return unique_json(sandbox(root, home, [], ['/usr/bin/python3', '-I', '-c', code,
+        *['/release/' + str(path) for path in paths]], output_limit=1024**2, budget=budget))
+
+
 def pins_for_input(step):
     pin = step.get('pin')
     if not isinstance(pin, dict) or not isinstance(pin.get('digest'), str) or not SHA.fullmatch(pin['digest']):
@@ -370,6 +417,75 @@ def require_protected_storage(shared):
             raise ValueError('shared release directories must be root-owned and protected')
 
 
+def frozen_draft(root, request, builtin_skills, context=None):
+    if 'draftFiles' not in request and 'draftDigest' not in request:
+        return  # Jobs submitted before file drafts.
+    files, digest = request.get('draftFiles'), request.get('draftDigest')
+    if not isinstance(files, dict) or len(files) > 512 or not isinstance(digest, str):
+        raise ValueError('invalid frozen draft')
+    encoded = json.dumps(files, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if hashlib.sha256(encoded).hexdigest() != digest:
+        raise ValueError('frozen draft digest mismatch')
+    assets = root / 'assets'
+    if (assets / 'skills').is_dir() and any(path.name.lower() in builtin_skills for path in (assets / 'skills').iterdir()):
+        raise ValueError('base user assets shadow a built-in skill')
+    snapshot = context if context is not None else assets / 'draft'
+    snapshot.mkdir()
+    total, skills = 0, set()
+    for path, content in files.items():
+        parts = relative_path(path).parts
+        first = parts[0]
+        if (len(path.encode()) > 256 or any(p.lower() == '.git' for p in parts) or re.search(r'[%:\x00-\x1f\x7f]', path)
+                or (path not in {'Agentfile', 'AGENTS.md', 'agent.yaml', 'imports.yaml', 'module.yaml', 'codex/config.toml', 'codex/sol.config.toml', 'codex/terra.config.toml', 'claude/settings.json'}
+                    and (first not in {'docs', 'skills', 'plugins', 'hooks', 'cli'} or len(parts) < 2))
+                or (first == 'skills' and (len(parts) < 3 or parts[1].lower() in builtin_skills))):
+            raise ValueError('invalid or reserved draft path')
+        if not isinstance(content, str) or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', content):
+            raise ValueError('draft file must be text')
+        data = content.encode('utf-8')
+        total += len(data)
+        if len(data) > (65536 if path == 'Agentfile' else 1024**2) or total > 5 * 1024**2:
+            raise ValueError('frozen draft is too large')
+        target = snapshot / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as output:
+            output.write(data)
+        if context is not None:
+            continue
+        if first == 'skills':
+            if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', parts[1]):
+                raise ValueError('invalid draft skill name')
+            skills.add(parts[1])
+        if path == 'claude/settings.json' and not isinstance(unique_json(data), dict):
+            raise ValueError('Claude settings must be a JSON object')
+        if path in {'codex/config.toml', 'codex/sol.config.toml', 'codex/terra.config.toml'}:
+            tomllib.loads(content)
+    if context is not None:
+        return
+    for name in skills:
+        source = snapshot / 'skills' / name
+        if not (source / 'SKILL.md').is_file():
+            raise ValueError('draft skill requires SKILL.md')
+        target = assets / 'skills' / name
+        target.parent.mkdir(exist_ok=True)
+        shutil.copytree(source, target)
+    for name in ('AGENTS.md', 'docs'):
+        source = snapshot / name
+        if source.is_dir():
+            shutil.copytree(source, assets / name, dirs_exist_ok=True)
+        elif source.is_file():
+            shutil.copyfile(source, assets / name)
+    (assets / 'cocell-skill-disabled').unlink(missing_ok=True)
+
+
+def claude_version(root, home, budget):
+    version = sandbox(root, home, [], ['/release/claude/claude', '--version'], budget=budget).strip()
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+) \(Claude Code\)', version)
+    if not match or int(match[1]) != 2 or (int(match[2]), int(match[3])) < (1, 328):
+        raise ValueError('unsupported Claude version for local marketplace')
+    return '.'.join(match.groups())
+
+
 def build(config, request, log, budget, commit):
     base_name, requested_digest = request.get('base'), request.get('baseDigest')
     if not isinstance(base_name, str) or not isinstance(requested_digest, str):
@@ -380,6 +496,12 @@ def build(config, request, log, budget, commit):
     steps = request.get('steps')
     if not isinstance(steps, list) or len(steps) > 64 or type(request.get('multiAgent')) is not bool:
         raise ValueError('invalid build request')
+    docker = request.get('docker')
+    if 'docker' in request and (
+            not isinstance(docker, dict) or set(docker) - {'mode', 'base', 'secrets'} or docker.get('mode') != 'docker'
+            or docker.get('base') != base_name or steps or 'draftFiles' not in request
+            or 'docker' not in config or 'records' not in config):
+        raise ValueError('invalid or unavailable Docker build')
     shared = Path(config['shared'])
     require_protected_storage(shared)
     with tempfile.TemporaryDirectory(prefix='cocell-agent-build-') as temp:
@@ -407,12 +529,87 @@ def build(config, request, log, budget, commit):
         claude = agents.setdefault('claudeCode', {})
         catalog, names, plugin_paths = existing_plugins(root, claude.get('plugins', []))
         (root / 'assets').mkdir(exist_ok=True)
+        builtin_dir = root / 'product/cocell/skills'
+        builtin_skills = {'co-cell'}
+        if builtin_dir.is_dir():
+            builtin_skills.update(path.name.lower() for path in builtin_dir.iterdir())
+        context = temp / 'context' if docker else None
+        frozen_draft(root, request, builtin_skills, context)
+        imports, modules = [], []
+        if docker and (context / 'imports.yaml').is_file():
+            # Module imports are trusted by digest independently of Docker's output.
+            draft_assets = root / 'assets/draft'
+            draft_assets.mkdir(exist_ok=True)
+            shutil.copyfile(context / 'imports.yaml', draft_assets / 'imports.yaml')
+        imports_path = root / 'assets/draft/imports.yaml'
+        if imports_path.is_file() or 'modules' in request:
+            if not imports_path.is_file():
+                raise ValueError('frozen modules require imports.yaml')
+            [imports] = read_module_yaml(root, home, [imports_path.relative_to(root)], budget=budget)
+            module_root = root / 'assets/modules'
+            module_root.mkdir()
+            verify_inputs(imports, request.get('modules'), module_root)
+            modules = read_module_yaml(root, home, [f'assets/modules/{item["alias"]}/module.yaml' for item in imports], budget=budget)
+            for entry, metadata in zip(imports, modules, strict=True):
+                module_metadata(metadata, entry['alias'], base_digest(base))
+            verify_platform(module_root / 'cocell', root, modules[0]['exports'])
         instructions = root / 'assets/AGENTS.md'
         if not instructions.exists():
             instructions.write_text('')
         pins = []
         market_snapshots = {}
         version = None
+
+        def claim_claude_plugin(source):
+            name, market = plugin_id(source)
+            new_path = 'plugins/' + market + '/' + name
+            if name in names:
+                raise ValueError('duplicate plugin name')
+            if len(names) >= 64:
+                raise ValueError('too many plugins')
+            if any(new_path == old or new_path.startswith(old + '/') or old.startswith(new_path + '/') for old in plugin_paths):
+                raise ValueError('overlapping plugin paths')
+            return name, market, new_path
+
+        def install_claude_plugin(source, fd, plugin_version):
+            nonlocal version
+            name, market, new_path = claim_claude_plugin(source)
+            if not isinstance(plugin_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}', plugin_version):
+                raise ValueError('invalid installed plugin version')
+            target = root / new_path
+            digest = plugin_tree(fd, target)
+            validate_plugin(unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2)), name, target)
+            if version is None:
+                version = claude_version(root, home, budget)
+            names.add(name)
+            plugin_paths.add(new_path)
+            catalog.setdefault(market, []).append({'name': name, 'source': './' + name})
+            claude.setdefault('plugins', []).append({'id': name, 'marketplace': market, 'path': new_path,
+                                                    'digest': digest, 'enabled': True})
+            pins.append({'kind': 'plugin', 'source': source, 'digest': digest, 'version': plugin_version})
+
+        if docker:
+            archive, secrets = docker_build.run_buildkit(config['docker'], context, temp, docker, log, budget,
+                                                         read_regular, lambda line: failure_reason(ValueError(line)))
+            export = temp / 'export'
+            docker_build.extract_export(archive, export, secrets)
+            normalized = temp / 'docker-normalized.tar.gz'
+            release.pack_tree(export, normalized)
+            export_digest = release.file_hash(normalized).hexdigest()
+            pins.append({'kind': 'docker', 'source': 'release', 'digest': 'sha256:' + export_digest})
+            log('Verified BuildKit export sha256:' + export_digest)
+            docker_build.apply_assets(export, root, builtin_skills)
+            plugins = export / 'plugins'
+            if plugins.is_dir():
+                if not request.get('models', {}).get('claude-code'):
+                    raise ValueError('Docker Claude plugin export requires Claude Code')
+                for market_dir in sorted(plugins.iterdir()):
+                    for plugin in sorted(market_dir.iterdir()):
+                        versions = sorted(plugin.iterdir())
+                        if len(versions) != 1 or not versions[0].is_dir():
+                            raise ValueError('Docker Claude plugin requires one installed version')
+                        with open_directory(versions[0]) as fd:
+                            install_claude_plugin(plugin.name + '@' + market_dir.name, fd, versions[0].name)
         for index, step in enumerate(steps):
             budget.remaining()
             if not isinstance(step, dict):
@@ -421,16 +618,7 @@ def build(config, request, log, budget, commit):
             if not isinstance(source, str) or len(source) > 4096:
                 raise ValueError('invalid source')
             if kind == 'plugin':
-                name, market = plugin_id(source)
-                if name in names:
-                    raise ValueError('duplicate plugin name')
-                if len(names) >= 64:
-                    raise ValueError('too many plugins')
-                new_path = 'plugins/' + market + '/' + name
-                if any(new_path == old or new_path.startswith(old + '/') or old.startswith(new_path + '/') for old in plugin_paths):
-                    raise ValueError('overlapping plugin paths')
-                names.add(name)
-                plugin_paths.add(new_path)
+                name, market, _ = claim_claude_plugin(source)
                 if market not in market_snapshots:
                     source_market = config.get('marketplaces', {}).get(market)
                     if not source_market:
@@ -463,22 +651,9 @@ def build(config, request, log, budget, commit):
                 plugin_version = records[0].get('version')
                 if not isinstance(plugin_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}', plugin_version):
                     raise ValueError('invalid installed plugin version')
-                target = root / 'plugins' / market / name
-                target.parent.mkdir(parents=True, exist_ok=True)
+                # Reject any replaced ancestor inside the unprivileged install HOME before using its path.
                 with open_directory(home, ('.claude', 'plugins', 'cache', market, name, plugin_version)) as fd:
-                    digest = plugin_tree(fd, target)
-                plugin_manifest = unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2))
-                validate_plugin(plugin_manifest, name, target)
-                if version is None:
-                    version_text = sandbox(root, home, [], ['/release/claude/claude', '--version'], budget=budget).strip()
-                    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+) \(Claude Code\)', version_text)
-                    if not match or int(match[1]) != 2 or (int(match[2]), int(match[3])) < (1, 328):
-                        raise ValueError('unsupported Claude version for local marketplace')
-                    version = '.'.join(match.groups())
-                declaration = {'id': name, 'marketplace': market, 'path': new_path, 'digest': digest, 'enabled': True}
-                claude.setdefault('plugins', []).append(declaration)
-                catalog.setdefault(market, []).append({'name': name, 'source': './' + name})
-                pins.append({'kind': kind, 'source': source, 'digest': digest, 'version': plugin_version})
+                    install_claude_plugin(source, fd, plugin_version)
             elif kind == 'instructions':
                 content = step.get('content')
                 if not isinstance(content, str):
@@ -492,7 +667,7 @@ def build(config, request, log, budget, commit):
                 log('Added instructions ' + source)
             elif kind == 'skill':
                 name = step.get('name')
-                if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', name):
+                if not isinstance(name, str) or name in builtin_skills or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', name):
                     raise ValueError('invalid skill name')
                 files = step.get('files')
                 if not isinstance(files, list) or not files or len(files) > 1024:
@@ -527,6 +702,65 @@ def build(config, request, log, budget, commit):
                 pins.append(pins_for_input(step))
             else:
                 raise ValueError('unsupported build step')
+        assembly = None
+        if imports:
+            def install_plugin(identifier, market, source):
+                nonlocal version
+                models = request.get('models', {})
+                codex_manifest = source / '.codex-plugin/plugin.json'
+                claude_manifest = source / '.claude-plugin/plugin.json'
+                if not codex_manifest.is_file() and not claude_manifest.is_file():
+                    raise ValueError('module Plugin requires a native manifest: ' + identifier)
+                plugin_id(identifier + '@' + market)
+                codex_version = None
+                if codex_manifest.is_file() and models.get('codex'):
+                    plugin = unique_json(read_regular(codex_manifest, 1024**2))
+                    validate_plugin(plugin, identifier, source)
+                    codex_version = plugin.get('version')
+                    if not isinstance(codex_version, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}', codex_version):
+                        raise ValueError('invalid native Codex plugin version: ' + identifier)
+                if not (claude_manifest.is_file() and models.get('claude-code')):
+                    if codex_version is None:
+                        raise ValueError('module Plugin requires a matching enabled engine: ' + identifier)
+                    return codex_version
+                if identifier in names or len(names) >= 64:
+                    raise ValueError('duplicate or too many plugins: ' + identifier)
+                if market in market_snapshots or market in config.get('marketplaces', {}):
+                    raise ValueError('module marketplace conflicts with a registered marketplace: ' + market)
+                path = f'plugins/{market}/{identifier}'
+                if any(path == old or path.startswith(old + '/') or old.startswith(path + '/') for old in plugin_paths):
+                    raise ValueError('overlapping plugin paths')
+                target = root / path
+                with open_directory(source) as directory:
+                    digest = plugin_tree(directory, target)
+                plugin = unique_json(read_regular(target / '.claude-plugin/plugin.json', 1024**2))
+                validate_plugin(plugin, identifier, target)
+                names.add(identifier)
+                plugin_paths.add(path)
+                catalog.setdefault(market, []).append({'name': identifier, 'source': './' + identifier})
+                claude.setdefault('plugins', []).append({'id': identifier, 'marketplace': market, 'path': path,
+                                                         'digest': digest, 'enabled': True})
+                if version is None:
+                    version = claude_version(root, home, budget)
+                return codex_version
+
+            def validate_skills(skills):
+                if not skills:
+                    return
+                existing = [*sorted(builtin_dir.glob('*/SKILL.md')), *sorted((root / 'assets/skills').glob('*/SKILL.md'))]
+                added = [path / 'SKILL.md' for path in skills.values()]
+                metadata = read_module_yaml(root, home, [path.relative_to(root) for path in existing + added], budget=budget)
+                used = {value['name'].lower() for value in metadata[:len(existing)]
+                        if isinstance(value, dict) and isinstance(value.get('name'), str)}
+                for name, value in zip(skills, metadata[len(existing):], strict=True):
+                    if not isinstance(value, dict) or value.get('name') != name or not isinstance(value.get('description'), str):
+                        raise ValueError('module Skill name and description must match its native frontmatter: ' + name)
+                    if name in used:
+                        raise ValueError('Skill conflict: ' + name)
+
+            codex_hooks = agents.get('codex', {}).get('hooks', {})
+            hook_names = {entry['name'].lower() for group in codex_hooks.values() for entry in group}
+            assembly = assemble_modules(root, imports, modules, builtin_skills, hook_names, validate_skills, install_plugin)
         for market, entries in catalog.items():
             directory = root / 'plugins' / market / '.claude-plugin'
             directory.mkdir(exist_ok=True)
@@ -562,7 +796,9 @@ def build(config, request, log, budget, commit):
             release.pack_tree(candidate, verified)
             if release.file_hash(verified).hexdigest() != digest:
                 raise ValueError('release content does not match its digest')
-            return commit(digest, pins, candidate.stat().st_ino, install)
+            if docker:
+                store_bundle(Path(config['records']), verified, digest)
+            return commit(digest, pins, candidate.stat().st_ino, install, assembly)
         release.publish(str(output), digest, shared, select_current=False, commit=verify_and_commit)
 
 
@@ -585,7 +821,7 @@ def try_publication_lock(fd):
         return False
 
 
-def publication(config, request, job_fd, digest, pins):
+def publication(config, request, job_fd, digest, pins, assembly=None):
     if 'records' not in config:
         return None  # Previously queued, Harness-only jobs.
     data = read_regular_at(job_fd, 'publication.json', 2 * 1024**2)
@@ -600,8 +836,16 @@ def publication(config, request, job_fd, digest, pins):
     runtime = meta['runtime'].encode()
     manifest = {'format': 1, 'name': meta['name'], 'description': meta['description'], 'harnessRevision': digest,
                 'base': request['base'], 'baseDigest': request['baseDigest'], 'agentfile': meta['agentfile'],
-                'multiAgent': request['multiAgent'], 'models': request['models'], 'pins': pins,
-                'runtimeDigest': hashlib.sha256(runtime).hexdigest()}
+                'multiAgent': request['multiAgent'], 'models': request['models'], 'pins': pins}
+    if 'draftDigest' in request:
+        manifest['draftDigest'] = request['draftDigest']
+    if assembly is not None:
+        manifest['assembly'] = assembly
+    if 'docker' in request:
+        if meta['agentfile'] != request.get('draftFiles', {}).get('Agentfile'):
+            raise ValueError('publication Agentfile differs from the frozen Docker input')
+        manifest['builder'] = 'docker'
+    manifest['runtimeDigest'] = hashlib.sha256(runtime).hexdigest()
     encoded = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
     revision = hashlib.sha256(encoded).hexdigest()
     identifier = str(uuid.UUID(hex=revision[:12] + '8' + revision[13:16] +
@@ -634,6 +878,30 @@ def seal_record(record):
         raise ValueError('protected Agent Release conflicts with the verified publication')
 
 
+def store_bundle(records, archive, digest):
+    directory = records / '.bundles'
+    destination = directory / (digest + '.tar.gz')
+    if not destination.exists():
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.bundle-') as staged:
+            with archive.open('rb') as source:
+                shutil.copyfileobj(source, staged)
+            staged.flush()
+            if release.file_hash(Path(staged.name)).hexdigest() != digest:
+                raise ValueError('protected Agent archive digest mismatch')
+            os.fchown(staged.fileno(), -1, records.stat().st_gid)
+            os.fchmod(staged.fileno(), 0o440)
+            try:
+                os.link(staged.name, destination, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            else:
+                return
+    info = destination.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222
+            or release.file_hash(destination).hexdigest() != digest):
+        raise ValueError('protected Agent archive digest mismatch')
+
+
 def process_job(spool_fd, name, config):
     try:
         uuid.UUID(name)
@@ -663,15 +931,17 @@ def process_job(spool_fd, name, config):
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 heartbeat(spool_fd, config)
 
-            def commit(digest, pins, inode, install):
+            def commit(digest, pins, inode, install, assembly):
                 nonlocal installed
-                record = publication(config, request, job_fd, digest, pins)
+                record = publication(config, request, job_fd, digest, pins, assembly)
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 budget.remaining()
                 if 'harnessRevision' in status and (status['harnessRevision'] != digest or status['pins'] != pins):
                     raise ValueError('recovered candidate differs from the verified build')
                 # Recover a process death between the directory rename and its acknowledgement.
                 receipt = dict(status, state='publishing', harnessRevision=digest, pins=pins, publicationInode=str(inode))
+                if assembly is not None:
+                    receipt['assembly'] = assembly
                 if record:
                     receipt.update(releaseDigest=record[1], requestDigest=request_digest)
                     journal = os.open(records / '.receipts', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -734,7 +1004,7 @@ def process_job(spool_fd, name, config):
                     budget.check_request()
                     if receipt_installed(config['shared'], previous):
                         installed = True
-                        record = publication(config, request, job_fd, previous['harnessRevision'], previous['pins'])
+                        record = publication(config, request, job_fd, previous['harnessRevision'], previous['pins'], previous.get('assembly'))
                         if record and record[1] != previous['releaseDigest']:
                             raise ValueError('recovered release digest mismatch')
                         seal_record(record)
@@ -750,7 +1020,8 @@ def process_job(spool_fd, name, config):
                 if not try_publication_lock(fd):
                     return  # The API is reconciling this request. Revisit if it exits without a decision.
                 # The API owns the terminal record after it atomically moves the input to cancelled.json.
-                if stat_at(job_fd, 'cancelled.json') is None and (stat_at(job_fd, 'request.json') or stat_at(job_fd, 'status.json')):
+                if (stat_at(job_fd, 'cancelled.json') is None and stat_at(job_fd, 'stopped.json') is None
+                        and (stat_at(job_fd, 'request.json') or stat_at(job_fd, 'status.json'))):
                     write_atomic(job_fd, 'status.json', {'state': 'failed', 'logs': status['logs'],
                                                          'error': failure_reason(error)})
     finally:
@@ -804,6 +1075,18 @@ def main():
     require_protected_storage(Path(config['shared']))
     if 'records' in config:
         (Path(config['records']) / '.receipts').mkdir(mode=0o755, exist_ok=True)
+    if 'docker' in config:
+        docker_build.validate_config(config['docker'])
+        if 'records' not in config:
+            raise ValueError('Docker build worker requires protected Release records')
+        if in_initial_root_namespace():
+            for path in config['docker'].get('secrets', {}).values():
+                trusted_path(Path(path), include_file=True)
+        bundles = Path(config['records']) / '.bundles'
+        bundles.mkdir(mode=0o750, exist_ok=True)
+        if in_initial_root_namespace():
+            trusted_path(bundles)
+        os.chown(bundles, -1, bundles.parent.stat().st_gid)
     spool_fd = os.open(config['spool'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         while True:

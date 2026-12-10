@@ -89,11 +89,13 @@ export function claudeEnvironment(entry) {
   };
 }
 
-export function codexAgentArgs(entry, agentHome = home) {
+export function codexAgentArgs(entry, agentHome = home, args = []) {
   if (!entry) return [];
   const provider = entry.provider;
   const key = 'model_providers.' + provider;
-  const settings = { model: entry.model, model_provider: provider, [key + '.name']: provider,
+  const beforeSeparator = args.slice(0, args.indexOf('--') < 0 ? args.length : args.indexOf('--'));
+  const selectsModel = beforeSeparator.some(arg => /^(?:--profile|--model)(?:=|$)/.test(arg) || /^-[pm](?:.|$)/.test(arg));
+  const settings = { ...(!selectsModel && { model: entry.model }), model_provider: provider, [key + '.name']: provider,
     [key + '.base_url']: baseUrl(entry.endpoint, /(?:\/responses)+$/i),
     [key + '.wire_api']: 'responses', [key + '.supports_websockets']: false, [key + '.requires_openai_auth']: false,
     ...(entry.credential ? { [key + '.auth.command']: join(agentHome, '.cocell-harness/bin/node'),
@@ -118,7 +120,7 @@ async function run(kind, args) {
     if (entry) {
       for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN']) delete env[name];
       delete env.OPENAI_BASE_URL;
-      args = [...codexAgentArgs(entry), ...args];
+      args = [...codexAgentArgs(entry, home, args), ...args];
     }
   } else if (kind === 'claude-code') {
     command = join(release, 'claude/claude');

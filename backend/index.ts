@@ -4,7 +4,8 @@ import { HttpError } from '../util/errors.js';
 import { AgentProfiles } from './shared-files/agent-profiles.js';
 import { AgentBuilder } from './agent-builder/service.js';
 import { AgentRuntime } from './shared-files/agent-runtime.js';
-import { agentOssPublisher } from './shared-files/agent-oss.js';
+import { agentOssPublisher, agentReleaseOssPublisher } from './shared-files/agent-oss.js';
+import { agentDraftObjects } from './agent-builder/drafts.js';
 import { ClaudeBoxClient } from './execution/claude-box.js';
 import { createPreviewProxy } from './projects/preview-proxy.js';
 import { readSystemRequirementInfo } from './projects/requirements.js';
@@ -45,6 +46,7 @@ import { SessionManager } from './sessions/manager.js';
 import { ContainerCodexRuntime } from './execution/container-runtime.js';
 import { AppServerReader } from './execution/app-server-reader.js';
 import { HostGateway } from './host-runtimes/gateway.js';
+import { BoxConnectorRuntime } from './host-runtimes/box-runtime.js';
 import { createGatewayPeer } from './host-runtimes/gateway-peer.js';
 import { RegisteredHostExecution } from './host-runtimes/execution.js';
 import { connectorV1 } from '../protocol/runtime-connector.js';
@@ -133,13 +135,16 @@ else await publish();
 const agentCredentials = new AgentHarnessCredentials(secretCrypto);
 if (process.env.COCELL_AGENT_BUILD_SPOOL && !process.env.COCELL_AGENT_RELEASE_RECORDS)
   throw new Error('Agent Builder requires the read-only Publisher records mount');
-const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills, process.env.COCELL_AGENT_RELEASE_RECORDS);
-await agents.init();
 const agentOss = skillImportOssConfig();
+const agents = new AgentProfiles(sharedDataRoot, coordinator, agentOssPublisher(), agentCredentials, skills,
+  process.env.COCELL_AGENT_RELEASE_RECORDS, agentReleaseOssPublisher(agentOss));
+await agents.init();
 const agentBuilder = new AgentBuilder(agents, {
   catalog: skills, oss: agentOss && { ...agentOss, prefix: process.env.COCELL_AGENT_BUILD_OSS_PREFIX },
   gitlabOrigin: process.env.COCELL_AGENT_BUILD_GITLAB_ORIGIN,
-}, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator);
+  modules: { registries: (process.env.COCELL_AGENT_MODULE_REGISTRIES ?? '').split(',').map(value => value.trim()).filter(Boolean),
+    ociLayout: process.env.COCELL_AGENT_MODULE_OCI_LAYOUT },
+}, process.env.COCELL_AGENT_BUILD_SPOOL, coordinator, agentDraftObjects(agentOss));
 await agentBuilder.init();
 const agentRuntime = new AgentRuntime(agents,async id => {
   const project = await webState.getProject(id);
@@ -160,6 +165,10 @@ let closeNativeSandboxConnections = async (_id: string): Promise<void> => {};
 const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator);
 const secrets = new SecretService(webState.secretRepository, tools, process.env.COCELL_ACCESS_TOKEN);
 await secrets.mountHomes(sharedDataRoot);
+const hostGateway = new HostGateway(webState.hostRuntimes, cocellPublicUrl, (event, metadata) => { void runtimeLog.write({ event, ...metadata }); },
+  process.env.COCELL_HOST_GATEWAY_URL ? createGatewayPeer(process.env.COCELL_HOST_GATEWAY_URL, process.env.COCELL_ACCESS_TOKEN!) : undefined);
+const boxConnector = new BoxConnectorRuntime(hostGateway, cocellPublicUrl, process.env.COCELL_ACCESS_TOKEN!,
+  process.env.COCELL_CELLBOX_CONNECTOR === '1', process.env.COCELL_CELLBOX_CONNECTOR_PROJECT_IDS?.split(',').map(id => id.trim()));
 const appServerReader: AppServerReader = new AppServerReader(id => cellboxRuntime.appServer(id),
   error => { void runtimeLog.write({ event: 'sandbox.access_release_failed', error }); }, multiApi ? 0 : undefined);
 const cellboxRuntime=new CellboxRuntimeIntegration({agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,
@@ -168,7 +177,7 @@ const cellboxRuntime=new CellboxRuntimeIntegration({agentRuntime,provider:cellbo
       await closeNativeSandboxConnections(context.sandboxId);
   } }, appServerReader.extension],
   sharedDataRoot,
-  secrets, toolBrokerUrl, logger: runtimeLog,
+  secrets, toolBrokerUrl, connector: boxConnector, connectorCoordinator: coordinator, logger: runtimeLog,
 });
 const provider = cellboxProvider;
 const inventory = new CellboxSandboxInventory(cellboxProvider);
@@ -224,7 +233,7 @@ const runtime = new ContainerCodexRuntime({ mountedHarness: true, agentRuntime, 
   hindsightHookConfig: project => retainHooks && project && project.name.trim().toLowerCase() !== 'system' ? retainHooks.config(project.id) : { disabled: true },
   resolveProject: async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
   logger: runtimeLog, baseUrl: process.env.OPENAI_BASE_URL, modelConfig, configOverrides,
-  appServer, appServerReader, paths:CELLBOX_PRODUCT_PATHS, prepareRemote:(handle,target,signal,info)=>cellboxRuntime.prepare(handle,target,signal,info),
+  appServer, appServerReader, connector: boxConnector, paths:CELLBOX_PRODUCT_PATHS, prepareRemote:(handle,target,signal,info)=>cellboxRuntime.prepare(handle,target,signal,info),
   upgradeHarness: (id, revision) => cellboxRuntime.upgradeHarness(id, revision),
   remoteArchives:cellboxRuntime.remoteArchives,
   serviceAccess:(id:string,port:number)=>cellboxProvider.getServiceAccess(id,port) });
@@ -242,7 +251,7 @@ manager = new SessionManager(webDataDirectory, defaults, webState, runtime, sand
     ...(lifecycleScanIntervalMs === undefined ? {} : { scanIntervalMs: lifecycleScanIntervalMs }),
   }, notifications, coordinator);
 const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session),
-  (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal));
+  (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal), (id, path, request) => boxConnector.claude(id, path, request));
 manager.setClaudeRuntime(claude);
 manager.setModelService(models);
 manager.setAgentModels(agentModels);
@@ -303,8 +312,6 @@ const config: AppConfig = { models: availableModels, sandbox: { provider:'cellbo
 const publicUrl=cocellPublicUrl;
 const previewSubdomains=process.env.COCELL_PREVIEW_SUBDOMAINS==='1';
 const publicHost=new URL(publicUrl).host;
-const hostGateway = new HostGateway(webState.hostRuntimes, publicUrl, (event, metadata) => { void runtimeLog.write({ event, ...metadata }); },
-  process.env.COCELL_HOST_GATEWAY_URL ? createGatewayPeer(process.env.COCELL_HOST_GATEWAY_URL, process.env.COCELL_ACCESS_TOKEN!) : undefined);
 manager.setRegisteredHostExecution(new RegisteredHostExecution(hostGateway));
 const additionalAllowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean);
 const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.0.1:${port}`, publicHost,...additionalAllowedHosts])],

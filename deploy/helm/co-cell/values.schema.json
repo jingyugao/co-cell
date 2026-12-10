@@ -116,6 +116,11 @@
           "pattern": "^$|^https?://[^/@\\s?#]+/?$"
         },
         "agentOssBucket": { "type": "string", "pattern": "^$|^[a-z0-9][a-z0-9.-]{2,62}$" },
+        "agentModuleRegistries": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^(http://)?[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]{1,5})?$" }
+        },
         "ossRegion": { "type": "string" },
         "ossEndpoint": {
           "type": "string",
@@ -187,6 +192,15 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicas": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "cellboxConnector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "projectIds": { "type": "array", "items": { "type": "string", "format": "uuid" }, "uniqueItems": true }
       }
     },
     "ingress": {

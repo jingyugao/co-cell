@@ -27,6 +27,8 @@ import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
 import { projectOverview } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
+import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
+import type { ClaudeWriterChange } from '../../protocol/runtime-connector.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import { runTurn } from '../execution/runner.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
@@ -146,10 +148,21 @@ export class SessionManager {
     this.autoCheckpointAfterMs = lifecycleOptions.autoCheckpointAfterMs ?? 60 * 60 * 1000;
     this.notifications = notifications;
     this.projects = new ProjectService(state, lifecycleOptions.requirementInfo, undefined, Boolean(coordinator), lifecycleOptions.onProjectCreate);
-    this.projectCoordinator = new ProjectCoordinator(state, (id, prompt, images, requestId) => this.startTurn(id, prompt, images, requestId), async id => {
-      const project = await this.state.getProject(id);
-      if (project && !project.workspaceId && project.executionMode === 'sandbox') await this.ensureProjectAwake(id);
-    }, (sessionId, turnId) => this.waitForProjectTakeover(sessionId, turnId));
+    this.projectCoordinator = new ProjectCoordinator(state, (id, prompt, images, requestId) => this.startTurn(id, prompt, images, requestId), {
+      prepare: async id => {
+        const project = await this.state.getProject(id);
+        if (project && !project.workspaceId && project.executionMode === 'sandbox') await this.ensureProjectAwake(id);
+      },
+      serializeInitialization: (id, initialize) => this.withProjectOperation(id, initialize),
+      createSession: async projectId => {
+        // Reuse the reserved session if saving the project binding failed.
+        const id = stableHostId('project-coordinator', projectId);
+        if (!await this.state.getSession(id))
+          await this.createLocal({ projectId, title: '项目协调者', agentKind: 'claude-code' }, id);
+        return id;
+      },
+      waitForTurn: (sessionId, turnId, allowFailed) => this.waitForProjectCoordinatorTurn(sessionId, turnId, allowFailed),
+    });
     if (sandbox) {
       this.sandboxOperations = new ProjectSandboxOperations({
         projects: this.projects, runtime: sandbox,
@@ -1276,7 +1289,7 @@ export class SessionManager {
     void task.finally(() => this.inputTasks.delete(task));
   }
 
-  private async readClaudeSession(metadata: Session, watch?: SubscriptionWatch, signal?: AbortSignal): Promise<Session> {
+  private async readClaudeSession(metadata: Session, watch?: SubscriptionWatch, signal?: AbortSignal, paged = false): Promise<Session> {
     const session = await this.refreshSessionSandbox(metadata);
     if (!session.threadId) return { ...session, turns: [], status: 'idle' };
     const box = session.sandbox?.id;
@@ -1287,13 +1300,14 @@ export class SessionManager {
         session.sandbox = await querySandbox(this.sandbox, session.sandbox, true);
         if (session.sandbox.status !== 'ready') throw new Error('请先恢复项目 Sandbox');
       }
-      const result = await client.snapshot(box, session.id, watch?.box === box && watch.snapshot?.updatedAt === session.updatedAt ? watch.etag : undefined, signal);
+      const result = await client.snapshot(box, session.id, watch?.box === box && watch.snapshot?.updatedAt === session.updatedAt ? watch.etag : undefined,
+        signal, paged ? { limit: 20 } : undefined);
       if (!result && watch?.snapshot) return watch.snapshot;
       if (!result) throw new Error('缺少 Claude 会话快照');
-      const turns = result.snapshot.turns;
-      if (!turns.some(turn => turn.status === 'running') && turns.some(turn =>
-        turn.userInputRequests?.some(request => request.deliveryStatus === 'queued'))) this.recoverQueuedClaudeAnswers(session);
-      const view = { ...session, turns, turnCount: turns.length, historyNextCursor: null,
+      const { turns, nextCursor, historyRevision, turnCount, hasQueuedAnswers } = result.snapshot;
+      if (!turns.some(turn => turn.status === 'running') && (hasQueuedAnswers ?? turns.some(turn =>
+        turn.userInputRequests?.some(request => request.deliveryStatus === 'queued')))) this.recoverQueuedClaudeAnswers(session);
+      const view = { ...session, turns, turnCount: turnCount ?? turns.length, historyNextCursor: nextCursor ?? null, historyRevision,
         status: sessionStatusFromTurns(turns) };
       if (watch) { watch.etag = result.etag; watch.box = box; watch.snapshot = view; }
       return view;
@@ -1348,11 +1362,11 @@ export class SessionManager {
     return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
   }
 
-  async changeClaudeWriter(id: string, mode: NonNullable<Session['claudeWriter']>['mode'], confirmUnanchored?: true) {
+  async changeClaudeWriter(id: string, change: ClaudeWriterChange) {
     const session = await this.readMetadata(id);
     if (session.agentKind !== 'claude-code' || !this.registeredHostSession(session))
       throw new HttpError(404, '此会话不支持 Claude WSL 写入交接');
-    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, mode, confirmUnanchored));
+    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, change));
   }
 
   async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
@@ -1418,7 +1432,7 @@ export class SessionManager {
     }
   }
 
-  private async waitForProjectTakeover(id: string, turnId: string): Promise<boolean> {
+  private async waitForProjectCoordinatorTurn(id: string, turnId: string, allowFailed: boolean): Promise<boolean> {
     const signal = AbortSignal.timeout(120_000);
     while (!this.closing && !signal.aborted) {
       const metadata = await abortable(this.readMetadata(id), signal).catch(() => undefined);
@@ -1429,7 +1443,7 @@ export class SessionManager {
       const session = await abortable(read, signal).catch(() => undefined);
       const status = session?.turns.find(turn => turn.id === turnId)?.status;
       if (status === 'completed') return true;
-      if (status === 'failed' || status === 'cancelled') return false;
+      if (status === 'failed' || status === 'cancelled') return allowFailed;
       await delay(1000, undefined, { signal }).catch(() => {});
     }
     return false;
@@ -1438,7 +1452,7 @@ export class SessionManager {
   async read(id: string, signal?: AbortSignal): Promise<Session> {
     const session = await this.readMetadata(id);
     if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session, undefined, signal);
-    if (session.agentKind === 'claude-code') return this.readClaudeSession(session);
+    if (session.agentKind === 'claude-code') return this.readClaudeSession(session, undefined, signal, true);
     if (this.isNativeSession(session)) return this.readNativeSession(session);
     if (session.settings.executionMode === 'sandbox') {
       const snapshot = await this.snapshot(id);
@@ -1495,7 +1509,17 @@ export class SessionManager {
       const page = await this.requireRegisteredHost().history(session, cursor, 20, signal);
       return { turns: this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
     }
-    if (session.agentKind === 'claude-code' || session.settings.executionMode !== 'sandbox' || !session.threadId) throw new HttpError(400, '此会话没有可分页的 Sandbox 历史');
+    if (session.settings.executionMode !== 'sandbox' || !session.threadId) throw new HttpError(400, '此会话没有可分页的 Sandbox 历史');
+    if (session.agentKind === 'claude-code') {
+      if (!/^before:.+/.test(cursor)) throw new HttpError(400, '历史分页参数无效');
+      const current = await this.refreshSessionSandbox(session);
+      if (!current.sandbox || !this.claude) throw new HttpError(503, 'Sandbox 不可用');
+      const box = await querySandbox(this.sandbox, current.sandbox, true);
+      if (box.status !== 'ready') throw new HttpError(409, '请先恢复项目 Sandbox');
+      const result = await this.claude.snapshot(box.id, id, undefined, signal, { cursor, limit: 20 });
+      if (!result) throw new HttpError(502, '缺少 Claude 会话快照');
+      return { turns: result.snapshot.turns, nextCursor: result.snapshot.nextCursor ?? null };
+    }
     const page = await this.readSandboxHistory(session, { cursor, limit: 20, signal });
     if (this.isNativeSession(session)) {
       const result = { turns: page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt)), nextCursor: page.nextCursor ?? null };
@@ -1546,6 +1570,21 @@ export class SessionManager {
       if (!result) throw new HttpError(404, '压缩内容尚未保存或已不可用，请稍后重试');
       return result;
     } finally { read.release(); }
+  }
+
+  async backgroundTasks(id: string, signal: AbortSignal, log?: ClaudeBackgroundLogRequest) {
+    if (this.deleting.has(id)) throw new HttpError(409, '会话正在删除');
+    const stored = await this.state.getSession(id);
+    if (!stored) throw new HttpError(404, '会话不存在');
+    const session = await this.refreshSessionSandbox(stored);
+    if (session.agentKind !== 'claude-code') throw new HttpError(404, '此会话没有 Claude 后台任务');
+    signal.throwIfAborted();
+    if (this.registeredHostSession(session)) return this.requireRegisteredHost().backgroundTasks(session, signal, log);
+    if (session.settings.executionMode !== 'sandbox' || !session.sandbox || !this.claude)
+      throw new HttpError(503, 'Claude 运行环境暂不可用');
+    const box = await querySandbox(this.sandbox, session.sandbox, true);
+    if (box.status !== 'ready') throw new HttpError(503, 'Claude Sandbox 当前不可用');
+    return this.claude.backgroundTasks(box.id, session.id, signal, log);
   }
 
   async subagents(id: string): Promise<SubagentConversation[]> {
@@ -1873,7 +1912,13 @@ export class SessionManager {
     if (input.status !== undefined) {
       // A restore-to-active request must serialize with automatic archival,
       // including across API replicas. Ordinary metadata edits remain available.
-      await this.withProjectOperation(id, async () => { await this.projects.update(id, input); });
+      let restored = false;
+      await this.withProjectOperation(id, async () => {
+        const before = await this.state.getProject(id);
+        const after = await this.projects.update(id, input);
+        restored = after.status === 'active' && (before?.status === 'completed' || before?.status === 'archived');
+      });
+      if (restored) await this.ensureCoordinatorAfterLifecycle(id);
       return this.readProject(id);
     }
     return this.updateProjectLocal(id, input);
@@ -1914,6 +1959,7 @@ export class SessionManager {
 
   async restoreArchivedProject(id: string, imageVersionId?: string): Promise<ProjectSummary> {
     await this.runProjectSandboxOperation(id, 'restore', { imageVersionId, archivedProject: true });
+    await this.ensureCoordinatorAfterLifecycle(id);
     return this.readProject(id);
   }
 
@@ -1996,6 +2042,19 @@ export class SessionManager {
   private async submitProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'], options: { imageVersionId?: string; onResumeProgress?: ProjectResumeObserver } = {}) {
     await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
       this.runProjectSandboxOperation(id, kind, options));
+    if (kind === 'create' || kind === 'restore' || kind === 'resume') await this.ensureCoordinatorAfterLifecycle(id);
+  }
+
+  private async ensureCoordinatorAfterLifecycle(id: string) {
+    if (!this.claude || !(this.models || this.agentModels)) return;
+    try {
+      const project = await this.state.getProject(id);
+      if (project?.status === 'active' && isCellboxProject(project) && project.sandbox && !project.sandbox.creation)
+        await this.projectCoordinator.ensure(id);
+    } catch (error) {
+      // A missing Claude setup should not fail project creation or restoration.
+      void this.logger?.write({ event: 'project.coordinator_initialization_failed', projectId: id, error });
+    }
   }
 
   async refreshProjectSandboxRuntime(id: string, harnessRevision?: string): Promise<ProjectSummary> {
@@ -2332,7 +2391,7 @@ export class SessionManager {
       if (project?.workspaceId) {
         if (project.status !== 'active') throw new HttpError(409, '项目当前不可执行');
         const kind = input.agentKind ?? 'codex';
-        const id = input.clientRequestId ? stableHostId('create-session', project.id, input.clientRequestId) : randomUUID();
+        const id = reservedId ?? (input.clientRequestId ? stableHostId('create-session', project.id, input.clientRequestId) : randomUUID());
         const prior = input.clientRequestId ? await this.state.getSession(id) : undefined;
         if (prior) {
           if (prior.projectId !== project.id || prior.agentKind !== kind) throw new HttpError(409, '创建请求已用于其他会话');
@@ -2541,7 +2600,7 @@ export class SessionManager {
     const registered = this.registeredHostSession(stored);
     if (registered || stored.agentKind === 'claude-code') {
       const view = registered ? await this.readRegisteredHostSession(stored, watch, signal)
-        : await this.readClaudeSession(stored, watch);
+        : await this.readClaudeSession(stored, watch, signal, true);
       const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter, view.historyNextCursor, view.historyRevision,
         !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
       if (!signal.aborted && this.subscriptionPolls.get(id) === watch && watch.last !== key) {

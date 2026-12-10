@@ -3,13 +3,14 @@ import { constants as bufferConstants } from 'node:buffer';
 import { z } from 'zod';
 import type { AgentKind, Session, Settings, Turn } from '../../protocol/types.js';
 import type { UserInputRequest } from '../../protocol/user-input-types.js';
-import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeWriterState, type ClaudeWriterState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
+import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeWriterState, type ClaudeWriterChange, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import { mapAppServerTurn } from '../execution/container-runtime.js';
 import { claudeModelDefaults, claudeModelRequest } from '../execution/claude-box.js';
 import type { ModelSelection } from '../models/service.js';
 import { isNativeCodexModel, nativeCodexModels } from '../models/native-codex.js';
 import type { HostGateway } from './gateway.js';
+import { claudeBackgroundLog, claudeBackgroundTasks, type ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 
 export const registeredHostModel = { model: 'WSL 默认', modelEntryId: 'host-connector' };
 
@@ -118,13 +119,21 @@ export class RegisteredHostExecution {
       ...(selected && { claudeConfig: claudeModelRequest(selected) }) });
   }
 
+  async backgroundTasks(session: Session, signal: AbortSignal, log?: ClaudeBackgroundLogRequest) {
+    const target = { sessionId: session.id, agentKind: 'claude-code' as const, nativeId: session.threadId ?? undefined };
+    if (log) return verify(claudeBackgroundLog, await this.request(session, {
+      ...target, action: 'claude-background-log', taskId: log.taskId, cursor: log.cursor,
+    }, signal));
+    return verify(claudeBackgroundTasks, await this.request(session, { ...target, action: 'claude-background-tasks' }, signal));
+  }
+
   async stop(session: Session, requestId: string) {
     await this.request(session, { action: 'stop', sessionId: session.id, agentKind: session.agentKind ?? 'codex', requestId });
   }
 
-  async changeClaudeWriter(session: Session, mode: ClaudeWriterState['mode'], confirmUnanchored?: true) {
+  async changeClaudeWriter(session: Session, change: ClaudeWriterChange) {
     return verify(z.object({ claudeWriter: claudeWriterState }),
-      await this.request(session, { action: 'claude-writer', sessionId: session.id, agentKind: 'claude-code', mode, confirmUnanchored }));
+      await this.request(session, { action: 'claude-writer', sessionId: session.id, agentKind: 'claude-code', ...change }));
   }
 
   private request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {

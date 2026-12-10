@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9,9 +10,10 @@ import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getRequestListener } from '@hono/node-server';
 import type { Pool } from 'mysql2/promise';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { connectorV1 as v1, type HostRuntimeSummary, type WorkspaceRegistration } from '../../protocol/runtime-connector.js';
 import type { AppConfig } from '../../protocol/types.js';
 import { createApp } from '../app.js';
@@ -19,12 +21,19 @@ import { PROJECT_COLUMNS, SESSION_COLUMNS } from '../infra/storage/relational-re
 import { MySqlWebStateStore } from '../infra/storage/web-state.js';
 import { SessionManager } from '../sessions/manager.js';
 import { HostGateway } from './gateway.js';
-import { createGatewayPeer, gatewayApp } from './gateway-peer.js';
+import { createGatewayPeer, gatewayApp, gatewayUpgrades } from './gateway-peer.js';
 import { RegisteredHostExecution } from './execution.js';
 import { HostRuntimeStore } from './store.js';
 import { ModelService } from '../models/service.js';
 import type { StoredModelCatalog } from '../models/repository.js';
 import { SecretCrypto } from '../secrets/crypto.js';
+import { boxConnector } from '../../protocol/cellbox-connector.mjs';
+import { runBoxConnector } from '../../deploy/box-wrap/cellbox-connector.mjs';
+import { AppServerReader } from '../execution/app-server-reader.js';
+import { ClaudeBoxClient } from '../execution/claude-box.js';
+import { createNativeRelay } from '../execution/native-relay.js';
+import { BoxConnectorRuntime } from './box-runtime.js';
+import type { Session } from '../../protocol/types.js';
 
 // Run the repository's actual DML on a private database. SQLite serializes these
 // transactions in place of InnoDB row locks. No operator database is contacted.
@@ -148,19 +157,22 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const { credential } = await (await f.pair(await f.code())).json();
   const workspace = await (await f.workspace(credential, '/repo/models')).json() as WorkspaceRegistration;
   const ws = new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
-    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1', [v1.modelsHeader]: '1' } });
+    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1', [v1.modelsHeader]: '1', [v1.backgroundTasksHeader]: '1' } });
   const { generation } = JSON.parse((await once(ws, 'message'))[0].toString());
   ws.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['codex', 'claude-code'],
     workspace: { workspaceId: workspace.workspaceId, projectId: workspace.projectId, path: workspace.path } }));
   await once(ws, 'message');
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
-  let writer = { mode: 'cocell', owner: 'idle' };
+  const terminateExternal = 'a'.repeat(64);
+  let writer: { mode: string; owner: string; terminateExternal?: string } = { mode: 'cocell', owner: 'idle' };
+  const writerRequests: unknown[] = [];
   let claudeNextCursor: string | null = 'before:first';
   let holdHistory = false;
   let historyRevision = '1'.repeat(64);
   let holdFragment = false;
   let requestedFragment = false;
+  const backgroundReads: any[] = [];
   const fragmentCursor = 'fragment:00000000-0000-4000-8000-000000000001:524288';
   const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
   const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
@@ -175,9 +187,15 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       return;
     }
     if (operation.action === 'submit') submitted.push(operation);
-    if (operation.action === 'claude-writer') writer = { ...writer, mode: operation.mode };
+    if (operation.action.startsWith('claude-background-')) backgroundReads.push(operation);
+    if (operation.action === 'claude-writer') {
+      writerRequests.push(operation.terminateExternal);
+      writer = { mode: operation.mode, owner: 'idle' };
+    }
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
+      : operation.action === 'claude-background-tasks' ? { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] }
+      : operation.action === 'claude-background-log' ? { status: 'available', text: 'increment', cursor: 'next', reset: false }
       : operation.action === 'import' ? { nativeId, ...(operation.agentKind === 'claude-code' && { title: '<local-command-caveat>bad title' }) } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
       : operation.action === 'claude-writer' ? { claudeWriter: writer }
       : { nativeId, turns: operation.agentKind === 'claude-code' ? operation.cursor?.endsWith('before:first') ? [olderTurn] : claudeTurns : [],
@@ -206,6 +224,14 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       assert.deepEqual((await handoff.json()).claudeWriter, { mode: 'terminal', owner: 'idle' });
       const refreshed = await (await f.request(path, 'GET', operator)).json();
       assert.deepEqual(refreshed.claudeWriter, writer);
+      assert.deepEqual(await (await f.request(path + '/background-tasks', 'GET', operator)).json(),
+        { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] });
+      assert.deepEqual(await (await f.request(path + '/background-tasks/job-1/logs?cursor=prior', 'GET', operator)).json(),
+        { status: 'available', text: 'increment', cursor: 'next', reset: false });
+      assert.deepEqual(backgroundReads.map(({ action, taskId, cursor, nativeId }) => [action, taskId, cursor, nativeId]), [
+        ['claude-background-tasks', undefined, undefined, ids['claude-code']],
+        ['claude-background-log', 'job-1', 'prior', ids['claude-code']],
+      ]);
       assert.equal(refreshed.title, 'real first question');
       assert.equal(f.db.prepare('SELECT title FROM sessions WHERE id=?').get(session.id)?.title, 'real first question');
       const controller = new AbortController();
@@ -222,6 +248,22 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           }
         };
         await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
+        await t.test('SSE forwards a notification and its later incomplete report', async () => {
+          const notice = { id: 'notice', prompt: '后台任务通知', images: [], status: 'completed', items: [],
+            startedAt: '2026-01-01T00:00:02Z', turnOrigin: 'task_notification',
+            taskNotification: { reporting: 'incomplete', report: '' } };
+          claudeTurns.push(notice);
+          const waitFor = async (value: string) => {
+            for (;;) {
+              const event = await reader.read();
+              if (event.done) throw new Error('SSE ended before the notification update');
+              if (new TextDecoder().decode(event.value).includes(value)) return;
+            }
+          };
+          await Promise.race([waitFor('后台任务通知'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE notification timed out')), 4000))]);
+          notice.taskNotification.report = 'notification report';
+          await Promise.race([waitFor('notification report'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE report timed out')), 4000))]);
+        });
         claudeNextCursor = 'before:changed';
         const cursorUpdate = async () => {
           for (;;) {
@@ -283,7 +325,15 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           } finally { controller.abort(); holdFragment = false; }
         });
       }
-      assert.equal((await f.request(path + '/claude-writer', 'POST', operator, { mode: 'cocell' })).status, 200);
+      writer = { mode: 'terminal', owner: 'terminal', terminateExternal };
+      const occupied = await (await f.request(path, 'GET', operator)).json();
+      assert.deepEqual(occupied.claudeWriter, writer);
+      const reattached = await f.request(path + '/claude-writer', 'POST', operator, {
+        mode: 'cocell', terminateExternal: occupied.claudeWriter.terminateExternal,
+      });
+      assert.equal(reattached.status, 200);
+      assert.deepEqual((await reattached.json()).claudeWriter, { mode: 'cocell', owner: 'idle' });
+      assert.deepEqual(writerRequests, [undefined, terminateExternal]);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');
     const rejected = await f.request(path, 'PATCH', operator, { settings: { model: 'hidden', modelEntryId: 'hidden' } });
@@ -323,6 +373,8 @@ test('Gateway addresses an authorized Workspace and fences in-flight operations 
     return once(socket, 'message');
   };
   await announce(ws, first.generation, workspace);
+  await assert.rejects(f.gateway.dispatch(workspace.projectId, { action: 'claude-background-tasks', agentKind: 'claude-code',
+    sessionId: '77c913e5-df9d-4872-99e7-1d122e44e04b' }), { code: 'BACKGROUND_TASKS_UNSUPPORTED' });
   await assert.rejects(f.gateway.dispatch(other.projectId, { action: 'discover', agentKind: 'codex' }), { code: 'RUNTIME_OFFLINE' });
 
   const nextFrame = once(ws, 'message');
@@ -506,7 +558,7 @@ test('one-use pairing, exact Runtime workspace grants, generation fencing and re
   assert.equal(projects.find((p: { id: string }) => p.id === grant.projectId).workspaceId, grant.workspaceId);
   assert.equal((await f.request('/api/sessions', 'POST', operator, { projectId: grant.projectId })).status, 403);
   assert.equal((await f.request('/api/projects/' + grant.projectId + '/files?path=/elsewhere', 'GET', operator)).status, 403);
-  const incompatible = f.socket(credential, 'cocell.connector.v2');
+  const incompatible = f.socket(credential, 'cocell.connector.v3');
   incompatible.on('error', () => {});
   const [, rejection] = await once(incompatible, 'unexpected-response');
   assert.equal(rejection.statusCode, 426);
@@ -809,4 +861,196 @@ test('a delayed workspace rejection preserves a concurrent registration of the s
     const [runtime] = await (await f.request('/api/runtimes', 'GET', operator)).json();
     assert.deepEqual([runtime.status, runtime.generation], ['online', 1]);
   } finally { sendNack(); }
+});
+
+test('Box credentials are generation-fenced and are rejected by the WSL v1 protocol', async () => {
+  const { db, pool } = database();
+  try {
+    const store = new HostRuntimeStore(pool);
+    await store.init();
+    const projectId = 'b0a55d07-7b64-4279-b22d-0d0e331e068d';
+    db.prepare('INSERT INTO projects (id,current_box_id,status,execution_mode) VALUES (?,?,?,?)').run(projectId, 'box-test', 'active', 'sandbox');
+    const first = await store.bindBox({ projectId, boxId: 'box-test', boxGeneration: 1 }, operator);
+    const same = await store.bindBox({ projectId, boxId: 'box-test', boxGeneration: 1 }, operator);
+    assert.equal(first.credential, same.credential);
+    await assert.rejects(store.authenticate(first.credential), { code: 'UNAUTHORIZED' });
+    const live = await store.connect(first.credential, true);
+    assert.equal((await store.boxScope(first.binding)).generation, live.generation);
+    const second = await store.bindBox({ ...first.binding, boxGeneration: 2 }, operator);
+    await assert.rejects(store.connect(first.credential, true), { code: 'UNAUTHORIZED' });
+    await assert.rejects(store.boxScope(first.binding), { code: 'STALE_GENERATION' });
+    await assert.rejects(store.bindBox(first.binding, operator), { code: 'STALE_GENERATION' });
+    assert.equal(second.binding.runtimeId, first.binding.runtimeId);
+    assert.deepEqual(await store.list(), []);
+    await store.revoke(second.binding.runtimeId);
+    await assert.rejects(store.connect(second.credential, true), { code: 'UNAUTHORIZED' });
+  } finally { db.close(); }
+});
+
+test('one Box Connector carries concurrent Codex and Claude sessions through the Gateway peer', { timeout: 15_000 }, async t => {
+  const { db, pool } = database();
+  const store = new HostRuntimeStore(pool);
+  await store.init();
+  const projectId = randomUUID(), boxId = 'box-connector-test', first = randomUUID(), second = randomUUID();
+  db.prepare('INSERT INTO projects (id,current_box_id,status,execution_mode) VALUES (?,?,?,?)').run(projectId, boxId, 'active', 'sandbox');
+
+  const servers: ReturnType<typeof createServer>[] = [];
+  async function listen(server: ReturnType<typeof createServer>) {
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  }
+  const codex = new WebSocketServer({ noServer: true });
+  const codexServer = createServer();
+  codexServer.on('upgrade', (request, socket, head) => codex.handleUpgrade(request, socket, head, ws => codex.emit('connection', ws)));
+  const codexUrl = (await listen(codexServer)).replace('http:', 'ws:');
+  let answerCodex!: (value: unknown) => void;
+  const codexAnswer = new Promise(resolve => { answerCodex = resolve; });
+  codex.on('connection', ws => ws.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    if (message.id === 900) { answerCodex(message.result); return; }
+    if (message.id === undefined) return;
+    const result = message.method === 'thread/read' ? { thread: { id: message.params.threadId } }
+      : message.method === 'model/list' ? { data: [{ id: 'fake-model' }] } : { data: [] };
+    ws.send(JSON.stringify({ id: message.id, result }));
+    if (message.method === 'thread/resume') {
+      ws.send(JSON.stringify({ method: 'turn/started', params: { threadId: message.params.threadId } }));
+      ws.send(JSON.stringify({ id: 900, method: 'item/tool/requestUserInput', params: { threadId: message.params.threadId } }));
+    }
+  }));
+
+  let cancellationArrived!: () => void, cancellationClosed!: () => void, writeArrived!: () => void;
+  const cancelRead = new Promise<void>(resolve => { cancellationArrived = resolve; });
+  const cancelled = new Promise<void>(resolve => { cancellationClosed = resolve; });
+  const writeSent = new Promise<void>(resolve => { writeArrived = resolve; });
+  const answers: unknown[] = [];
+  let writes = 0;
+  const claudeUrl = await listen(createServer(async (request, response) => {
+    const body = [];
+    for await (const chunk of request) body.push(chunk);
+    const session = request.url?.split('/')[2];
+    const json = (value: unknown) => response.end(JSON.stringify(value));
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/health') return json({ protocol: 'cocell-claude-acp-v1', active: false });
+    if (request.url === '/model-defaults') return json({ model: 'fake-claude' });
+    if (request.url?.endsWith('/answers')) { answers.push(JSON.parse(Buffer.concat(body).toString())); return json({}); }
+    if (request.url?.endsWith('/stop')) { writes++; writeArrived(); return; }
+    if (session === 'cancel-read') {
+      response.once('close', cancellationClosed);
+      cancellationArrived();
+      return;
+    }
+    if (request.headers['if-none-match'] === '"snapshot-1"') { response.writeHead(304).end(); return; }
+    response.setHeader('etag', '"snapshot-1"');
+    return json({ threadId: session, turns: [] });
+  }));
+
+  const ownerServer = createServer();
+  const url = await listen(ownerServer);
+  const owner = new HostGateway(store, url);
+  ownerServer.on('request', getRequestListener(gatewayApp(owner, operator).fetch));
+  const ownerUpgrade = gatewayUpgrades(owner, operator);
+  ownerServer.on('upgrade', (req, socket, head) => { void ownerUpgrade(req, socket, head).catch(() => socket.destroy()); });
+  const api = new HostGateway(store, url, undefined, createGatewayPeer(url, operator));
+  const product = new BoxConnectorRuntime(api, url, operator, true, [projectId]);
+  assert.equal(product.enablesNewBox(projectId), true);
+  assert.equal(product.enablesNewBox(randomUUID()), false);
+  assert.equal(product.enablesNewBox(undefined), false);
+  let credential = await product.provision({ projectId, boxId, boxGeneration: 1 });
+  const daemonAbort = new AbortController();
+  const started = runBoxConnector({ boxId, signal: daemonAbort.signal, credential: async () => credential, codexUrl, claudeUrl });
+  const appServer = async (id: string) => {
+    const endpoint = await product.appServer(id);
+    assert.ok(endpoint);
+    return endpoint;
+  };
+  const reader = new AppServerReader(appServer, () => {});
+  let legacyCalls = 0;
+  const claude = new ClaudeBoxClient(async () => { legacyCalls++; throw new Error('Unexpected legacy call'); },
+    undefined, undefined, (id, path, options) => product.claude(id, path, options));
+  const browserServer = createServer();
+  const browserUrl = await listen(browserServer);
+  const relay = createNativeRelay({ publicUrl: browserUrl, token: operator, canRenew: async () => true,
+    open: async () => ({ ...await appServer(boxId), sandboxId: boxId, release: async () => {} }), onError: () => {} });
+  browserServer.on('upgrade', (req, socket, head) => { void relay.upgrade(req, socket as import('node:net').Socket, head); });
+  t.after(async () => {
+    daemonAbort.abort();
+    await started;
+    await Promise.all([relay.close(), reader.close(), owner.close(), api.close()]);
+    for (const ws of codex.clients) ws.terminate();
+    codex.close();
+    for (const server of servers) { server.closeAllConnections(); server.close(); }
+    db.close();
+  });
+
+  await runBoxConnector({ signal: daemonAbort.signal, credential: async () => assert.fail('Unassigned Warm Box read a credential') });
+  await Promise.all([reader.waitUntilReady(boxId), product.waitClaude(boxId, AbortSignal.timeout(4_000))]);
+  const browser = new WebSocket(browserUrl.replace('http:', 'ws:') + '/api/sessions/' + first + '/app-server',
+    { headers: { authorization: 'Bearer ' + operator } });
+  await once(browser, 'open');
+  browser.send(JSON.stringify({ method: 'thread/resume', id: 42, params: { threadId: first } }));
+  const notifications: string[] = [];
+  browser.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    if (message.method) notifications.push(message.method);
+    if (message.id === 900) browser.send(JSON.stringify({ id: 900, result: 'browser-answer' }));
+  });
+  const [history, model, snapshot, claudeModel] = await Promise.all([
+    reader.read(boxId, c => c.request('thread/read', { threadId: second })),
+    reader.read(boxId, c => c.request('model/list')),
+    claude.snapshot(boxId, second),
+    claude.defaultModel(boxId, AbortSignal.timeout(3000)),
+  ]);
+  assert.equal(await codexAnswer, 'browser-answer');
+  assert.deepEqual(notifications, ['turn/started', 'item/tool/requestUserInput']);
+  assert.equal(history.thread.id, second);
+  assert.deepEqual(model.data, [{ id: 'fake-model' }]);
+  assert.equal(snapshot?.snapshot.threadId, second);
+  assert.equal(snapshot?.etag, '"snapshot-1"');
+  assert.equal(claudeModel, 'fake-claude');
+  assert.equal(await claude.snapshot(boxId, second, snapshot.etag), undefined);
+  await claude.answer(boxId, { id: second, settings: { workingDirectory: '/work' } } as Session, undefined, 'turn', 'request', ['answer']);
+  assert.deepEqual(answers, [{ ownerTurnId: 'turn', requestId: 'request', answers: ['answer'], cwd: '/work' }]);
+  assert.equal((await store.boxScope({ projectId, boxId, boxGeneration: 1 })).generation, 1);
+
+  const route = { projectId, boxId, boxGeneration: 1 };
+  await assert.rejects(owner.requestBoxClaude({ ...route, projectId: randomUUID() },
+    { method: 'GET', path: '/health', headers: {} }), { code: 'UNAUTHORIZED' });
+  await assert.rejects(owner.requestBoxClaude(route, { method: 'GET', path: '//other/health', headers: {} }),
+    { code: 'INVALID_REQUEST' });
+  const overflow = [];
+  try {
+    for (let index = 0; index < boxConnector.maxChannels - 2; index++) overflow.push(await owner.openBoxCodex(route, []));
+    await assert.rejects(owner.openBoxCodex(route, []), { code: 'RUNTIME_BUSY' });
+  } finally { for (const channel of overflow) channel.terminate(); }
+
+  const cancel = new AbortController();
+  const read = assert.rejects(claude.snapshot(boxId, 'cancel-read', undefined, cancel.signal));
+  await cancelRead;
+  cancel.abort();
+  await read;
+  await cancelled;
+
+  const unknown = assert.rejects(claude.stop(boxId, second), { code: 'RESULT_UNKNOWN' });
+  await writeSent;
+  const browserClosed = once(browser, 'close');
+  const staleCredential = credential.credential;
+  credential = await product.provision({ projectId, boxId, boxGeneration: 2 });
+  await unknown;
+  await browserClosed;
+  await assert.rejects(store.authenticate(staleCredential, true), { code: 'UNAUTHORIZED' });
+  await Promise.all([reader.waitUntilReady(boxId), product.waitClaude(boxId, AbortSignal.timeout(4000))]);
+  await delay(100);
+  assert.equal(writes, 1);
+  assert.equal(legacyCalls, 0);
+  assert.equal((await store.boxScope({ projectId, boxId, boxGeneration: 2 })).generation, 2);
+  await product.revoke(boxId);
+  await assert.rejects(claude.health(boxId), { code: 'UNAUTHORIZED' });
+
+  const pairing = await store.issueCode();
+  const wsl = await store.register(pairing.code, 'existing WSL');
+  const denied = new WebSocket(url.replace('http:', 'ws:') + v1.connect, boxConnector.subprotocol,
+    { headers: { authorization: 'Bearer ' + wsl.credential } });
+  await assert.rejects(once(denied, 'open'), /401/);
 });

@@ -5,6 +5,7 @@ import { validateSkillPackagePaths, validateSkillPath } from '../skills/catalog.
 import type { SkillCatalog } from '../skills/catalog.js';
 import { readSkillZip } from '../skills/zip.js';
 import type { AgentStep } from '../../protocol/agent-builder.js';
+import type { ModuleSources } from './modules.js';
 
 export type PreparedStep =
   | { kind: 'plugin'; source: string }
@@ -17,6 +18,7 @@ export type BuildSourceOptions = {
   githubApiOrigin?: string;
   githubRawOrigin?: string;
   gitlabOrigin?: string;
+  modules?: ModuleSources;
 };
 
 const hash = (bytes: Buffer | string) => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
@@ -31,7 +33,7 @@ function origin(value: string): URL {
   return parsed;
 }
 
-async function readResponse(response: Response, limit: number): Promise<Buffer> {
+export async function readResponse(response: Response, limit: number): Promise<Buffer> {
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw new Error(`Source request failed with HTTP ${response.status}`);

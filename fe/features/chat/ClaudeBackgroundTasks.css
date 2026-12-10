@@ -1,0 +1,49 @@
+.topbar:has(.background-tasks-toggle) { position: relative; }
+.topbar .background-tasks-toggle { gap: 5px; white-space: nowrap; }
+.background-tasks-panel {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + 6px);
+  right: 12px;
+  width: min(460px, calc(100% - 24px));
+  max-height: min(68dvh, 560px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px 16px;
+  border: 1px solid #dedfd4;
+  border-radius: 10px;
+  background: #fcfcf9;
+  box-shadow: 0 8px 26px #29292320;
+  font-size: 12px;
+}
+.background-tasks-heading, .background-task-heading, .background-task-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.background-tasks-heading, .background-task-heading { justify-content: space-between; }
+.background-tasks-heading h2 { font-size: 15px; margin: 0; }
+.background-tasks-panel ul { list-style: none; margin: 0; padding: 0; }
+.background-task { border-top: 1px solid #e8e9e0; padding: 12px 0 4px; overflow-wrap: anywhere; }
+.background-task + .background-task { margin-top: 12px; }
+.background-task-heading strong { min-width: 0; }
+.background-task-state { white-space: nowrap; color: #66645c; }
+.background-task-state[data-status="running"], .background-task-state[data-status="completed"] { color: #426433; }
+.background-task-state[data-status="waiting"], .background-task-state[data-status="failed"] { color: #92401f; }
+.background-task-meta { margin-top: 5px; color: #646457; }
+.background-task p { margin: 8px 0; }
+.background-task-log pre {
+  margin: 8px 0 0;
+  max-height: 215px;
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 10px;
+  background: #f1f2eb;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.6;
+}
+@media (max-width: 700px) {
+  .background-tasks-toggle span { display: none; }
+}

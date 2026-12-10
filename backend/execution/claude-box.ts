@@ -1,15 +1,27 @@
 import { z } from 'zod';
+import { constants as bufferConstants } from 'node:buffer';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
 import type { Session, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
+import { claudeBackgroundLog, claudeBackgroundPath, claudeBackgroundTasks, type ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
 
 /** Reserved for the project-local ACP host. Browser previews must never route to this port. */
 export const CLAUDE_HOST_PORT = 4501;
 export const sandboxClaudeDefault = { model: 'Claude 默认', modelEntryId: 'claude-runtime-default' };
 type ServiceAccess = (box: string, port: number) => Promise<{url: string; headers: Record<string, string>}>;
-interface Snapshot { threadId: string | null; turns: Turn[] }
+export type ClaudeBoxTransport = (box: string, path: string, options: RequestInit) => Promise<Response | undefined>;
+interface Snapshot {
+  threadId: string | null;
+  turns: Turn[];
+  nextCursor?: string | null;
+  historyRevision?: string;
+  turnCount?: number;
+  hasQueuedAnswers?: boolean;
+}
 const bindingSchema = z.object({ threadId: z.guid().nullable() });
+const snapshotFragment = bindingSchema.extend({ fragment: z.string().max(700_000).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  nextFragment: z.string().max(4096).nullable() });
 export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
 
 export function claudeModelRequest(selected: ModelSelection) {
@@ -24,24 +36,31 @@ export function claudeModelRequest(selected: ModelSelection) {
 
 export class ClaudeBoxClient {
   constructor(private readonly access: ServiceAccess, private readonly prepareHooks?: (session: Session) => Promise<void>,
-    private readonly readLegacyDefaults?: (box: string, signal: AbortSignal) => Promise<ClaudeModelSettings>) {}
+    private readonly readLegacyDefaults?: (box: string, signal: AbortSignal) => Promise<ClaudeModelSettings>,
+    private readonly transport?: ClaudeBoxTransport) {}
 
   private async request(box: string, path: string, options: RequestInit = {}, apiKey?: string): Promise<Response> {
     const timeout = AbortSignal.timeout(20_000);
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    const endpoint = await this.access(box, CLAUDE_HOST_PORT);
-    const headers = new Headers(endpoint.headers);
+    const headers = new Headers();
     if (options.body) headers.set('Content-Type', 'application/json');
     new Headers(options.headers).forEach((value, name) => headers.set(name, value));
-    let response: Response;
-    try { response = await fetch(endpoint.url.replace(/\/$/, '') + path, { ...options, headers, signal, redirect: 'error' }); }
-    catch { throw new HttpError(503, '无法连接 Claude 会话宿主，请检查 Sandbox 镜像及运行状态'); }
+    const request: RequestInit = { ...options, headers, signal, redirect: 'error' };
+    const response = await this.transport?.(box, path, request) ?? await this.legacyRequest(box, path, request);
     if (response.ok || response.status === 304) return response;
     const body = await response.json().catch(() => ({})) as {error?: unknown};
     let detail = typeof body.error === 'string' ? body.error : '';
     if (apiKey) detail = detail.replaceAll(apiKey, '[REDACTED]');
     throw new HttpError(response.status >= 400 && response.status < 500 ? response.status : 502,
       detail ? redactCredentials(detail).slice(0, 320) : 'Claude 会话宿主不可用，请检查 Sandbox 镜像');
+  }
+
+  private async legacyRequest(box: string, path: string, options: RequestInit) {
+    const endpoint = await this.access(box, CLAUDE_HOST_PORT);
+    const headers = new Headers(endpoint.headers);
+    new Headers(options.headers).forEach((value, name) => headers.set(name, value));
+    try { return await fetch(endpoint.url.replace(/\/$/, '') + path, { ...options, headers }); }
+    catch { throw new HttpError(503, '无法连接 Claude 会话宿主，请检查 Sandbox 镜像及运行状态'); }
   }
 
   async health(box: string): Promise<{ active: boolean; supportsEffort?: boolean }> {
@@ -61,12 +80,52 @@ export class ClaudeBoxClient {
     }
   }
 
-  async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
-    const response = await this.request(box, '/sessions/' + encodeURIComponent(session),
+  async backgroundTasks(box: string, session: string, signal: AbortSignal, log?: ClaudeBackgroundLogRequest) {
+    const response = await this.request(box, claudeBackgroundPath(session, log), { signal });
+    const result = (log ? claudeBackgroundLog : claudeBackgroundTasks).safeParse(await response.json());
+    if (!result.success) throw new HttpError(502, 'Claude 后台任务响应无效');
+    return result.data;
+  }
+
+  async snapshot(box: string, session: string, etag?: string, signal?: AbortSignal,
+    page?: { limit: number; cursor?: string }): Promise<{snapshot: Snapshot; etag?: string} | undefined> {
+    const path = '/sessions/' + encodeURIComponent(session);
+    const query = page ? `?limit=${page.limit}` : '';
+    const response = await this.request(box, path + query + (page?.cursor ? `&cursor=${encodeURIComponent(page.cursor)}` : ''),
       { signal, ...(etag ? { headers: { 'If-None-Match': etag } } : {}) });
     if (response.status === 304) return undefined;
-    const snapshot = await response.json();
+    let snapshot = await response.json();
+    if (page && snapshot?.fragment !== undefined) {
+      const parsed = snapshotFragment.safeParse(snapshot);
+      if (!parsed.success) throw new HttpError(502, 'Claude 历史分片无效');
+      const threadId = parsed.data.threadId;
+      let fragment = parsed.data;
+      const chunks: Buffer[] = [];
+      const visited = new Set<string>();
+      let total = 0;
+      const deadline = AbortSignal.timeout(20_000);
+      const fragmentSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      for (;;) {
+        fragmentSignal.throwIfAborted();
+        const bytes = Buffer.from(fragment.fragment, 'base64');
+        total += bytes.length;
+        if (total > bufferConstants.MAX_LENGTH) throw new HttpError(502, 'Claude 历史分片过大');
+        chunks.push(bytes);
+        const cursor = fragment.nextFragment;
+        if (!cursor) break;
+        if (visited.has(cursor)) throw new HttpError(502, 'Claude 历史分片循环');
+        visited.add(cursor);
+        const next = await this.request(box, path + query + `&cursor=${encodeURIComponent(cursor)}`, { signal: fragmentSignal });
+        const chunk = snapshotFragment.safeParse(await next.json());
+        if (!chunk.success || chunk.data.threadId !== threadId) throw new HttpError(502, 'Claude 历史分片无效');
+        fragment = chunk.data;
+      }
+      try { snapshot = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      catch { throw new HttpError(502, 'Claude 历史分片无效'); }
+      if (snapshot?.threadId !== threadId) throw new HttpError(502, 'Claude 历史分片绑定不一致');
+    }
     if (!Array.isArray(snapshot.turns)) throw new HttpError(502, 'Claude 会话快照无效');
+    if (page?.cursor && snapshot.nextCursor === undefined) throw new HttpError(409, 'Claude 历史分页位置已变化，请重新加载');
     return { snapshot, etag: response.headers.get('etag') ?? undefined };
   }
 

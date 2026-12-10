@@ -187,7 +187,7 @@ function connect(identity: Identity, signal: AbortSignal, pendingRemoval: Set<st
     const url = new URL(v1.connect, identity.server);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(url, v1.subprotocol, { headers: { authorization: 'Bearer ' + identity.credential,
-      [v1.executionHeader]: '1', [v1.modelsHeader]: '1' },
+      [v1.executionHeader]: '1', [v1.modelsHeader]: '1', [v1.backgroundTasksHeader]: '1' },
       handshakeTimeout: 10_000, maxPayload: connectorExecution.maxBytes, perMessageDeflate: false });
     let generation = 0, healthy = false;
     let sendProjectId = false;

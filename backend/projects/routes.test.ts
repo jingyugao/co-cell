@@ -62,7 +62,7 @@ test('project overview separates business and runtime status and opts into legac
   assert.equal('sessions' in online, false);
   const [included] = await (await app.request('/api/projects/overview?id=p1&includeSessions=true')).json();
   assert.deepEqual(included.sessions, [
-    { id: 's1', title: 'session', status: 'unknown', archivedAt: null, agentKind: 'claude-code' },
+    { id: 's1', threadId: 'thread', title: 'session', status: 'unknown', archivedAt: null, agentKind: 'claude-code' },
   ]);
   const [empty] = await (await app.request('/api/projects/overview?id=p3')).json();
   assert.equal(empty.lastActivityAt, null);

@@ -1,13 +1,8 @@
 import { createRoot } from 'react-dom/client';
-import AgentBuilder from './AgentBuilder';
 import AgentManagement from './AgentManagement';
 import ProjectsPage from '../projects/ProjectsPage';
 import type { AppConfig, ProjectSummary } from '../../../protocol/types';
 import '../../styles.css';
-
-export function mountAgentBuilder(element: HTMLElement) {
-  createRoot(element).render(<AgentBuilder onBack={() => {}} onDirtyChange={() => {}} onReleased={() => {}} />);
-}
 
 export function mountAgentManagement(element: HTMLElement) {
   createRoot(element).render(<AgentManagement projects={[]} onMenu={() => {}} onDirtyChange={() => {}} />);

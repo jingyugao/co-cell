@@ -12,8 +12,12 @@ export async function startAcpHost({ workspace, agentHome, sharedDirectory, port
     catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   const runtime = await startClaudeAcpHost({ directory: join(resolve(workspace), '.cocell', 'claude-acp'), workspace, agentHome, sharedDirectory, port, command, claude, agentModel });
-  const close = () => runtime.close();
-  signal?.addEventListener('abort', close, { once: true });
+  const onAbort = () => { void runtime.close().catch(() => {}); };
+  const close = () => {
+    signal?.removeEventListener('abort', onAbort);
+    return runtime.close();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) await close();
   return { port: runtime.port, close };
 }

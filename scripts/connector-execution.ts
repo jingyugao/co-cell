@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { z } from 'zod';
 import { claudeHistoryCursorPrefix, connectorExecution, type executionWorkspace, type HostExecutionOperation } from '../protocol/runtime-connector.ts';
+import { claudeBackgroundPath } from '../protocol/claude-background-tasks.ts';
 import { startClaudeAcpHost } from '../deploy/box-wrap/acp/server.mjs';
 import { ConnectorCodex } from './connector-codex.ts';
 
@@ -217,6 +218,12 @@ export class ConnectorExecution {
       if (value && (value.sessionId !== operation.sessionId || value.projectId !== workspace.projectId || value.kind !== kind)) throw conflict();
       return value;
     };
+    if (operation.action === 'claude-background-tasks' || operation.action === 'claude-background-log') {
+      const binding = await readBinding();
+      if (binding && operation.nativeId && binding.nativeId !== operation.nativeId) throw conflict();
+      const log = operation.action === 'claude-background-log' ? operation : undefined;
+      return this.claudeCall(workspace, claudeBackgroundPath(operation.sessionId, log, binding?.nativeId ?? operation.nativeId), signal);
+    }
     if (operation.action === 'history') {
       const binding = await readBinding();
       if (kind === 'codex') {
@@ -253,7 +260,8 @@ export class ConnectorExecution {
       signal.throwIfAborted();
       if (operation.action === 'claude-writer') {
         if (!binding) throw new HostOperationError(404, 'NATIVE_NOT_FOUND', 'Claude 原生会话尚未绑定');
-        return this.claudeCall(workspace, path + '/writer', signal, { mode: operation.mode, confirmUnanchored: operation.confirmUnanchored });
+        const { mode, confirmUnanchored, terminateExternal } = operation;
+        return this.claudeCall(workspace, path + '/writer', signal, { mode, confirmUnanchored, terminateExternal });
       }
       if (operation.action === 'import') {
         const { sourceNativeId, sessionId, requestId } = operation;

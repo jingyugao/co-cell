@@ -11,15 +11,35 @@ function readCatalog() {
   } catch { return []; /* A catalog is created when dynamic tools are first published. */ }
 }
 const builtin = name === 'help' ? input[0] : name;
-if (builtin === 'api' || builtin === 'project') {
+if (builtin === 'serve') {
+  if (name === 'help' || input.length === 1 && ['--help', '-h'].includes(input[0])) {
+    console.log('Usage: co-cell serve\nStart the CoCell Harness in a Cellbox workload.');
+  } else if (input.length) {
+    console.error('Usage: co-cell serve');
+    process.exitCode = 2;
+  } else {
+    try {
+      const { runHarness } = await import(process.env.COCELL_HARNESS_BIN ? '../../harness-entry.mjs' : './harness-entry.mjs');
+      const { runBoxConnector, hasBoxConnector, readBoxCredential } = await import('./cellbox-connector.mjs');
+      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential });
+    } catch {
+      // Startup errors may include native arguments, provider settings or credentials.
+      console.error('co-cell serve: Harness startup or shutdown failed');
+      process.exitCode = 1;
+    }
+  }
+} else if (builtin === 'api' || builtin === 'project' || builtin === 'codex-worker') {
   try {
     const args = name === 'help' ? ['--help'] : input;
     if (builtin === 'api') {
       const { runResourceCommand } = await import('./api-resource-client.mjs');
       await runResourceCommand(args);
-    } else {
+    } else if (builtin === 'project') {
       const { runSandboxProjectCommand } = await import('./project-cli.mjs');
       await runSandboxProjectCommand(args);
+    } else {
+      const { runCoordinatorCodex } = await import('./coordinator-codex.mjs');
+      await runCoordinatorCodex(args);
     }
   }
   catch (error) {
@@ -44,6 +64,8 @@ function runDynamicTool(name, input) {
       console.log('       co-cell tool list');
       console.log('       co-cell api --help');
       console.log('       co-cell project --help');
+      console.log('       co-cell codex-worker --help');
+      console.log('       co-cell serve');
       console.log('       co-cell help <tool>');
       if (tools.length) console.log(`Available tools: ${tools.map(item => item.name).filter(Boolean).join(', ')}`);
     }

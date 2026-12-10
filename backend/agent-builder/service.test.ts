@@ -11,6 +11,12 @@ import { AgentHarnessCredentials } from '../shared-files/agent-harnesses.js';
 import { SecretCrypto } from '../secrets/crypto.js';
 import { SkillCatalog } from '../skills/catalog.js';
 import { AgentBuilder } from './service.js';
+import { draftDigest, freezeDraftFiles, type AgentDraftObjects } from './drafts.js';
+
+function memoryObjects(): AgentDraftObjects {
+  const objects = new Map<string, Buffer>();
+  return { async get(key) { return objects.get(key)!; }, async put(key, bytes) { objects.set(key, bytes); } };
+}
 
 test('a populated Skill catalog is available for the first Agent build without becoming default Agent assets', async t => {
   const shared = await mkdtemp(join(tmpdir(), 'agent-existing-skills-'));
@@ -33,7 +39,7 @@ test('draft edits are independent, queued input pins the model channel, and work
     codex: { model: 'unit-model', endpoint: 'https://unit.invalid', credential: 'only-in-private-runtime' },
   } });
   const spool = join(root, 'spool');
-  const builder = new AgentBuilder(profiles, { catalog: new SkillCatalog(root) }, spool);
+  const builder = new AgentBuilder(profiles, { catalog: new SkillCatalog(root) }, spool, undefined, memoryObjects());
   await builder.init();
   const input = { name: 'Example', description: 'Draft', agentfile: 'FROM team\nCOPY AGENTS.md AGENTS.md\n',
     files: { 'AGENTS.md': 'First rules' }, models: { codex: 'unit-model' }, multiAgent: false };
@@ -41,7 +47,7 @@ test('draft edits are independent, queued input pins the model channel, and work
   await assert.rejects(builder.build(draft.id, draft.version), /worker|构建器/i);
   await mkdir(spool, { recursive: true });
   await writeFile(join(spool, 'worker.json'), JSON.stringify({ bases: [{ name: 'team', digest: 'a'.repeat(64) }],
-    marketplaces: [], seenAt: new Date().toISOString() }));
+    marketplaces: [], fileDrafts: true, seenAt: new Date().toISOString() }));
   const requestId = 'abcdefff-1234-4567-8123-456789012345';
   const job = await builder.build(draft.id, draft.version, requestId);
   assert.equal((await builder.build(draft.id, draft.version, requestId)).id, job.id);
@@ -82,9 +88,10 @@ test('build deadline and durable publication recovery', async t => {
   const spool = join(root, 'spool');
   await mkdir(spool);
   await writeFile(join(spool, 'worker.json'), JSON.stringify({ bases: [{ name: 'base', digest: 'a'.repeat(64) }],
-    marketplaces: [], seenAt: new Date().toISOString() }));
+    marketplaces: [], fileDrafts: true, seenAt: new Date().toISOString() }));
   const options = { catalog: new SkillCatalog(root) };
-  const builder = new AgentBuilder(profiles, options, spool);
+  const objects = memoryObjects();
+  const builder = new AgentBuilder(profiles, options, spool, undefined, objects);
   await builder.init();
   const draft = await builder.save({ name: 'Deadline', description: '', agentfile: 'FROM base',
     files: {}, models: { codex: 'offline' }, multiAgent: false });
@@ -99,7 +106,18 @@ test('build deadline and durable publication recovery', async t => {
     await utimes(request, old, old);
     return { job, dir, status, request, old };
   };
-  const restarted = new AgentBuilder(profiles, options, spool);
+  const restarted = new AgentBuilder(profiles, options, spool, undefined, objects);
+  await t.test('cancelled work cannot be resurrected before or after writing a request', async () => {
+    for (const prepared of [false, true]) {
+      const job = await builder.build(draft.id, draft.version);
+      if (prepared) await builder.reconcile();
+      const cancelled = await builder.cancelBuild(job.id);
+      assert.equal(cancelled.status, 'cancelled');
+      await restarted.reconcile();
+      assert.deepEqual(await restarted.build(draft.id, draft.version, job.id), cancelled);
+      await assert.rejects(stat(join(spool, job.id)), { code: 'ENOENT' });
+    }
+  });
   await t.test('fresh progress does not extend the input deadline or change a retried result', async () => {
     const expired = await submit();
     await builder.reconcile();
@@ -152,7 +170,7 @@ test('build deadline and durable publication recovery', async t => {
   const runtime = JSON.stringify({ harnesses: { codex: { ...channel, model: 'offline', models: ['offline'] } } });
   const sha = (value: string) => createHash('sha256').update(value).digest('hex');
   const manifest = JSON.stringify({ format: 1, name: draft.name, description: draft.description, harnessRevision: digest,
-    base: 'base', baseDigest: 'a'.repeat(64), agentfile: draft.agentfile, multiAgent: false, models: draft.models, pins: [], runtimeDigest: sha(runtime) });
+    base: 'base', baseDigest: 'a'.repeat(64), agentfile: draft.agentfile, multiAgent: false, models: draft.models, pins: [], draftDigest: draftDigest(freezeDraftFiles(draft.files)), runtimeDigest: sha(runtime) });
   const seal = sha(manifest);
   const id = [seal.slice(0, 8), seal.slice(8, 12), '8' + seal.slice(13, 16), (8 | (parseInt(seal[16], 16) & 3)).toString(16) + seal.slice(17, 20), seal.slice(20, 32)].join('-');
   const receipt = { state: 'publishing', logs: ['verified before rename'], harnessRevision: digest, pins: [], releaseDigest: seal, publicationInode: String(inode) };

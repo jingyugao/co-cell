@@ -135,6 +135,7 @@ export interface ContainerRuntimeOptions {
   upgradeHarness?: (id: string, revision?: string) => Promise<string>;
   appServer?: (sandboxId: string) => Promise<AppServerEndpoint>;
   appServerReader?: AppServerReader;
+  connector?: Pick<import('../host-runtimes/box-runtime.js').BoxConnectorRuntime, 'binding' | 'waitClaude'>;
   serviceAccess?: (sandboxId: string, port: number) => Promise<CellboxServiceAccess>;
 }
 type Preparation = {
@@ -902,8 +903,14 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     await this.sandboxes.refresh(target);
     if (!target.sandbox) throw new HttpError(409, '项目 Sandbox 不存在');
     if (!this.options.provider.resume) throw new HttpError(503, 'Sandbox 不支持恢复运行');
-    await traced('sandbox.resume', { 'sandbox.id': target.sandbox.id },
-      () => this.options.provider.resume!(target.sandbox!.id, { signal, waitPorts: [40000, 4500], onProgress }));
+    const sandboxId = target.sandbox.id;
+    const connector = this.options.connector;
+    const binding = await connector?.binding(sandboxId);
+    const resume = () => traced('sandbox.resume', { 'sandbox.id': sandboxId },
+      () => this.options.provider.resume!(sandboxId, { signal, waitPorts: binding ? [40000] : [40000, 4500], onProgress }));
+    if (!binding) { await resume(); return; }
+    await this.sandboxes.lifecycle.run({ action: 'resume', resourceKey: `project:${binding.projectId}`, sandboxId, signal }, resume);
+    await this.waitForConnectorEngines(sandboxId, signal, 30_000);
   }
 
   async checkpoint(target: WorkspaceTarget): Promise<void> {
@@ -925,21 +932,20 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     const sandboxId = target.sandbox.id;
     if (expected && (expected.id !== sandboxId || !this.options.provider.ensureDeleted))
       throw new HttpError(409, '无法按已确认的 Sandbox 实例释放环境');
-    const info = await this.sandboxes.lifecycle.run({ action: 'pause',
+    const bound = await this.options.connector?.binding(sandboxId);
+    const info = await this.sandboxes.lifecycle.run({ action: bound ? 'destroy' : 'pause',
       resourceKey: target.projectId ? `project:${target.projectId}` : `session:${target.id}`, sandboxId }, async () => {
       await this.reader.closeIdle(sandboxId);
       const provider = this.options.provider;
       return traced('sandbox.release', { 'sandbox.id': sandboxId },
-        () => provider.ensureDeleted ? provider.ensureDeleted(sandboxId, expected) : provider.release!(sandboxId));
-    }).catch(error => {
-      if (['NOT_FOUND', 'not_found'].includes((error as { code?: string }).code ?? '')) {
+        () => provider.ensureDeleted ? provider.ensureDeleted(sandboxId, expected) : provider.release!(sandboxId)).catch(error => {
+        if (!['NOT_FOUND', 'not_found'].includes((error as { code?: string }).code ?? '')) throw error;
         // A delayed create may still arrive after this lookup. Keep its durable ID
         // until Cellbox confirms deletion (and reserves the ID against reuse).
         if (target.sandbox?.creation?.attempt && !target.sandbox.creation.rejected)
           throw Object.assign(new HttpError(409, '创建结果尚未确认，请重试创建后再释放此 Sandbox'), { code: 'UNKNOWN_OUTCOME' });
         return undefined;
-      }
-      throw error;
+      });
     });
     return info ? this.sandboxObservation(target.sandbox, info)
       : { ...target.sandbox, status: 'unavailable', phase: 'deleted', operationId: undefined };
@@ -954,7 +960,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     if (!threadIds.length) return;
     if (!this.options.appServer) throw new HttpError(503, 'Sandbox App Server 未配置');
     const endpoint = await this.options.appServer(sandbox.id);
-    const client = new CodexAppServerClient({ url: endpoint.url, headers: endpoint.headers, requestTimeoutMs: 10_000 });
+    const client = new CodexAppServerClient({ ...endpoint, requestTimeoutMs: 10_000 });
     let verified = false;
     try {
       await client.connect();
@@ -968,9 +974,19 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     const info = await abortable(this.options.provider.getInfo(sandbox.id), signal);
     if (info.state !== 'running') throw new HttpError(502, 'Sandbox 尚未就绪');
     if (!this.options.appServer) throw new HttpError(503, 'Sandbox App Server 未配置');
-    await this.reader.waitUntilReady(sandbox.id, signal, timeoutMs);
+    if (await this.options.connector?.binding(sandbox.id)) await this.waitForConnectorEngines(sandbox.id, signal, timeoutMs);
+    else await this.reader.waitUntilReady(sandbox.id, signal, timeoutMs);
     sandbox.status = 'ready';
     sandbox.image = info.templateIdentity;
+  }
+
+  private async waitForConnectorEngines(boxId: string, signal: AbortSignal | undefined, timeoutMs: number) {
+    const scope = new AbortController();
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const waiting = AbortSignal.any(signal ? [signal, scope.signal, timeout] : [scope.signal, timeout]);
+    try {
+      await Promise.all([this.reader.waitUntilReady(boxId, waiting, timeoutMs), this.options.connector!.waitClaude(boxId, waiting)]);
+    } finally { scope.abort(); }
   }
 
   private async closeVerificationClient(client: CodexAppServerClient, sandboxId: string, verified: boolean) {

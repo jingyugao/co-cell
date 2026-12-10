@@ -13,6 +13,45 @@ const base: Session = { id: 'session', threadId: 'thread', title: 'task', status
   startedAt: now, createdAt: now, updatedAt: now, archivedAt: null, turns: [] };
 
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+test('a completed Claude Turn accepts steer position corrections through paged refresh', async t => {
+  const tool = { id: 'tool', type: 'command_execution' as const, command: 'pwd', aggregated_output: '', status: 'completed' as const };
+  const failed = { ...tool, id: 'web-only', command: '', status: 'failed' as const };
+  const thought = { id: 'thought', type: 'reasoning' as const, text: 'Thinking after steer' };
+  const final = { id: 'final', type: 'agent_message' as const, text: 'Final' };
+  const original: Turn = { ...turn('web', now), nativeTurnId: 'original', items: [tool, failed, thought, final],
+    additionalUserInputs: ['send this', 'send this'], additionalUserInputPositions: [{ beforeItemIndex: 4 }, { beforeItemIndex: 4 }] };
+  const split: Turn = { ...turn('steer-native', now), prompt: 'send this' };
+  const latest = turn('next', '2026-09-25T00:00:00.000Z');
+  const first: Session = { ...base, agentKind: 'claude-code', historyRevision: 'original',
+    historyNextCursor: 'before:next', turns: [latest] };
+  const corrected: Turn = { ...original, items: [tool, failed, thought, { ...thought, id: 'inserted' }, final],
+    additionalUserInputPositions: [{ beforeItemIndex: 2, itemId: split.id }, { beforeItemIndex: 3, itemId: 'steer-other' }] };
+  let displayed = first, refresh = false;
+  const coordinator = new HostHistoryCoordinator(() => displayed, value => { displayed = value; }, async cursor => {
+    assert.equal(cursor, 'before:next');
+    return { turns: refresh ? [corrected] : [original, split], nextCursor: null };
+  }, error => assert.fail(String(error)), 0);
+  t.after(() => coordinator.close());
+  coordinator.accept(first);
+  assert.equal(await coordinator.loadOlder(), true);
+  assert.deepEqual(displayed.turns.map(turn => turn.id), [original.id, split.id, latest.id]);
+  refresh = true;
+  coordinator.accept({ ...first, historyRevision: 'corrected' });
+  await tick();
+  assert.deepEqual(displayed.turns.map(turn => turn.id), [original.id, latest.id]);
+  assert.deepEqual(displayed.turns[0].items, corrected.items);
+  assert.deepEqual(displayed.turns[0].additionalUserInputs, corrected.additionalUserInputs);
+  assert.deepEqual(displayed.turns[0].additionalUserInputPositions, corrected.additionalUserInputPositions);
+  assert.equal(displayed.turns[0].status, 'completed');
+  assert.equal(displayed.historyNextCursor, null);
+
+  const stale = await reconcileHostHistory(displayed, { ...displayed, turns: [original, split, latest] },
+    async () => { throw new Error('unexpected page'); });
+  assert.deepEqual(stale.turns.map(turn => turn.id), [original.id, latest.id]);
+  assert.deepEqual(stale.turns[0].items, corrected.items);
+  assert.deepEqual(stale.turns[0].additionalUserInputPositions, corrected.additionalUserInputPositions);
+});
 const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (reason: Error) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 
@@ -37,6 +76,22 @@ test('manual older request cannot advance past a newer unresolved gap', async ()
 
 const pendingQuestion = { id: 'question', questions: [{ title: 'Continue?' }], createdAt: now,
   blocking: true, status: 'pending' as const };
+
+test('Claude notification reporting and report update on a later snapshot', async () => {
+  const initial: Turn = { ...turn('notice', now), turnOrigin: 'task_notification', items: [],
+    taskNotification: { reporting: 'incomplete' } };
+  const current: Session = { ...base, agentKind: 'claude-code', turns: [initial] };
+  const updated: Turn = { ...initial, taskNotification: { reporting: 'completed', report: 'Report' },
+    items: [{ id: 'reply', type: 'agent_message', text: 'Finished' }] };
+  const merged = await reconcileHostHistory(current, { ...current, turns: [updated] }, async () => { throw new Error('unexpected page'); });
+  assert.equal(merged.turns[0].taskNotification?.reporting, 'completed');
+  assert.equal(merged.turns[0].taskNotification?.report, 'Report');
+  assert.deepEqual(merged.turns[0].items, updated.items);
+  const stale = await reconcileHostHistory(merged, current, async () => { throw new Error('unexpected page'); });
+  assert.equal(stale.turns[0].taskNotification?.reporting, 'completed');
+  assert.equal(stale.turns[0].taskNotification?.report, 'Report');
+  assert.deepEqual(stale.turns[0].items, updated.items);
+});
 
 test('a Claude revision refreshes loaded older turns even when the first page overlaps', async t => {
   const local: Session = { ...base, agentKind: 'claude-code', settings: { ...base.settings, executionMode: 'local' } };

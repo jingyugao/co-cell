@@ -20,7 +20,7 @@ from claude_plugins import open_directory, package_plugins, plugin_tree
 
 PRODUCT = Path(__file__).resolve().parents[2] / "box-wrap"
 MAX_SIZE = 2 * 1024**3
-HARNESS_ARTIFACTS = ("codexLinuxX64", "claudeAcp", "hindsightHooks")
+HARNESS_ARTIFACTS = ("codexLinuxX64", "claudeAcp", "hindsightHooks", "connectorWs")
 
 
 def file_hash(path, algorithm="sha256"):
@@ -131,15 +131,20 @@ def product_assets(root, assets):
         with (root / "agent.yaml").open("xb") as target:
             target.write(manifest_data)
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "project-cli.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs", "cellbox-connector.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
+    (root / "protocol").mkdir()
+    shutil.copyfile(PRODUCT.parents[1] / "protocol/cellbox-connector.mjs", root / "protocol/cellbox-connector.mjs")
     for name in ("tool-working-directory.mjs", "tool-runtime-identity.mjs", "dynamic-tool-config.mjs"):
         dest = root / "util" / name
         dest.parent.mkdir(exist_ok=True)
         shutil.copyfile(PRODUCT.parents[1] / "util" / name, dest)
-    script(root / "bin/co-cell", 'root=${0%/*}/..\nexec "$root/bin/node" "$root/product/cocell/tool-client.mjs" "$@"')
+    script(root / "bin/co-cell", 'root=${0%/*}/..\nexport COCELL_HARNESS_BIN="$root/bin"\n'
+           'exec "$root/bin/node" "$root/product/cocell/tool-client.mjs" "$@"')
+    # Cellbox resolves cmd[0] against the release root. Shells use bin/co-cell.
+    script(root / "co-cell", 'exec "${0%/*}/bin/co-cell" "$@"')
     proxy = root / "cellbox/tools/cocell-proxy.mjs"
     proxy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PRODUCT / "tools/cocell-proxy", proxy)
@@ -148,6 +153,10 @@ def product_assets(root, assets):
                          ("setup", "product/cocell/install-retain-hooks.mjs")):
         script(root / "protected" / name, 'root=${0%/*}/..\nexec "$root/bin/node" "$root/' + target + '" "$@"')
     shutil.copytree(PRODUCT / "skills", root / "product/cocell/skills")
+    for name in ("sol.config.toml", "terra.config.toml"):
+        target = root / "assets/codex-profiles" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PRODUCT / "codex" / name, target)
     if assets is None:
         return
     for name in ("AGENTS.md", "docs", "skills", "cli"):
@@ -192,6 +201,7 @@ def pack(artifacts, node, output, assets=None):
             ("codexLinuxX64","codex","package/vendor/x86_64-unknown-linux-musl/",None),
             ("claudeAcp","claude","",{"claude-agent-acp","claude"}),
             ("hindsightHooks", "hindsight", "package/", {"package.json", "dist/codex-stop-hook.js", "dist/claude-stop-hook.js"}),
+            ("connectorWs", "node_modules/ws", "package/", None),
         ]:
             pin = pins[key]
             source = artifacts / pin["file"]
@@ -206,11 +216,11 @@ def pack(artifacts, node, output, assets=None):
                    'root=${0%/*}/..\nexec "$root/bin/node" "$root/agent-cli.mjs" ' + kind + ' "$@"')
         for name in ("launcher.mjs", "harness-entry.mjs", "apply-agent.mjs", "agent-cli.mjs", "release-skills.mjs", "release-shell.mjs",
                      "acp/host.mjs", "acp/server.mjs", "acp/native-history.mjs", "acp/native-writer.mjs", "acp/model-settings.mjs",
-                     "acp/questions.mjs", "hooks/codex-exec-link.mjs"):
+                     "acp/questions.mjs", "acp/background-tasks.mjs", "hooks/codex-exec-link.mjs"):
             (root / name).parent.mkdir(exist_ok=True)
             shutil.copyfile(PRODUCT / name, root / name)
-        (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexport COCELL_HARNESS_BIN="$root/bin"\nexport PATH="$PATH:$root/bin:$root/codex/bin:$root/codex/codex-path:$root/claude"\nexec "$root/bin/node" "$root/harness-entry.mjs"\n')
-        (root / "launch").chmod(0o755)
+        # Older consumers invoking launch reach the same command.
+        script(root / "launch", 'exec "${0%/*}/bin/co-cell" serve')
         # Stable content IDs also make publishing an unchanged release idempotent.
         pack_tree(root, output)
     print(file_hash(output).hexdigest())

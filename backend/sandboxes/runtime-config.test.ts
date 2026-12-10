@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SandboxLifecycle } from '@co-cell/sandbox';
 import type { CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import type { SecretService } from '../secrets/service.js';
 import { SandboxRuntimeConfig } from './runtime-config.js';
+import type { BoxConnectorRuntime } from '../host-runtimes/box-runtime.js';
+import type { BoxCredential, BoxRoute } from '../../protocol/cellbox-connector.mjs';
 
 function fixture(batch = false) {
   let generation = 1;
@@ -271,4 +276,58 @@ test('staged creation requires an Agent install and rejoins an activation with a
   assert.equal(activations, 1);
   assert.equal(attempts, 2);
   assert.deepEqual(saved, ['starting', 'ready']);
+});
+
+test('Connector rollout provisions staged Boxes before activation and rotates the private source on resume', async t => {
+  const sharedDataRoot = await mkdtemp(join(tmpdir(), 'cocell-connector-lifecycle-'));
+  t.after(() => rm(sharedDataRoot, { recursive: true, force: true }));
+  const revision = 'a'.repeat(64);
+  const release = join(sharedDataRoot, 'harness', 'versions', revision);
+  await mkdir(join(release, 'protected'), { recursive: true });
+  await mkdir(join(release, 'product/cocell'), { recursive: true });
+  await Promise.all(['launch', 'protected/setup', 'apply-agent.mjs', 'product/cocell/cellbox-connector.mjs']
+    .map(path => writeFile(join(release, path), '', { mode: 0o755 })));
+
+  const fake = fixture(true);
+  let phase = 'running', generation = 1;
+  fake.provider.client.getBox = async () => ({ phase, generation, harnessRevision: revision,
+    capabilities: { protectedTools: true, credentialBatch: true, mountedDebugHome: true, workloadReleases: true } }) as never;
+  const issued = new Map<string, BoxCredential>();
+  const revoked: string[] = [];
+  const connector = {
+    enablesNewBox: (projectId: string) => projectId === 'project-one', binding: async (id: string) => issued.get(id),
+    async provision(route: BoxRoute) {
+      const config = { ...route, url: 'https://gateway.example.test', credential: String(route.boxGeneration).repeat(43) };
+      issued.set(route.boxId, config);
+      return config;
+    },
+    async revoke(boxId: string) { revoked.push(boxId); },
+  } as unknown as BoxConnectorRuntime;
+  const lifecycle = new SandboxLifecycle([new SandboxRuntimeConfig({ ...fake.options, sharedDataRoot, connector }).extension]);
+  const context = { resourceKey: 'project:project-one' };
+  await lifecycle.run({ ...context, action: 'reconcile', sandboxId: 'box-existing' }, async () => {});
+  assert.equal(issued.size, 0);
+  assert.equal(JSON.parse(fake.writes[0].bytes).connector, undefined);
+  phase = 'staged';
+  const sandboxId = 'box-new';
+  const source = join(sharedDataRoot, 'runtime', 'tool-configs', sandboxId + '.json');
+  const marker = join(sharedDataRoot, 'runtime', 'connectors', sandboxId);
+  await lifecycle.run({ ...context, action: 'restore', sandboxId }, async () => {});
+  assert.equal((await stat(source)).mode & 0o777, 0o600);
+  assert.equal(await readFile(marker, 'utf8'), '');
+  await lifecycle.run({ ...context, action: 'activate', sandboxId }, async () => {
+    assert.equal(JSON.parse(await readFile(source, 'utf8')).connector.boxGeneration, 1);
+    assert.equal(JSON.parse(fake.writes.at(-1)!.bytes).connector.boxId, sandboxId);
+  });
+  assert.equal(fake.writes.length, 2, 'Activation did not reissue the same generation');
+  await lifecycle.run({ ...context, action: 'resume', sandboxId }, async () => {
+    fake.setGeneration(++generation);
+    phase = 'running';
+  });
+  assert.equal(JSON.parse(await readFile(source, 'utf8')).connector.boxGeneration, 2);
+  assert.equal(JSON.parse(fake.writes.at(-1)!.bytes).connector.credential, '2'.repeat(43));
+  await lifecycle.run({ ...context, action: 'destroy', sandboxId }, async () => {});
+  assert.deepEqual(revoked, [sandboxId]);
+  await assert.rejects(access(source), { code: 'ENOENT' });
+  await assert.rejects(access(marker), { code: 'ENOENT' });
 });

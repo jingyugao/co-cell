@@ -51,7 +51,7 @@ export function projectOverview(project: Project, sessions: SessionSummary[], op
     ...(state?.handoff ? { handoff: state.handoff } : {}),
     latestProgress, delivery, needsAttention: attentionReasons.length > 0, attentionReasons,
     ...(options.includeSessions ? { sessions: sessions.map(session => ({
-      id: session.id, title: session.title, agentKind: session.agentKind ?? 'codex',
+      id: session.id, threadId: session.threadId, title: session.title, agentKind: session.agentKind ?? 'codex',
       status: session.status, archivedAt: session.archivedAt,
     })) } : {}),
   };

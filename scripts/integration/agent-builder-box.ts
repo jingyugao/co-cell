@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
@@ -12,7 +12,8 @@ import { AgentRuntime } from '../../backend/shared-files/agent-runtime.js';
 const exec = promisify(execFile);
 
 /** Exercise the cold-binding adapter on a local read-only mount, without starting a Box or model. */
-export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, credentials: AgentHarnessCredentials, releaseId: string) {
+export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, credentials: AgentHarnessCredentials, releaseId: string,
+  configs: { codexConfig: string; claudeSettings: string; codexHooks?: string }) {
   const profile = await profiles.get(releaseId);
   const harnessRevision = profile.release!.harnessRevision;
   const runtime = new AgentRuntime(profiles, async () => releaseId, '/usr/bin/node', credentials);
@@ -46,9 +47,42 @@ export async function verifyBuiltBox(shared: string, profiles: AgentProfiles, cr
     } };
     assert.equal(await runtime.install(handle as unknown as SandboxHandle, 'project', AbortSignal.timeout(30_000)), profile.revision);
     assert.deepEqual(written, ['models.json']);
+    assert.equal(await readFile(join(home, 'workspace/.cocell/codex/config.toml'), 'utf8'), configs.codexConfig);
+    const assets = join(shared, 'harness/versions', harnessRevision, 'assets');
+    const hasNative = await stat(join(assets, 'native')).then(info => info.isDirectory(), () => false);
+    for (const name of ['sol', 'terra']) {
+      const filename = name + '.config.toml';
+      const source = await readFile(join(assets, hasNative ? 'native' : 'draft', 'codex', filename), 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return readFile(join(assets, 'codex-profiles', filename), 'utf8');
+      });
+      assert.equal(await readFile(join(home, 'workspace/.cocell/codex', filename), 'utf8'), source);
+    }
+    assert.equal(await readFile(join(home, 'workspace/.cocell/claude/settings.json'), 'utf8'), configs.claudeSettings);
     const rulesPath = '/home/agent/workspace/.cocell/codex/AGENTS.md';
     const released = `${guestShared}/harness/versions/${harnessRevision}/assets`;
     const inspect = (args: string[]) => exec('bwrap', [...mounts, ...args]);
+    if (configs.codexHooks !== undefined) {
+      assert.equal(await readFile(join(home, 'workspace/.cocell/codex/hooks.json'), 'utf8'), configs.codexHooks);
+      const root = released.slice(0, -'/assets'.length);
+      await inspect([root + '/bin/node', '--input-type=module', '-e',
+        `import { installReleaseShell } from '${root}/release-shell.mjs'; await installReleaseShell('/home/agent', '${root}');`]);
+      const manifest = JSON.parse(await readFile(join(shared, 'harness/versions', harnessRevision, 'agent.yaml'), 'utf8'));
+      if (manifest.spec.cmd?.[0] === 'co-cell') {
+        assert.deepEqual(manifest.spec.cmd, ['co-cell', 'serve']);
+        const entry = await inspect([root + '/co-cell', 'serve', '--help']);
+        const shell = await inspect(['/bin/sh', '-c', '. "$HOME/.cocell-release-path"; co-cell serve --help']);
+        assert.match(entry.stdout, /^Usage: co-cell serve/);
+        assert.equal(shell.stdout, entry.stdout);
+      }
+      assert.equal((await inspect(['/bin/sh', '-c', '. "$HOME/.cocell-release-path"; example-greet'])).stdout.trim(),
+        'Hello from the business module');
+      const { stdout } = await inspect(['/usr/bin/env', 'CODEX_HOME=/home/agent/workspace/.cocell/codex',
+        root + '/codex/bin/codex', 'plugin', 'list', '--marketplace', 'cocell-module-team', '--json']);
+      const plugin = JSON.parse(stdout).installed.find((entry: { pluginId: string }) =>
+        entry.pluginId === 'example-business@cocell-module-team');
+      assert.equal(plugin?.enabled, true);
+    }
     assert.equal((await inspect(['/usr/bin/readlink', '-f', rulesPath])).stdout.trim(), released + '/AGENTS.md');
     await inspect(['/usr/bin/test', '!', '-w', rulesPath]);
     for (const skill of await readdir(join(shared, 'harness/versions', harnessRevision, 'assets/skills'))) {

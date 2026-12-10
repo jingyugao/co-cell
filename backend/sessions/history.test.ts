@@ -60,12 +60,71 @@ async function fixture() {
   } };
 }
 
-test('Claude GET and an open SSE stream recover completed notification turns from the Box snapshot', async () => {
+test('Sandbox Claude GET and SSE expose a cursor and older history preserves steer positions', async () => {
   const f = await fixture();
   const stateDirectory = join(f.directory, 'claude-acp');
+  const id = randomUUID();
+  const turns: Turn[] = Array.from({ length: 21 }, (_, index) => ({
+    id: randomUUID(), prompt: `Turn ${index}`, status: 'completed', images: [], items: [answer],
+    startedAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+  }));
+  const steer = turns[0];
+  // A single older turn may be larger than a Connector history fragment.
+  steer.items = [{ ...answer, text: '中'.repeat(360_000) }];
+  steer.additionalUserInputs = ['Steered'];
+  steer.additionalUserInputPositions = [{ beforeItemIndex: 0, itemId: randomUUID() }];
+  let host: Awaited<ReturnType<typeof startClaudeAcpHost>> | undefined;
+  try {
+    await mkdir(stateDirectory);
+    await writeFile(join(stateDirectory, `${id}.json`), JSON.stringify({ id, cwd: defaults.workingDirectory,
+      threadId: randomUUID(), turns }));
+    host = await startClaudeAcpHost({ directory: stateDirectory, workspace: f.directory, port: 0 });
+    const url = `http://127.0.0.1:${host.port}`;
+    const client = new ClaudeBoxClient(async () => ({ url, headers: {} }));
+    f.runtime.querySandbox = async sandbox => ({ ...sandbox, status: 'ready' });
+    const now = turns[0].startedAt;
+    await f.state.saveSession({ id, title: 'Fixture', threadId: id, agentKind: 'claude-code', settings: defaults,
+      status: 'completed', startedAt: now, createdAt: now, updatedAt: now, archivedAt: null, turns: [],
+      sandbox: { id: 'test-sandbox', template: 'test', status: 'ready', workingDirectory: defaults.workingDirectory } });
+    const manager = await f.start();
+    manager.setClaudeRuntime(client);
+    const app = new Hono();
+    installSessionsRoutes(app, manager, {} as AppConfig);
+    const path = `/api/sessions/${id}`;
+    const latest = await (await app.request(path)).json();
+    assert.equal(latest.historyNextCursor, `before:${turns[1].id}`);
+    assert.deepEqual(latest.turns, turns.slice(1));
+    assert.equal(latest.turnCount, 21);
+    const page = await app.request(`${path}/turns?cursor=${encodeURIComponent(latest.historyNextCursor)}`);
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), { turns: [steer], nextCursor: null });
+    const events = await app.request(`${path}/events`);
+    const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const deadline = setTimeout(() => { void reader.cancel(); }, 8000);
+    try {
+      let buffer = '';
+      while (!buffer.includes(latest.historyNextCursor)) {
+        const { done, value } = await reader.read();
+        assert.ok(!done, 'SSE closed before the paged state');
+        buffer += value;
+      }
+    } finally { clearTimeout(deadline); await reader.cancel(); }
+    assert.deepEqual((await client.snapshot('test-sandbox', id))?.snapshot.turns, turns);
+  } finally { await f.close(); await host?.close(); }
+});
+
+test('Claude GET and SSE project incomplete and completed notifications from the Box snapshot', async () => {
+  const f = await fixture();
+  const stateDirectory = join(f.directory, 'claude-acp');
+  const reportPath = join(f.directory, 'task.output');
   const projectDirectory = join(f.directory, 'claude', 'projects', '-home-agent-workspace');
   const fixturePath = new URL('../../deploy/box-wrap/acp/fixtures/task-notifications.jsonl', import.meta.url);
-  const lines = (await readFile(fixturePath, 'utf8')).trimEnd().split('\n');
+  const lines = (await readFile(fixturePath, 'utf8')).trimEnd().split('\n').map((line, index) => {
+    const row = JSON.parse(line);
+    if (index >= 7) row.cwd = '/home/agent/workspace/subdir';
+    if (index === 7) row.message.content = row.message.content.replace('/redacted/task.log', reportPath);
+    return JSON.stringify(row);
+  });
   const rows = lines.map(line => JSON.parse(line));
   const webId = randomUUID(), nativeId = rows[0].sessionId;
   const transcript = join(projectDirectory, nativeId + '.jsonl');
@@ -88,7 +147,10 @@ test('Claude GET and an open SSE stream recover completed notification turns fro
     const first = lines.slice(0, 13).join('\n') + '\n';
     await writeFile(transcript, first);
     // An unusable adapter proves reads only need the persisted files.
-    host = await startClaudeAcpHost({ directory: stateDirectory, port: 0, command: join(f.directory, 'no-adapter') });
+    const claude = join(f.directory, 'fake-claude');
+    await writeFile(claude, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+    host = await startClaudeAcpHost({ directory: stateDirectory, workspace: f.directory, claude, port: 0,
+      command: join(f.directory, 'no-adapter') });
     const boxUrl = `http://127.0.0.1:${host.port}`;
     const client = new ClaudeBoxClient(async () => ({ url: boxUrl, headers: {} }));
     f.runtime.querySandbox = async sandbox => ({ ...sandbox, status: 'ready' });
@@ -98,14 +160,20 @@ test('Claude GET and an open SSE stream recover completed notification turns fro
     const app = new Hono();
     installSessionsRoutes(app, manager, {} as AppConfig);
     const path = '/api/sessions/' + webId;
+    const tasks = await app.request(path + '/background-tasks');
+    assert.equal(tasks.status, 200);
+    assert.equal(tasks.headers.get('cache-control'), 'no-store');
+    assert.equal((await tasks.json()).tasks.find((task: { id: string }) => task.id === 'fixture-first')?.status, 'completed');
+    assert.deepEqual(await (await app.request(path + '/background-tasks/fixture-first/logs')).json(), { status: 'missing' });
     const initial = (await client.snapshot('test-sandbox', webId))!;
     assert.ok(initial.etag);
-    assert.deepEqual(initial.snapshot.turns, acpTurns);
+    assert.deepEqual(initial.snapshot.turns.filter(turn => turn.turnOrigin !== 'task_notification'), acpTurns);
+    assert.equal(initial.snapshot.turns.find(turn => turn.id === rows[7].uuid)?.taskNotification?.reporting, 'incomplete');
     const eventResponse = await app.request(path + '/events');
     assert.match(eventResponse.headers.get('content-type') ?? '', /^text\/event-stream/);
     const reader = eventResponse.body!.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '';
-    async function nextState(turnCount: number) {
+    async function nextState(turnCount: number, completed = false, report?: string) {
       for (;;) {
         const frameEnd = buffer.indexOf('\n\n');
         if (frameEnd < 0) {
@@ -118,30 +186,38 @@ test('Claude GET and an open SSE stream recover completed notification turns fro
         buffer = buffer.slice(frameEnd + 2);
         if (!frame.startsWith('data: ')) continue;
         const message = JSON.parse(frame.slice(6)) as StreamMessage;
-        if (message.type === 'state' && message.session.turns.length === turnCount) return message.session;
+        if (message.type === 'state' && message.session.turns.length === turnCount
+          && (!completed || message.session.turns.find(turn => turn.id === rows[14].uuid)?.taskNotification?.reporting === 'completed')
+          && (!report || message.session.turns.find(turn => turn.id === rows[7].uuid)?.taskNotification?.report?.includes(report))) return message.session;
       }
     }
-    const deadline = setTimeout(() => { void reader.cancel(); }, 5000);
+    const deadline = setTimeout(() => { void reader.cancel(); }, 8000);
     try {
-      assert.deepEqual((await nextState(acpTurns.length)).turns, acpTurns);
+      assert.equal((await nextState(5)).turns.find(turn => turn.id === rows[7].uuid)?.taskNotification?.reporting, 'incomplete');
+      await writeFile(reportPath, 'Report written after the notification');
+      const reportState = await nextState(5, false, 'Report written after the notification');
+      assert.equal(reportState.turns.find(turn => turn.id === rows[7].uuid)?.taskNotification?.reporting, 'incomplete');
       const appended = lines.slice(13, 16).join('\n') + '\n';
       const lastLine = lines[16] + '\n';
       const split = Math.floor(lastLine.length / 2);
       await appendFile(transcript, appended + lastLine.slice(0, split));
       const partial = (await client.snapshot('test-sandbox', webId, initial.etag))!;
       assert.ok(partial.etag && partial.etag !== initial.etag);
-      assert.equal(partial.snapshot.turns.filter(turn => turn.turnOrigin === 'task_notification').length, 1);
+      assert.equal(partial.snapshot.turns.filter(turn => turn.turnOrigin === 'task_notification').length, 3);
+      assert.equal(partial.snapshot.turns.find(turn => turn.id === rows[14].uuid)?.taskNotification?.reporting, 'incomplete');
       assert.equal(await client.snapshot('test-sandbox', webId, partial.etag), undefined);
       await appendFile(transcript, lastLine.slice(split));
       const complete = (await client.snapshot('test-sandbox', webId, partial.etag))!;
       assert.ok(complete.etag && complete.etag !== partial.etag);
       assert.equal(await client.snapshot('test-sandbox', webId, complete.etag), undefined);
       const viaGet = await (await app.request(path)).json() as Session;
-      const viaSse = await nextState(5);
+      const viaSse = await nextState(6, true);
       assert.deepEqual(viaGet.turns, complete.snapshot.turns);
       assert.deepEqual(viaSse.turns, viaGet.turns);
-      const [ordinary, firstWake, secondWake, attached, mapped] = viaGet.turns;
+      const [ordinary, firstWake, secondWake, attached, mapped, mappedNotice] = viaGet.turns;
       assert.deepEqual([ordinary, attached, mapped], acpTurns);
+      assert.equal(mappedNotice.id, rows[5].uuid);
+      assert.deepEqual(mappedNotice.items, []);
       assert.deepEqual([firstWake.id, secondWake.id], [rows[7].uuid, rows[14].uuid]);
       assert.deepEqual([firstWake.prompt, secondWake.prompt], ['后台任务通知 · fixture-first · 已完成', '后台任务通知 · fixture-second · 已完成']);
       assert.deepEqual([firstWake.items, secondWake.items].map(items =>

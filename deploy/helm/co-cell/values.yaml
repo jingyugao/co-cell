@@ -33,6 +33,7 @@ config:
   toolBrokerUrl: ""
   ossEndpoint: ""
   agentOssBucket: ""
+  agentModuleRegistries: []
   ossRegion: "us-east-1"
   codexModel: ""
   openaiBaseUrl: ""
@@ -55,6 +56,11 @@ service:
 multiApi:
   enabled: false
   replicas: 2
+
+# Opt in for newly staged Boxes using a Connector-capable Harness.
+cellboxConnector:
+  enabled: false
+  projectIds: []
 
 ingress:
   enabled: false

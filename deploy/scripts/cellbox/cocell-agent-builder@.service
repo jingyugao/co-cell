@@ -21,5 +21,7 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_NET_ADMIN CAP_SETPCAP CAP
 KillMode=control-group
 TimeoutStopSec=10
 # The installation drop-in grants ReadWritePaths only for spool, records and harness.
+# Optional Docker builds use an operator-configured Unix socket. Keep PrivateNetwork
+# enabled and keep that socket out of the API, build context, and Box mounts.
 [Install]
 WantedBy=multi-user.target

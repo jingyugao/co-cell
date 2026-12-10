@@ -1,0 +1,20 @@
+apiVersion: cocell.io/agent-module/v1
+name: example-business
+version: "1.0.0"
+requires:
+  platform: linux/amd64
+  host: cellbox-v1
+exports:
+  cli:
+    example-greet: cli/greet.sh
+  skills:
+    example-greeting: skills/example-greeting
+  hooks:
+    example-start:
+      claude-code: hooks/claude.json
+      codex: hooks/codex.json
+  plugins:
+    example-business: plugins/example-business
+  config:
+    codex: codex/config.toml
+    claude-code: claude/settings.json

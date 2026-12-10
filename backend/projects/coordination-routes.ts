@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { HttpError } from '../../util/errors.js';
 import { projectRuntimeType } from '../../util/project-sandbox.js';
 import type { Project } from '../../protocol/types.js';
+import type { CoordinatorBinding, ProjectCoordinatorState } from '../../protocol/project-coordinator.js';
 import type { SessionManager } from '../sessions/manager.js';
 import type { ProjectCoordinator } from './coordinator.js';
 
@@ -16,6 +17,10 @@ const sandboxPath = '/proxy/_cocell/project';
 const sessionId = z.string().uuid();
 const generation = z.number().int().positive();
 const caller = z.strictObject({ sessionId, generation });
+
+function binding({ coordinatorSessionId, generation, handoff }: ProjectCoordinatorState): CoordinatorBinding {
+  return { coordinatorSessionId: coordinatorSessionId ?? null, generation, ...(handoff ? { handoff } : {}) };
+}
 
 export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandboxOverview?: OverviewReader) {
   const app = new Hono<SandboxScope>();
@@ -55,10 +60,17 @@ export function projectCoordinationRoutes(coordinator: ProjectCoordinator, sandb
   } else {
     app.post(base + '/coordinator', async c => {
       const input = z.strictObject({ sessionId }).parse(await c.req.json());
-      const state = await coordinator.assign(projectId(c), input.sessionId);
+      const state = await coordinator.ensure(projectId(c), input.sessionId);
       return c.json({ coordinatorSessionId: state.coordinatorSessionId, generation: state.generation });
     });
+    app.post(base + '/coordinator/ensure', async c => {
+      const id = projectId(c);
+      const body = await c.req.text();
+      const input = z.strictObject({ sessionId: sessionId.optional() }).parse(body ? JSON.parse(body) : {});
+      return c.json(binding(await coordinator.ensure(id, input.sessionId)));
+    });
   }
+  app.get(base + '/coordinator', async c => c.json(binding(await coordinator.current(projectId(c)))));
   app.post(base + '/join', async c => {
     const input = z.strictObject({ sessionId }).parse(await c.req.json());
     checkCaller(c, input.sessionId);

@@ -49,18 +49,23 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
     const additionalUserInputs = !previousInputs ? incomingInputs : !incomingInputs ? previousInputs
       : previousInputs.every((value, index) => incomingInputs[index] === value) ? incomingInputs
         : incomingInputs.every((value, index) => previousInputs[index] === value) ? previousInputs : incomingInputs;
+    const items = turn.items.length ? turn.items : previous?.items ?? turn.items;
     const merged = previous ? { ...previous, ...turn,
       prompt: turn.prompt || previous.prompt,
-      additionalUserInputs,
-      additionalUserInputPositions: additionalUserInputs === incomingInputs
-        ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
-      items: turn.items.length ? turn.items : previous.items } : turn;
+      ...(incoming.agentKind === 'claude-code' ? mergeClaudeSteers(previous, turn, items) : {
+        additionalUserInputs,
+        additionalUserInputPositions: additionalUserInputs === incomingInputs
+          ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
+      }), items } : turn;
     turns.delete(previousKey);
     turns.delete(key(turn));
     turns.set(key(merged), merged);
     turnIds.set(merged.id, key(merged));
   }
-  const merged: Session = { ...incoming, turns: [...turns.values()].sort((left, right) => left.startedAt.localeCompare(right.startedAt)),
+  const steers = new Set(incoming.agentKind === 'claude-code'
+    ? [...turns.values()].flatMap(turn => turn.additionalUserInputPositions?.map(position => position.itemId) ?? []) : []);
+  const merged: Session = { ...incoming, turns: [...turns.values()].filter(turn => turn.nativeTurnId || !steers.has(turn.id))
+    .sort((left, right) => left.startedAt.localeCompare(right.startedAt)),
     ...(incoming.threadId === current.threadId && !incoming.contextUsage && current.contextUsage
       ? { contextUsage: current.contextUsage } : {}),
     historyRevision: incoming.historyRevision ?? current.historyRevision,
@@ -77,8 +82,42 @@ function sameTurn(a: Turn, b: Turn): boolean {
     || Boolean(b.nativeTurnId && b.nativeTurnId === a.id);
 }
 
+function coversHistoryTurn(turn: Turn, previous: Turn): boolean {
+  return sameTurn(turn, previous) || Boolean(turn.additionalUserInputPositions?.some(position => position.itemId === previous.id));
+}
+
 function isTerminal(status: Turn['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+function mergeClaudeSteers(current: Turn, incoming: Turn, items: ThreadItem[]): Pick<Turn, 'additionalUserInputs' | 'additionalUserInputPositions'> {
+  const previous = current.additionalUserInputs, next = incoming.additionalUserInputs;
+  const hasPrefix = (values: string[], prefix: string[]) => prefix.every((text, index) => values[index] === text);
+  const additionalUserInputs = previous && (!next || hasPrefix(previous, next)) ? previous : next;
+  if (!additionalUserInputs?.length || (!current.additionalUserInputPositions && !incoming.additionalUserInputPositions))
+    return { additionalUserInputs };
+
+  const indexes = new Map<string, number>();
+  items.forEach((item, index) => indexes.set(item.id, indexes.has(item.id) ? -1 : index));
+  const remap = (source: Turn, position: NonNullable<Turn['additionalUserInputPositions']>[number] | undefined) => {
+    if (!position || items === source.items) return position;
+    const boundary = position.beforeItemIndex;
+    const right = Boolean(position.itemId && boundary < source.items.length);
+    if (!right && boundary === 0) return position;
+    const anchor = source.items[right ? boundary : boundary - 1];
+    const index = anchor && indexes.get(anchor.id);
+    if (index !== undefined && index >= 0 && items[index].type === anchor.type)
+      return { ...position, beforeItemIndex: right ? index : index + 1 };
+  };
+  const previousMatches = previous && (hasPrefix(additionalUserInputs, previous) || hasPrefix(previous, additionalUserInputs));
+  const nextMatches = next && (hasPrefix(additionalUserInputs, next) || hasPrefix(next, additionalUserInputs));
+  const additionalUserInputPositions = additionalUserInputs.map((_, index) => {
+    const old = previousMatches && index < previous.length ? remap(current, current.additionalUserInputPositions?.[index]) : undefined;
+    const update = nextMatches && index < next.length ? remap(incoming, incoming.additionalUserInputPositions?.[index]) : undefined;
+    if (old?.itemId) return update?.itemId === old.itemId && items.length === incoming.items.length ? update : old;
+    return update ?? old ?? { beforeItemIndex: items.length };
+  });
+  return { additionalUserInputs, additionalUserInputPositions };
 }
 
 function extendClaudeHistoryItem(current: ThreadItem, item: ThreadItem): ThreadItem {
@@ -141,7 +180,8 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
   if (claude && turn.nativeTurnId === current.id && !current.nativeTurnId && turn.id !== current.id) {
     // The native projection can mark a turn completed while the web writer
     // still owns it. Adopt the web identity and controls once they arrive.
-    return { ...turn, items: extendClaudeHistoryItems(turn, current),
+    const items = extendClaudeHistoryItems(turn, current);
+    return { ...turn, items, ...mergeClaudeSteers(turn, current, items),
       userInputRequests: advanceClaudeHistoryAnswers(turn, current) };
   }
   if (claude && current.id === turn.id && !current.nativeTurnId && turn.nativeTurnId)
@@ -152,8 +192,16 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
     // An async reply can be delivered by a later turn after this one ends.
     const userInputRequests = advanceClaudeHistoryAnswers(current, turn);
     const items = extendClaudeHistoryItems(current, turn);
-    return items === current.items && userInputRequests === current.userInputRequests
-      ? current : { ...current, items, userInputRequests };
+    const incomingNotice = turn.taskNotification, currentNotice = current.taskNotification;
+    const taskNotification = incomingNotice && currentNotice ? {
+      ...currentNotice, ...incomingNotice,
+      reporting: currentNotice.reporting === 'completed' ? 'completed' as const : incomingNotice.reporting,
+      summary: incomingNotice.summary ?? currentNotice.summary,
+      result: incomingNotice.result ?? currentNotice.result,
+      report: incomingNotice.report ?? currentNotice.report,
+    } : incomingNotice ?? currentNotice;
+    const steers = nativeCopy ? mergeClaudeSteers(current, current, items) : mergeClaudeSteers(current, turn, items);
+    return { ...current, items, ...steers, userInputRequests, taskNotification };
   }
   if (!isTerminal(turn.status)) return live ? turn : current;
 
@@ -187,7 +235,8 @@ function reconcileHistoryPageTurns(current: Session, turns: Turn[], live = false
 function historyBoundary(turns: Turn[], cursor: Session['historyNextCursor']): number {
   if (!cursor?.startsWith('before:')) return -1;
   const id = cursor.slice(7);
-  return turns.findIndex(turn => turn.id === id || turn.nativeTurnId === id);
+  return turns.findIndex(turn => turn.id === id || turn.nativeTurnId === id
+    || turn.additionalUserInputPositions?.some(position => position.itemId === id));
 }
 
 function sameHistoryCursor(turns: Turn[], left: Session['historyNextCursor'], right: Session['historyNextCursor']): boolean {
@@ -227,7 +276,7 @@ export async function reconcileHostHistory(current: Session, incoming: Session, 
     || incoming.historyNextCursor === undefined || incoming.historyError) return mergeHostHistory(current, incoming, true);
   const firstPage = firstHistoryPage(incoming);
   const newest = current.turns.at(-1)!;
-  let connected = firstPage.some(turn => sameTurn(turn, newest));
+  let connected = firstPage.some(turn => coversHistoryTurn(turn, newest));
   // An overlapping first page only proves continuity. Older loaded turns can
   // still change under that page, including answers and late notifications.
   const refreshOlder = incoming.agentKind === 'claude-code' && incoming.historyRevision !== undefined
@@ -248,7 +297,7 @@ export async function reconcileHostHistory(current: Session, incoming: Session, 
       : boundary < 0 ? page.turns : keepHistoryRange(page.turns, boundary, pending);
     pages.push(turns);
     reachedBottom ||= boundary >= 0;
-    if (turns.some(turn => sameTurn(turn, newest))) connected = true;
+    if (turns.some(turn => coversHistoryTurn(turn, newest))) connected = true;
     pending = pending.filter(turn => !turns.some(next => sameTurn(turn, next)));
     cursor = page.nextCursor;
   }
@@ -315,7 +364,7 @@ export class HostHistoryCoordinator {
     const current = this.get();
     const merged = mergeHostHistory(current, withinLoadedHistory(anchor, incoming, current ?? anchor), true);
     const newest = anchor.turns.at(-1)!;
-    const overlaps = firstHistoryPage(incoming).some(turn => sameTurn(turn, newest));
+    const overlaps = firstHistoryPage(incoming).some(turn => coversHistoryTurn(turn, newest));
     // Only a gap needs the first page's temporary cursor. A revision refresh
     // of connected history keeps the loaded bottom available for manual reads.
     const bottom = anchor.historyNextCursor === undefined ? merged.historyNextCursor : anchor.historyNextCursor;
@@ -374,7 +423,7 @@ export class HostHistoryCoordinator {
       beforeMerge?.();
       const merged = mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, turns) }, true);
       const newest = anchor?.turns.at(-1);
-      const closesGap = !atBottom && atVisibleCursor && newest && turns.some(turn => sameTurn(turn, newest));
+      const closesGap = !atBottom && atVisibleCursor && newest && turns.some(turn => coversHistoryTurn(turn, newest));
       if (anchor && atBottom)
         this.anchor = { ...mergeHostHistory(anchor, { ...anchor, turns }), historyNextCursor: page.nextCursor };
       else if (anchor && closesGap) this.anchor = { ...merged, historyNextCursor: anchor.historyNextCursor };
@@ -388,14 +437,14 @@ export class HostHistoryCoordinator {
   close() { this.closed = true; this.active?.abort(); this.manual?.abort(); clearTimeout(this.timer); }
 }
 
-export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, hostHistory = false, onState, onError }: {
+export function useSessionStream({ selected, enabled, historyReady = true, native = false, nativeHistoryManaged = false, pagedHistory = false, onState, onError }: {
   selected: string | null;
   enabled: boolean;
   historyReady?: boolean;
   native?: boolean;
   /** The native WebSocket hook owns the quiet-boundary bootstrap history read. */
   nativeHistoryManaged?: boolean;
-  hostHistory?: boolean;
+  pagedHistory?: boolean;
   onState: () => Promise<void>;
   onError: (error: string) => void;
 }) {
@@ -421,7 +470,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   // identity; otherwise a state event can cause a disconnect/reconnect loop.
   const onStateRef = useRef(onState);
   const onErrorRef = useRef(onError);
-  const hostCoordinator = useRef<HostHistoryCoordinator | null>(null);
+  const historyCoordinator = useRef<HostHistoryCoordinator | null>(null);
   useEffect(() => { onStateRef.current = onState; }, [onState]);
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
   useEffect(() => {
@@ -439,11 +488,11 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     const historyRead = new AbortController();
     let historyKey: string | null = null;
     let workspaceKey: string | null = null;
-    const coordinator = hostHistory ? new HostHistoryCoordinator(() => sessionRef.current, setSession,
+    const coordinator = pagedHistory ? new HostHistoryCoordinator(() => sessionRef.current, setSession,
       (cursor, signal) => api<SessionTurnPage>(`/api/sessions/${encodeURIComponent(selected)}/turns?cursor=${encodeURIComponent(cursor)}`,
         { signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) }),
       error => onErrorRef.current(errorMessage(error))) : null;
-    if (coordinator) hostCoordinator.current = coordinator;
+    if (coordinator) historyCoordinator.current = coordinator;
     const source = new EventSource(`/api/sessions/${selected}/events`);
     source.onopen = () => { if (alive) setConnected(true); };
     source.onerror = () => { if (alive) setConnected(false); };
@@ -460,7 +509,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
           turnChanged = nextKey !== historyKey;
           // Reading native history updates sandbox metadata and emits state.
           // Only a turn transition should trigger another history read.
-          refreshHistory = !hostHistory && historyReadyRef.current && data.type === 'state' && nextKey !== historyKey && data.session.status !== 'running';
+          refreshHistory = !pagedHistory && historyReadyRef.current && data.type === 'state' && nextKey !== historyKey && data.session.status !== 'running';
           historyKey = nextKey;
           const nextWorkspaceKey = JSON.stringify([nextKey, data.session.title, data.session.archivedAt,
             data.session.sandbox?.id, data.session.sandbox?.status]);
@@ -469,11 +518,11 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         }
         if (turnChanged) ++revision;
         const eventRevision = revision;
-        if (hostHistory && (data.type === 'state' || data.type === 'snapshot')) {
+        if (pagedHistory && (data.type === 'state' || data.type === 'snapshot')) {
           coordinator?.accept(data.session);
         } else setSession(current => data.type === 'state' || data.type === 'snapshot'
           ? mergeSession(current, canonicalHistory.current === selected
-            ? { ...data.session, historyError: current?.historyError } : data.session, hostHistory) : applyStream(current, data));
+            ? { ...data.session, historyError: current?.historyError } : data.session, pagedHistory) : applyStream(current, data));
         if (refreshWorkspace) void onStateRef.current().catch(() => {});
         if (refreshHistory) {
           // Native history now includes the completed call and its block costs.
@@ -486,8 +535,8 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
         }
       } catch { onErrorRef.current('会话事件解析失败，请刷新页面重试。'); }
     };
-    return () => { alive = false; historyRead.abort(); coordinator?.close(); if (hostCoordinator.current === coordinator) hostCoordinator.current = null; source.close(); };
-  }, [selected, enabled, native, nativeHistoryManaged, hostHistory]);
+    return () => { alive = false; historyRead.abort(); coordinator?.close(); if (historyCoordinator.current === coordinator) historyCoordinator.current = null; source.close(); };
+  }, [selected, enabled, native, nativeHistoryManaged, pagedHistory]);
 
   // Open the conversation immediately through SSE, but defer native history
   // reads while the project's runtime is still being created or resumed.
@@ -495,18 +544,18 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     if (!enabled || !selected || !historyReady || nativeHistoryManaged) return;
     let alive = true;
     const controller = new AbortController();
-    const acceptInitial = hostHistory ? hostCoordinator.current?.beginInitialRead() : undefined;
+    const acceptInitial = pagedHistory ? historyCoordinator.current?.beginInitialRead() : undefined;
     setLoadingHistory(true);
     api<Session>(`/api/sessions/${selected}`, { signal: controller.signal })
       .then(value => { if (alive) {
         markPageLoad('historyReadyMs', selected); canonicalHistory.current = selected;
         if (acceptInitial) acceptInitial(value);
-        else setSession(current => mergeSession(current, value, hostHistory));
+        else setSession(current => mergeSession(current, value, pagedHistory));
       } })
       .catch(error => { if (alive) { pageLoadFailure('history', 'failed', selected); onErrorRef.current(errorMessage(error)); } })
       .finally(() => { if (alive) setLoadingHistory(false); });
     return () => { alive = false; controller.abort(); };
-  }, [selected, enabled, historyReady, nativeHistoryManaged, hostHistory]);
+  }, [selected, enabled, historyReady, nativeHistoryManaged, pagedHistory]);
 
   const loadOlder = async (beforeMerge?: () => void) => {
     const cursor = session?.historyNextCursor;
@@ -515,7 +564,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
-      if (hostHistory && hostCoordinator.current) return await hostCoordinator.current.loadOlder(beforeMerge);
+      if (pagedHistory && historyCoordinator.current) return await historyCoordinator.current.loadOlder(beforeMerge);
       const page = await api<SessionTurnPage>(
         `/api/sessions/${encodeURIComponent(id)}/turns?cursor=${encodeURIComponent(cursor)}`);
       if (native) page.turns = page.turns.map(turn => turn.nativeTurnId ? { ...turn, id: turn.nativeTurnId } : turn);
@@ -523,7 +572,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       beforeMerge?.();
       setSession(current => {
         if (current?.id !== id) return current;
-        return { ...mergeSession(current, { ...current, turns: page.turns }, hostHistory), historyNextCursor: page.nextCursor };
+        return { ...mergeSession(current, { ...current, turns: page.turns }, pagedHistory), historyNextCursor: page.nextCursor };
       });
       return true;
     } catch (error) { if (selectedRef.current === id) onErrorRef.current(errorMessage(error)); return false; }
@@ -533,9 +582,9 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   const updateSession = useCallback((value: Session | null | ((current: Session | null) => Session | null)) => {
     setSession(current => {
       const next = typeof value === 'function' ? value(current) : value;
-      return next && next !== current ? mergeSession(current, next, hostHistory) : next;
+      return next && next !== current ? mergeSession(current, next, pagedHistory) : next;
     });
-  }, [hostHistory]);
+  }, [pagedHistory]);
 
   return { session, setSession: updateSession, connected, loadOlder, loadingOlder, loadingHistory };
 }

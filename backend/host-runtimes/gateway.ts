@@ -2,20 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { STATUS_CODES, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
-import { clientFrame, connectorClose, connectorExecution, connectorV1 as v1, readsHostWorkspace, type HostExecutionOperation,
+import { clientFrame, connectorClose, connectorExecution, connectorV1 as v1, heartbeatFrame, readsClaudeBackground, readsHostWorkspace, type HostExecutionOperation,
   type HostRuntimeSummary } from '../../protocol/runtime-connector.js';
+import { boxConnector as boxWire, parseTunnelFrame, validClaudeRequest, type BoxRoute,
+  type ClaudeTunnelRequest, type ClaudeTunnelResult } from '../../protocol/cellbox-connector.mjs';
 import { ConnectorError, HostRuntimeStore } from './store.js';
+import { BoxTransport, boxOffline, type NativeSocket } from './box-transport.js';
 
 export function runtimeBearer(header?: string) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header ?? '')?.[1] ?? '';
 }
 type PendingRequest = { resolve(value: unknown): void; reject(error: Error): void; disconnected(): void };
-type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest> };
+type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; backgroundTasks: boolean;
+  engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest>; box?: BoxTransport };
 type Audit = (event: string, metadata: { runtimeId?: string; generation?: number; projectId?: string; code?: string; requestId?: string; action?: string }) => void;
 export interface GatewayPeer {
   dispatch(projectId: string, operation: HostExecutionOperation, signal?: AbortSignal): Promise<unknown>;
-  disconnectRevoked(id: string): Promise<void>;
+  disconnectRevoked(id: string, throughGeneration?: number): Promise<void>;
   upgrade(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>;
+  openBoxCodex(route: BoxRoute, protocols: string[], signal?: AbortSignal): Promise<NativeSocket>;
+  requestBoxClaude(route: BoxRoute, request: ClaudeTunnelRequest, signal?: AbortSignal): Promise<ClaudeTunnelResult>;
 }
 const offline = () => new ConnectorError(503, 'RUNTIME_OFFLINE', 'Host Connector 离线，请重连后刷新');
 const interrupted = (write: boolean) => write
@@ -24,6 +30,7 @@ const interrupted = (write: boolean) => write
 
 export class HostGateway {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: connectorExecution.maxBytes, perMessageDeflate: false });
+  private readonly boxWss = new WebSocketServer({ noServer: true, maxPayload: boxWire.maxFrameBytes, perMessageDeflate: false });
   private readonly current = new Map<string, Connection>();
   private readonly connections = new Set<Promise<void>>();
   private readonly origin: URL;
@@ -40,7 +47,8 @@ export class HostGateway {
     socket.on('error', onError);
     if (request.url !== v1.connect || request.headers.host?.toLowerCase() !== this.origin.host
       || (request.headers.origin !== undefined && request.headers.origin !== this.origin.origin)) { reject(403); return; }
-    if (request.headers['sec-websocket-protocol'] !== v1.subprotocol) { reject(426); return; }
+    const box = request.headers['sec-websocket-protocol'] === boxWire.subprotocol;
+    if (!box && request.headers['sec-websocket-protocol'] !== v1.subprotocol) { reject(426); return; }
     if (this.peer) {
       if (this.closing) { reject(503); return; }
       try { await this.peer.upgrade(request, socket, head); }
@@ -50,14 +58,15 @@ export class HostGateway {
     const token = runtimeBearer(request.headers.authorization);
     const deadline = setTimeout(() => socket.destroy(), 10_000);
     try {
-      await this.store.authenticate(token);
+      await this.store.authenticate(token, box);
       if (this.closing) { reject(503); return; }
       if (socket.destroyed) return;
-      this.wss.handleUpgrade(request, socket, head, ws => {
+      (box ? this.boxWss : this.wss).handleUpgrade(request, socket, head, ws => {
         socket.off('error', onError);
         const execution = request.headers[v1.executionHeader] === '1';
         const models = execution && request.headers[v1.modelsHeader] === '1';
-        const connection = this.accept(ws, token, execution, models).catch(() => { ws.terminate(); this.audit('runtime.connection_failed', {}); });
+        const backgroundTasks = execution && request.headers[v1.backgroundTasksHeader] === '1';
+        const connection = this.accept(ws, token, execution, models, backgroundTasks, box).catch(() => { ws.terminate(); this.audit('runtime.connection_failed', {}); });
         this.connections.add(connection);
         void connection.finally(() => this.connections.delete(connection));
       });
@@ -65,7 +74,7 @@ export class HostGateway {
     finally { clearTimeout(deadline); }
   }
 
-  private async accept(ws: WebSocket, token: string, execution: boolean, models: boolean) {
+  private async accept(ws: WebSocket, token: string, execution: boolean, models: boolean, backgroundTasks: boolean, box: boolean) {
     let binding: Connection | undefined;
     let pending = false;
     const deadline = setTimeout(() => ws.close(connectorClose.HEARTBEAT_TIMEOUT, 'HEARTBEAT_TIMEOUT'), v1.timeoutMs);
@@ -73,9 +82,18 @@ export class HostGateway {
     ws.on('error', () => ws.terminate());
     ws.on('message', (raw: RawData, binary: boolean) => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      if (binary || !binding || !execution && raw.toString().length > 24 * 1024) { ws.close(1008, 'INVALID_FRAME'); return; }
+      if (binary || !binding || !box && !execution && raw.toString().length > 24 * 1024) { ws.close(1008, 'INVALID_FRAME'); return; }
       let input;
-      try { input = clientFrame.parse(JSON.parse(raw.toString())); }
+      try {
+        const value = JSON.parse(raw.toString());
+        if (binding.box && value?.type !== 'heartbeat') {
+          const frame = parseTunnelFrame(value, 'fromBox');
+          if (!frame || frame.generation !== binding.generation) { ws.close(1008, 'INVALID_FRAME'); return; }
+          if (this.current.get(binding.runtimeId) === binding) binding.box.receive(frame);
+          return;
+        }
+        input = box ? heartbeatFrame.parse(value) : clientFrame.parse(value);
+      }
       catch { ws.close(1008, 'INVALID_FRAME'); return; }
       const { runtimeId, generation } = binding;
       if (input.generation !== generation) { ws.close(connectorClose.STALE_GENERATION, 'STALE_GENERATION'); return; }
@@ -86,7 +104,9 @@ export class HostGateway {
         else request?.reject(new ConnectorError(input.status, input.code, input.message));
         return;
       }
-      if (input.type !== 'heartbeat' || pending || input.engines && !execution) { ws.close(1008, 'INVALID_FRAME'); return; }
+      if (input.type !== 'heartbeat' || pending || (box ? input.workspace || input.engines : input.engines && !execution)) {
+        ws.close(1008, 'INVALID_FRAME'); return;
+      }
       const connection = binding;
       pending = true;
       void this.store.heartbeat(runtimeId, generation, input.workspace, input.engines).then(rejected => {
@@ -103,15 +123,16 @@ export class HostGateway {
       }).finally(() => { pending = false; });
     });
     try {
-      const identity = await this.store.connect(token);
-      binding = { ...identity, ws, models, pending: new Map() };
+      const identity = await this.store.connect(token, box);
+      binding = { ...identity, ws, models, backgroundTasks, pending: new Map(), ...(box && { box: new BoxTransport(ws, identity.generation) }) };
       if (ws.readyState === WebSocket.OPEN) {
         const previous = this.current.get(identity.runtimeId);
         if (previous && previous.generation >= identity.generation) ws.close(connectorClose.STALE_GENERATION, 'STALE_GENERATION');
         else {
           if (previous) this.fence(previous, connectorClose.STALE_GENERATION, 'STALE_GENERATION');
           this.current.set(identity.runtimeId, binding);
-          ws.send(JSON.stringify({ type: 'connected', protocolVersion: 1, ...identity }));
+          ws.send(JSON.stringify({ type: 'connected', ...identity, ...(box
+            ? { protocolVersion: boxWire.version, capabilities: boxWire.capabilities } : { protocolVersion: 1 }) }));
           this.audit('runtime.connected', identity);
         }
       }
@@ -120,11 +141,31 @@ export class HostGateway {
     }
     await closed;
     if (!binding) return;
+    binding.box?.close();
     for (const request of binding.pending.values()) request.disconnected();
     const { runtimeId, generation } = binding;
     if (this.current.get(runtimeId) === binding) this.current.delete(runtimeId);
     try { await this.store.disconnect(runtimeId, generation); this.audit('runtime.disconnected', { runtimeId, generation }); }
     catch { this.audit('runtime.disconnect_failed', { runtimeId, generation }); }
+  }
+
+  private async boxTransport(route: BoxRoute, signal?: AbortSignal) {
+    const { runtimeId, generation } = await this.store.boxScope(route);
+    signal?.throwIfAborted();
+    const connection = this.current.get(runtimeId);
+    if (this.closing || !connection?.box?.open || connection.generation !== generation) throw boxOffline();
+    return connection.box;
+  }
+
+  async openBoxCodex(route: BoxRoute, protocols: string[], signal?: AbortSignal) {
+    if (this.peer) return this.peer.openBoxCodex(route, protocols, signal);
+    return (await this.boxTransport(route, signal)).openCodex(protocols);
+  }
+
+  async requestBoxClaude(route: BoxRoute, request: ClaudeTunnelRequest, signal?: AbortSignal) {
+    if (!validClaudeRequest(request)) throw new ConnectorError(400, 'INVALID_REQUEST', 'Invalid Claude transport request');
+    if (this.peer) return this.peer.requestBoxClaude(route, request, signal);
+    return (await this.boxTransport(route, signal)).requestClaude(request, signal);
   }
 
   async dispatch(projectId: string, operation: HostExecutionOperation, signal?: AbortSignal): Promise<unknown> {
@@ -134,6 +175,8 @@ export class HostGateway {
     const binding = this.current.get(runtimeId);
     if (this.closing || !binding || binding.generation !== generation || binding.ws.readyState !== WebSocket.OPEN) throw offline();
     if (!binding.engines?.includes(operation.agentKind)) throw new ConnectorError(409, 'ENGINE_UNAVAILABLE', '当前 Connector 未提供此执行引擎');
+    if (readsClaudeBackground(operation.action) && !binding.backgroundTasks)
+      throw new ConnectorError(409, 'BACKGROUND_TASKS_UNSUPPORTED', '请升级 Host Connector 后查看后台任务');
     if (!binding.models && (operation.action === 'claude-defaults' || operation.action === 'codex-models'
       || 'claudeConfig' in operation && operation.claudeConfig || 'codexModel' in operation && operation.codexModel))
       throw new ConnectorError(409, 'MODELS_UNSUPPORTED', '请升级 Host Connector 后选择模型');
@@ -166,13 +209,21 @@ export class HostGateway {
   }
 
   private fence(connection: Connection, code: number, reason: string) {
+    connection.box?.close();
     for (const request of connection.pending.values()) request.disconnected();
     connection.ws.close(code, reason);
   }
 
-  disconnectRevoked(id: string) {
+  disconnectRevoked(id: string, throughGeneration = Infinity) {
     const connection = this.current.get(id);
-    if (connection) this.fence(connection, connectorClose.UNAUTHORIZED, 'UNAUTHORIZED');
+    if (connection && connection.generation <= throughGeneration) this.fence(connection, connectorClose.UNAUTHORIZED, 'UNAUTHORIZED');
+  }
+
+  async disconnectBox(id: string, throughGeneration: number) {
+    this.disconnectRevoked(id, throughGeneration);
+    // Every new route also checks the persistent generation. A missed peer
+    // notification cannot admit new channels and heartbeat fences old ones.
+    await this.peer?.disconnectRevoked(id, throughGeneration).catch(() => {});
   }
 
   async revoke(id: string) {
@@ -185,7 +236,8 @@ export class HostGateway {
   async close() {
     this.closing = true;
     for (const ws of this.wss.clients) ws.terminate();
-    await new Promise<void>(resolve => this.wss.close(() => resolve()));
+    for (const ws of this.boxWss.clients) ws.terminate();
+    await Promise.all([this.wss, this.boxWss].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
     await Promise.all(this.connections);
   }
 }

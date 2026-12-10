@@ -1,13 +1,15 @@
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import { selectHarness } from '../shared-files/harness.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SandboxExtension, SandboxLifecycleContext } from '@co-cell/sandbox';
 import type { CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import type { SecretService } from '../secrets/service.js';
 import type { ToolHomeRuntimeConfig } from '../../protocol/secret-types.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
+import type { BoxConnectorRuntime } from '../host-runtimes/box-runtime.js';
+import type { SharedCoordinator } from '../infra/storage/coordination.js';
 
 export interface SandboxRuntimeConfigOptions {
   agentRuntime?: AgentRuntime;
@@ -15,6 +17,8 @@ export interface SandboxRuntimeConfigOptions {
   credentialSlots?: Record<string, string>;
   secrets?: SecretService;
   toolBrokerUrl?: string;
+  connector?: BoxConnectorRuntime;
+  connectorCoordinator?: Pick<SharedCoordinator, 'run'>;
   logger?: RuntimeLog;
   /** CoCell's writable view of the same directory mounted read-only by the Box. */
   sharedDataRoot?: string;
@@ -48,6 +52,8 @@ export class SandboxRuntimeConfig {
     },
     post: async context => {
       if (['create', 'connect', 'restore', 'reconcile'].includes(context.action)) await this.sync(context);
+      if (context.action === 'resume' && context.sandboxId && await this.options.connector?.binding(context.sandboxId))
+        await this.sync(context);
       if (this.options.agentRuntime && context.sandboxId && context.metadata?.deferAgentInstall !== 'true'
           && (context.action === 'create' || context.action === 'restore')) {
         const id = context.sandboxId;
@@ -70,15 +76,18 @@ export class SandboxRuntimeConfig {
           await this.options.provider.activateBox(id, `cocell-activate-${id}`);
       }
       if (context.action === 'destroy' && context.sandboxId) {
+        const boxId = context.sandboxId;
         assertActive(context.signal);
-        if (this.options.sharedDataRoot) await unlink(this.sourcePath(context.sandboxId)).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
+        await this.withConnectorLock(boxId, async () => {
+          await this.options.connector?.revoke(boxId);
+          if (this.options.sharedDataRoot) {
+            const paths = [this.sourcePath(boxId), join(this.options.sharedDataRoot, 'harness', 'boxes', boxId)];
+            if (this.options.connector) paths.push(this.connectorMarker(boxId));
+            for (const path of paths) await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+          }
         });
-        if (this.options.sharedDataRoot) await unlink(join(this.options.sharedDataRoot, 'harness', 'boxes', context.sandboxId)).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
-        });
-        await this.options.agentRuntime?.forget(context.sandboxId);
-        await this.options.secrets?.repository.forgetRuntime(context.sandboxId);
+        await this.options.agentRuntime?.forget(boxId);
+        await this.options.secrets?.repository.forgetRuntime(boxId);
         assertActive(context.signal);
       }
     },
@@ -96,10 +105,8 @@ export class SandboxRuntimeConfig {
     assertActive(context.signal);
     const previous = this.pending.get(boxId) ?? Promise.resolve();
     const startedAt = new Date().toISOString(), started = performance.now();
-    const current = previous.catch(() => {}).then(() => {
-      assertActive(context.signal);
-      return this.apply(boxId, context, archive);
-    });
+    const current = previous.catch(() => {}).then(() =>
+      this.withConnectorLock(boxId, () => this.apply(boxId, context, archive)));
     this.pending.set(boxId, current);
     // Keep the serialized queue attached to current even if this caller stops
     // waiting. A later lifecycle action must not overtake an in-flight write.
@@ -112,19 +119,37 @@ export class SandboxRuntimeConfig {
     }
   }
 
+  private withConnectorLock<T>(boxId: string, action: () => Promise<T>) {
+    // Issuance and publication must stay ordered across API replicas as well
+    // as within the local queue, or an old generation could overwrite the slot source.
+    return this.options.connectorCoordinator?.run(`cellbox-connector:${boxId}`, action) ?? action();
+  }
+
   private async apply(boxId: string, context: Readonly<SandboxLifecycleContext>, archive: boolean) {
     const signal = context.signal;
     assertActive(signal);
     const box = await this.options.provider.client.getBox(boxId, signal);
     assertActive(signal);
+    const { connector, sharedDataRoot } = this.options;
+    const binding = archive ? undefined : await connector?.binding(boxId);
+    const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
+    const enableConnector = !archive && connector?.enablesNewBox(projectId) && !binding
+      && box.phase === 'staged' && ['create', 'restore'].includes(context.action);
+    let selectedRevision: string | undefined;
     if (this.options.sharedDataRoot && box.capabilities.workloadReleases
         && (context.action === 'create' || box.phase === 'staged' && ['activate', 'restore'].includes(context.action))) {
-      const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
       const revision = projectId && this.options.agentRuntime
         ? await this.options.agentRuntime.selectForBox(this.options.sharedDataRoot, boxId, projectId, box.harnessRevision)
         : await selectHarness(this.options.sharedDataRoot, boxId, box.harnessRevision, true);
+      selectedRevision = revision;
       // Ordinary creates are already running; staged restores start their selected release on activate.
       if (box.phase === 'running') await this.options.provider.client.updateWorkload(boxId, revision, signal);
+    }
+    if ((enableConnector || binding) && (!box.capabilities.protectedTools || !box.capabilities.workloadReleases || !sharedDataRoot || !this.options.secrets))
+      throw new Error('Box Connector requires a mounted Harness and protected tool credentials');
+    if (enableConnector) {
+      if (!selectedRevision) throw new Error('Box Connector requires a selected Harness');
+      await access(join(sharedDataRoot!, 'harness', 'versions', selectedRevision, 'product/cocell/cellbox-connector.mjs'));
     }
     if (!box.capabilities.protectedTools) return;
     if (box.phase !== 'running' && box.phase !== 'staged') throw new Error(`Cannot configure Cellbox in phase ${box.phase}`);
@@ -152,21 +177,27 @@ export class SandboxRuntimeConfig {
           cocell_oss_secret_key: Buffer.from(process.env.OSS_SECRET_KEY || '\n'),
         };
       } else {
-        const projectId = context.metadata?.projectId
-          ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice('project:'.length) : previous?.projectId);
-        if (!projectId) throw new Error('Project identity is required for tool credentials');
+        const credentialProjectId = projectId ?? binding?.projectId ?? previous?.projectId;
+        if (!credentialProjectId) throw new Error('Project identity is required for tool credentials');
         if (!this.options.toolBrokerUrl) throw new Error('COCELL_TOOL_BROKER_URL is required');
-        if (!previous || previous.projectId !== projectId) {
+        if (!previous || previous.projectId !== credentialProjectId) {
           assertActive(signal);
-          await this.options.secrets.registerRuntime(boxId, projectId, revision);
+          await this.options.secrets.registerRuntime(boxId, credentialProjectId, revision);
           assertActive(signal);
         }
         const catalogToken = this.options.secrets.runtimeCatalogToken(boxId);
         const config: ToolHomeRuntimeConfig = { mode: 'home', boxId, url: this.options.toolBrokerUrl, catalogToken };
+        if (enableConnector || binding) config.connector = await connector!.provision({ boxId, projectId: credentialProjectId, boxGeneration: generation });
         slots = { cocell_tool_runtime: Buffer.from(JSON.stringify(config)) };
         // Publish durable source state even when the historical delivery digest
         // matches. The guest reloads this file after execution replacement.
         if (this.options.sharedDataRoot) await this.publishRuntimeSource(boxId, slots.cocell_tool_runtime);
+        if (config.connector) {
+          await mkdir(join(sharedDataRoot!, 'runtime', 'connectors'), { recursive: true, mode: 0o755 });
+          await writeFile(this.connectorMarker(boxId), '', { flag: 'wx', mode: 0o644 }).catch(error => {
+            if (error.code !== 'EEXIST') throw error;
+          });
+        }
       }
     } else {
       slots = await this.archiveSlots(archive);
@@ -227,6 +258,12 @@ export class SandboxRuntimeConfig {
   private sourcePath(boxId: string) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(boxId)) throw new Error('Invalid Box identity');
     return join(this.options.sharedDataRoot!, 'runtime', 'tool-configs', `${boxId}.json`);
+  }
+
+  private connectorMarker(boxId: string) {
+    // Reuse the same validated identity as the private credential source.
+    this.sourcePath(boxId);
+    return join(this.options.sharedDataRoot!, 'runtime', 'connectors', boxId);
   }
 
   private async publishRuntimeSource(boxId: string, bytes: Uint8Array) {

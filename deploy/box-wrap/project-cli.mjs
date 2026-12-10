@@ -12,7 +12,7 @@ function printOverview(projects) {
     const { id, name, status, activity, runtimeType, runtime, sessionCount, sessionCounts, delivery, latestProgress } = project;
     console.log(`${compact(name)} (${id})  ${status} · ${compact(activity)}  环境 ${runtimeType}/${runtime.status}`);
     console.log(`  会话 ${sessionCount} · 运行 ${sessionCounts.running} / 空闲 ${sessionCounts.idle} / 未知 ${sessionCounts.unknown}  最近活动 ${project.lastActivityAt ?? '—'}`);
-    console.log(`  协调者 ${project.coordinatorSessionId ? `${project.coordinatorSessionId} (generation ${project.generation})` : '未绑定'}  投递 排队 ${delivery.queued} / 提交中 ${delivery.submitting} / 已接收 ${delivery.accepted} / 未知 ${delivery.unknown}`);
+    console.log(`  协调者 ${project.coordinatorSessionId ? `${project.coordinatorSessionId} (generation ${project.generation})` : '未分配'}  投递 排队 ${delivery.queued} / 提交中 ${delivery.submitting} / 已接收 ${delivery.accepted} / 未知 ${delivery.unknown}`);
     if (latestProgress) {
       const request = latestProgress.requestId ? ` · ${latestProgress.requestId}` : '';
       console.log(`  汇报 ${compact(latestProgress.summary)} · ${latestProgress.reportedAt}${request}`);
@@ -32,12 +32,12 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
       target: { type: 'string' }, document: { type: 'string' }, 'handoff-id': { type: 'string' } } });
   const usage = sandbox
     ? 'co-cell project list|overview|current|status|send|result|report|join|handoff|complete|resume [PROJECT] --session SESSION [--json]\nPROJECT defaults to the Box project. Use your own CoCell Session ID.\nsend: --message TEXT [--request-id UUID] [--message-id UUID]\nresult: --request-id UUID\nreport: --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\nhandoff: --generation N --target SESSION --document PATH\ncomplete: --generation N --handoff-id UUID\nresume: --generation N'
-    : 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
+    : 'cocell project list|overview|current|status [PROJECT] [--json]\ncocell project ensure PROJECT [--session SESSION]\ncocell project assign|join PROJECT --session SESSION\ncocell project send PROJECT --message TEXT [--request-id UUID] [--message-id UUID]\ncocell project result PROJECT --request-id UUID\ncocell project report PROJECT --session SESSION --generation N --summary TEXT --activity TEXT [--blocker TEXT] [--request-id UUID]\ncocell project handoff PROJECT --target SESSION --document PATH\ncocell project complete PROJECT --session SESSION --generation N --handoff-id UUID\ncocell project resume PROJECT\nUse --server URL or COCELL_SERVER_URL; authenticated servers require COCELL_ACCESS_TOKEN.';
   if (values.help || !action) { console.log(usage + '\noverview/current/status: --include-sessions'); return; }
-  const single = ['current', 'status', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
+  const single = ['current', 'status', 'ensure', 'assign', 'join', 'send', 'result', 'report', 'resume', 'handoff', 'complete'];
   if (!['list', 'overview', ...single].includes(action) || action === 'list' && selectors.length ||
     single.includes(action) && selectors.length > 1) throw new Error(usage);
-  if (sandbox && (values.server !== undefined || action === 'assign')) throw new Error(usage);
+  if (sandbox && (values.server !== undefined || action === 'assign' || action === 'ensure')) throw new Error(usage);
   const { request: transport, resolveDefaultProject, env = process.env } = await context(values);
   const caller = (projectId) => {
     if (sandbox ? values.session?.trim() : values.session) return values.session;
@@ -49,15 +49,18 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
   const sandboxSession = sandbox ? caller() : undefined;
   const request = (path, body) => transport(path, body, sandboxSession);
   const listProjects = () => request('/api/projects');
-  const projects = action === 'overview' && !sandbox
-    ? (selectors.length ? await listProjects().catch(() => undefined) : [])
-    : await listProjects();
+  const readsOverview = ['overview', 'current', 'status'].includes(action);
+  let projects;
+  if (sandbox || !readsOverview || !selectors.length && action !== 'overview') projects = await listProjects();
+  else projects = selectors.length ? await listProjects().catch(() => undefined) : [];
   if (sandbox) caller(projects[0]?.id);
   const select = (input) => {
     if (!projects) return input; // Explicit IDs can still be queried when the project directory is unavailable.
     const byId = projects.find(project => project.id === input);
     if (byId) return byId.id;
     const matches = projects.filter(project => project.name === input);
+    // The overview store can already see a project omitted by the directory.
+    if (!matches.length && !sandbox && readsOverview && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input)) return input;
     if (matches.length !== 1) throw new Error(matches.length ? `项目名称不唯一: ${input}` : `项目不存在: ${input}`);
     return matches[0].id;
   };
@@ -72,6 +75,8 @@ export async function projectCommand(args, context, { sandbox = false } = {}) {
     const required = (value, flag) => { if (!value?.trim()) throw new Error(`需要 ${flag}`); return value; };
     const version = () => { const number = Number(required(values.generation, '--generation')); if (!Number.isSafeInteger(number) || number < 1) throw new Error('generation 无效'); return number; };
     if (action === 'assign') output = await request(base + '/coordinator', { sessionId: caller(id) });
+    else if (action === 'ensure') output = await request(base + '/coordinator/ensure',
+      values.session === undefined ? {} : { sessionId: required(values.session, '--session') });
     else if (action === 'join') output = await request(base + '/join', { sessionId: caller(id) });
     else if (action === 'send') {
       const requestId = values['request-id'] ?? randomUUID();

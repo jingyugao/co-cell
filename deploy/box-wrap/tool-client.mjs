@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 import { encodeWorkingDirectory } from '../../util/tool-working-directory.mjs';
 
 const [name, ...input] = process.argv.slice(2);
@@ -84,7 +85,48 @@ function runDynamicTool(name, input) {
     console.error('Tool arguments exceed the Cellbox limit');
     process.exit(2);
   }
-  const result = spawnSync('/opt/cellbox/bin/cellbox-container-agent', ['tool', 'cocell_tool', ...args], { stdio: 'inherit' });
-  if (result.error) console.error(`Cellbox tool unavailable: ${result.error.message}`);
-  process.exit(result.status ?? 1);
+  let inputDirectory;
+  try {
+    // Cellbox's tool RPC transfers arguments, so materialize glab's stdin in
+    // the shared Sandbox filesystem before crossing that boundary.
+    if (name === 'glab' && input[0] === 'api') {
+      let inputIndex = -1;
+      for (let index = 1; index < input.length; index++) {
+        if (input[index] === '--') break;
+        if (input[index] === '--input' && index + 1 < input.length) inputIndex = ++index;
+        else if (input[index].startsWith('--input=')) inputIndex = index;
+      }
+      if (inputIndex >= 0 && (input[inputIndex] === '-' || input[inputIndex] === '--input=-')) {
+        inputDirectory = mkdtempSync('/tmp/cocell-glab-input-');
+        const path = join(inputDirectory, 'body');
+        const file = openSync(path, 'wx', 0o600);
+        try {
+          const buffer = Buffer.allocUnsafe(64 * 1024);
+          let size = 0, count;
+          while ((count = readSync(0, buffer, 0, buffer.length, null)) > 0) {
+            size += count;
+            if (size > 16 * 1024 * 1024) throw new Error('Glab input exceeds 16 MiB');
+            for (let offset = 0; offset < count;) offset += writeSync(file, buffer, offset, count - offset);
+          }
+        } finally { closeSync(file); }
+        const rewritten = [...input];
+        rewritten[inputIndex] = input[inputIndex] === '-' ? path : `--input=${path}`;
+        args = [name, ...encodeWorkingDirectory(rewritten, process.cwd())];
+      }
+    }
+    if (args.length > 32 || args.some(arg => Buffer.byteLength(arg) > 8192) ||
+        args.reduce((bytes, arg) => bytes + Buffer.byteLength(arg), 0) > 8192) {
+      console.error('Tool arguments exceed the Cellbox limit');
+      process.exitCode = 2;
+      return;
+    }
+    const result = spawnSync('/opt/cellbox/bin/cellbox-container-agent', ['tool', 'cocell_tool', ...args], { stdio: 'inherit' });
+    if (result.error) console.error(`Cellbox tool unavailable: ${result.error.message}`);
+    process.exitCode = result.status ?? 1;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  } finally {
+    if (inputDirectory) rmSync(inputDirectory, { recursive: true, force: true });
+  }
 }

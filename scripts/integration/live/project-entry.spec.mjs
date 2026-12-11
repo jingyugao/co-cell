@@ -229,9 +229,18 @@ test('real browser: saved workspace, foreground project wake, manual resume, and
     return { sandboxId: awake.sandbox.id, operationId: awake.sandboxOperation.id };
   });
   await env.step('Refreshing the explicit project URL wakes the same Box once', async () => {
-    await env.json(`/api/projects/${id}/sandbox/checkpoint`, { method: 'POST', timeoutMs: env.config.operationTimeout });
     const path = `/api/projects/${id}/sandbox/ensure-awake`;
     const before = wakeRequests.length;
+    // Let the running workspace finish its model discovery before checkpoint admission.
+    const projectConfig = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.ok() && url.pathname === '/api/config' && url.searchParams.get('projectId') === id;
+    }, { timeout: env.config.operationTimeout });
+    await page.reload();
+    assert.equal(await (await projectConfig).finished(), null);
+    await expect(page.getByRole('button', { name: /^配置模型，/ })).toBeEnabled();
+    const checkpointed = await env.json(`/api/projects/${id}/sandbox/checkpoint`, { method: 'POST', timeoutMs: env.config.operationTimeout });
+    assert.equal(checkpointed.sandbox.status, 'paused');
     const result = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === path,
       { timeout: env.config.operationTimeout });
     await page.reload();

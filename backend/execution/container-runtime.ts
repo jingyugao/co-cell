@@ -4,7 +4,7 @@ import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
 import type { SandboxImageIdentity, SandboxState } from '../../protocol/sandbox-types.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
-import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeModelList, nativeTurnOptions, type NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
+import { AppServerEventAdapter, Codex, CodexAppServerClient, CodexThreadProviderMismatchError, nativeModelList, nativeTurnOptions, type NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
 import { isNativeCodexModel } from '../models/native-codex.js';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, posix } from 'node:path';
@@ -368,6 +368,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     } catch (error) {
       detached = observer.signal.aborted || this.detachRequests.has(turn.id);
       if (detached) throw new TurnObserverDetached();
+      if (error instanceof CodexThreadProviderMismatchError)
+        this.logThreadProviderMismatch(session, entry?.metadata.id, error, turn.id);
       throw error;
     }
     finally {
@@ -379,6 +381,12 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       // Native completion is authoritative; activity persistence is maintenance.
       if (entry) await this.releaseEntry(entry, true);
     }
+  }
+
+  private logThreadProviderMismatch(session: Session, sandboxId: string | undefined, error: CodexThreadProviderMismatchError, turnId?: string) {
+    void this.options.logger?.write({ event: 'session.thread_provider_mismatch', sessionId: session.id, projectId: session.projectId,
+      sandboxId, turnId, sourceThreadId: error.threadId, targetThreadId: null, reason: error.code,
+      expectedProvider: error.expectedProvider, actualProvider: error.actualProvider });
   }
 
   async prepareNativeSession(session: Session, signal: AbortSignal, onSandbox: SaveSandbox) {
@@ -394,7 +402,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
         ...(model?.model ? { model: model.model } : {}), ...(model?.modelProvider ? { modelProvider: model.modelProvider } : {}),
         config: { web_search: session.settings.webSearchMode, 'features.fast_mode': true,
           'sandbox_workspace_write.network_access': true } };
-      const threadId = await this.reader.read(entry.metadata.id, async client => {
+      const threadId = session.threadId;
+      const resumed = await this.reader.read(entry.metadata.id, async client => {
         if (isNativeCodexModel(session.settings) && !(await nativeModelList(client)).some(option => option.model === effectiveModel))
           throw new HttpError(409, '当前 Sandbox 的 Codex 运行时不再提供所选模型，请重新选择');
         // Provider definitions belong in native configuration. The browser only
@@ -408,15 +417,15 @@ export class ContainerCodexRuntime implements SandboxRuntime {
         }
         // Create an initial thread on the browser's own socket, immediately
         // before its first turn. Empty paginated threads cannot be cold-resumed.
-        if (!session.threadId) return null;
-        const response = await client.request('thread/resume', { ...threadOptions, threadId: session.threadId, excludeTurns: true });
-        if (session.threadId && model?.modelProvider && response.modelProvider && response.modelProvider !== model.modelProvider) {
-          const forked = await client.request('thread/fork', { ...threadOptions, threadId: session.threadId });
-          return forked.thread.id as string;
-        }
-        return response.thread.id as string;
+        if (!threadId) return null;
+        return client.request<{ thread: { id: string }; modelProvider?: string }>('thread/resume', { ...threadOptions, threadId, excludeTurns: true });
       }, signal);
-      return { threadId, threadOptions, turnOptions: nativeTurnOptions(session.settings, effectiveModel) };
+      if (threadId && model?.modelProvider && resumed?.modelProvider && resumed.modelProvider !== model.modelProvider) {
+        const error = new CodexThreadProviderMismatchError(threadId, model.modelProvider, resumed.modelProvider);
+        this.logThreadProviderMismatch(session, entry.metadata.id, error);
+        throw error;
+      }
+      return { threadId: resumed?.thread.id ?? null, threadOptions, turnOptions: nativeTurnOptions(session.settings, effectiveModel) };
     } finally { await this.releaseEntry(entry, true); }
   }
 

@@ -164,15 +164,13 @@ test('a rejected WebSocket upgrade preserves its connection error and closes wit
  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });
 
-test('managed provider is scoped per thread and forks legacy history only when loaded provider cannot change', async t => {
+test('provider mismatch rejects before starting a turn and leaves the original thread usable', async t => {
  const { Codex } = await import('../src/index.mjs');
  const client = new CodexAppServerClient();
  const calls = [];
- let loadedProvider = 'legacy';
  t.mock.method(client, 'request', async (method, params) => {
   calls.push({ method, params });
-  if (method === 'thread/fork') { loadedProvider = params.modelProvider; return { thread: { id: 'managed-history' }, modelProvider: loadedProvider }; }
-  return { thread: { id: params.threadId ?? 'new-thread' }, modelProvider: loadedProvider };
+  return { thread: { id: params.threadId }, modelProvider: 'legacy' };
  });
  t.mock.method(client, 'turnStart', async params => {
   calls.push({ method: 'turn/start', params });
@@ -182,16 +180,23 @@ test('managed provider is scoped per thread and forks legacy history only when l
  const codex = new Codex({ appServerClient: client });
  const options = { model: 'gpt-example', modelProvider: 'session_provider', providerConfig: { 'model_providers.session_provider': { base_url: 'http://gateway/session/v1' } } };
  try {
-  const first = [];
-  for await (const event of (await codex.resumeThread('legacy-history', options).runStreamed('hello')).events) first.push(event);
-  assert.equal(first[0].thread_id, 'managed-history');
-  assert.deepEqual(calls.slice(0, 2).map(call => call.method), ['thread/resume', 'thread/fork']);
-  assert.equal(calls[1].params.threadId, 'legacy-history');
-  assert.equal(calls[1].params.config['model_providers.session_provider'].base_url, 'http://gateway/session/v1');
+  const thread = codex.resumeThread('legacy-history', options);
+  const { events } = await thread.runStreamed('should not be sent');
+  await assert.rejects(events.next(), {
+   name: 'CodexThreadProviderMismatchError', code: 'CODEX_THREAD_PROVIDER_MISMATCH',
+   threadId: 'legacy-history', expectedProvider: 'session_provider', actualProvider: 'legacy',
+   message: /"legacy-history".*"session_provider".*"legacy"/,
+  });
+  assert.deepEqual(calls.map(call => call.method), ['thread/resume']);
+  assert.equal(calls[0].params.threadId, 'legacy-history');
+  assert.equal(calls[0].params.config['model_providers.session_provider'].base_url, 'http://gateway/session/v1');
+  assert.equal(thread.id, 'legacy-history');
+  assert.equal(client.listenerCount('notification'), 0);
   calls.length = 0;
-  for await (const _ of (await codex.resumeThread('managed-history', { ...options, model: 'next-model' }).runStreamed('again')).events) {}
+  const sameProvider = codex.resumeThread(thread.id, { modelProvider: 'legacy', model: 'next-model' });
+  for await (const _ of (await sameProvider.runStreamed('again')).events) {}
   assert.deepEqual(calls.map(call => call.method), ['thread/resume', 'turn/start']);
   assert.equal(calls[1].params.model, 'next-model');
-  assert.equal(calls[1].params.threadId, 'managed-history');
+  assert.equal(calls[1].params.threadId, 'legacy-history');
  } finally { await codex.close(); await client.close(); }
 });

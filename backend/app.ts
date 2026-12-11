@@ -28,6 +28,8 @@ import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { AppConfig } from '../protocol/types.js';
 import type { ModelOption } from '../protocol/model-types.js';
+import type { NativeThreadProviderMismatchResponse } from '../protocol/native-app-server.js';
+import { CodexThreadProviderMismatchError } from '../packages/agentcore/src/index.mjs';
 import { SessionManager } from './sessions/manager.js';
 import { HttpError, providerError } from '../util/errors.js';
 import type { SandboxInventoryReader } from './sandboxes/inventory.js';
@@ -116,6 +118,9 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     return regularBodyLimit(c, next);
   });
   app.onError((error, c) => {
+    if (error instanceof CodexThreadProviderMismatchError) return c.json({ error: error.message, code: error.code,
+      threadId: error.threadId, expectedProvider: error.expectedProvider, actualProvider: error.actualProvider,
+    } satisfies NativeThreadProviderMismatchResponse, 409);
     if (error instanceof ConnectorError) return c.json({ code: error.code, error: error.message }, error.status as 400);
     const detail = providerError(error);
     if (detail) return c.json({ error: detail.message, code: detail.code, ...(detail.upstreamStatus ? { upstreamStatus: detail.upstreamStatus } : {}) }, detail.status as 400);

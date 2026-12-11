@@ -552,8 +552,8 @@ export class SessionManager {
       session = this.lookup(id);
       const prepared = await this.sandbox!.prepareNativeSession!(structuredClone(session), signal,
         value => this.updateSandbox(session.projectId, id, value));
-      session.threadId = prepared.threadId;
-      await this.save(session);
+      // An explicit migration must record the source and target IDs, reason, and timestamp.
+      if (prepared.threadId !== (session.threadId ?? null)) throw new HttpError(502, 'Codex 返回的线程 ID 与会话绑定不符');
       return { session: await this.readMetadata(id), threadId: prepared.threadId, threadOptions: prepared.threadOptions, turnOptions: prepared.turnOptions,
         websocketPath: `/api/sessions/${encodeURIComponent(id)}/app-server` };
     });

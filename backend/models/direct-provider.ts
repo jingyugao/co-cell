@@ -19,7 +19,7 @@ export class DirectModelProvider {
     const retryConfig = selected.channelId === 'legacy-default' && this.disableLegacyRetries
       ? { request_max_retries: 0, stream_max_retries: 0 } : {};
     // Loaded native threads retain their provider. Give each channel configuration
-    // an immutable identity so endpoint/key/retry changes adopt it through a history fork.
+    // an immutable identity so an endpoint, key, or retry change can be detected on resume.
     const provider = selected.agentProvider ?? 'cocell_direct_' +
       createHash('sha256').update(JSON.stringify([selected.channelId, endpoint, selected.apiKey, retryConfig])).digest('hex');
     if (selected.installedAgent) return { model: selected.model, modelProvider: provider };

@@ -25,7 +25,6 @@ export default function NativeConversationImport({ project, engines, onClose, on
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [acknowledged, setAcknowledged] = useState(false);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDivElement>(null);
   const base = `/api/projects/${encodeURIComponent(project.id)}/native-conversations`;
@@ -79,7 +78,7 @@ export default function NativeConversationImport({ project, engines, onClose, on
 
   async function importConversations() {
     const choices = Object.values(selected);
-    if (!choices.length || !acknowledged || busy) return;
+    if (!choices.length || busy) return;
     setBusy(true); setError(''); setRowErrors({});
     const operations = choices.map(choice => {
       const key = `cocell-native-import:${project.id}:${choice.agentKind}:${choice.nativeId}`;
@@ -124,7 +123,7 @@ export default function NativeConversationImport({ project, engines, onClose, on
     <div className="settings-modal native-import-modal" role="dialog" aria-modal="true" aria-labelledby="native-import-title" ref={dialog}>
       <header><h2 id="native-import-title">导入原生对话</h2><button className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><Icon name="close" /></button></header>
       <div className="settings-body">
-        <p>从 {project.workingDirectory} 选择已有对话。CoCell 将直接使用原会话 ID，网页与命令行会写入同一对话。请先停止命令行中的对话，避免同时写入。</p>
+        <p>从 {project.workingDirectory} 选择已有对话。导入后可在网页查看原对话。如果该会话仍在命令行打开，请退出后再从网页继续。</p>
         <label>执行引擎<select aria-label="导入的执行引擎" value={agentKind} disabled={busy || loading} onChange={event => setAgentKind(event.target.value as AgentKind)}>{engines.includes('codex') && <option value="codex">Codex</option>}{engines.includes('claude-code') && <option value="claude-code">Claude Code</option>}</select></label>
         {loading && !page ? <p role="status">正在读取原生对话…</p> : page?.conversations.length ?
           <ul className="native-import-list" aria-label="原生对话列表">{page.conversations.map(item => {
@@ -135,10 +134,9 @@ export default function NativeConversationImport({ project, engines, onClose, on
           })}</ul> : <p>{error ? '对话列表暂时不可用。' : '此目录没有可导入的对话。'}</p>}
         {page?.nextCursor && <button type="button" className="secondary-button" disabled={busy || loading} onClick={() => void more()}>{loading ? '加载中…' : '加载更多'}</button>}
         <p role="status">已选择 {selectedCount} / {MAX_NATIVE_IMPORT_BATCH} 条对话</p>
-        <label><input type="checkbox" checked={acknowledged} disabled={busy} onChange={event => setAcknowledged(event.target.checked)} />我已确认所选原会话不会在命令行同时写入</label>
         {error && <div className="inline-error" role="alert">{error}</div>}
       </div>
-      <footer><span className="footer-spacer" /><button className="secondary-button" disabled={busy} onClick={onClose}>取消</button><button className="primary-button" disabled={busy || !selectedCount || !acknowledged} onClick={() => void importConversations()}>{busy ? '导入中…' : `导入${selectedCount ? ` ${selectedCount} 条对话` : '对话'}`}</button></footer>
+      <footer><span className="footer-spacer" /><button className="secondary-button" disabled={busy} onClick={onClose}>取消</button><button className="primary-button" disabled={busy || !selectedCount} onClick={() => void importConversations()}>{busy ? '导入中…' : `导入${selectedCount ? ` ${selectedCount} 条对话` : '对话'}`}</button></footer>
     </div>
   </div>;
 }

@@ -59,6 +59,26 @@ const archivedAt = (value: ArchivableSession) => value.archivedAt || '';
 const dateTime = (value: string) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '—';
 const turnPrompt = (session: Session | null) => session?.turns.at(-1)?.prompt || '继续';
 
+const taskCoordinatorSuggestion = {
+  icon: 'code' as const,
+  title: '任务协调者',
+  description: '拆解和分派任务，跟踪进度，汇报结果与阻塞。',
+  text: `你是本项目的协调者，负责理解我的目标、拆解和分派任务、跟踪进度，并向我汇报结果、阻塞和需要我决定的事项。
+
+具体编码、调试和验证交给 Codex worker；你只负责协调、进度记录和交接，不要亲自完成这些执行工作。
+
+收到任务后：
+1. 先了解项目当前状态、已有会话和进行中的工作，接续现有任务，避免重复派单。
+2. 给 worker 明确任务目标、修改范围和验收标准。
+3. 跟踪执行结果，不要只转发消息；确认结果后再向我汇报。
+4. 在完成、遇到阻塞、需要我决定或达到关键里程碑时主动汇报。
+5. 如果已有项目协调者，不要擅自接任或重复安排工作。
+
+汇报时按“当前结果、正在进行、阻塞或等待、下一步”组织，保持简洁。
+
+如果我还没有给出具体任务，只询问我需要协调什么；不要检查环境、派单或开始其他工作。`,
+};
+
 async function submitIdentifiedTurn(sessionId: string, prompt: string, images: string[], agentKind: AgentKind) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({ prompt, images })));
   const fingerprint = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
@@ -860,12 +880,18 @@ export default function App() {
     finally { setBusy(false); }
   }
   const contextUsage = session?.contextUsage;
-  const baseSuggestions = sandbox ? [ { icon: 'code' as const, title: '任务协调者', text: '你是任务协调者，只负责拆解和分派任务、跟踪进度，并向我汇报结果和阻塞。把具体执行和验证交给 Codex。收到我的任务后再开始安排。' }, { icon: 'terminal' as const, title: '检查运行环境', text: '检查当前 Sandbox 环境的工作目录、已安装工具和运行时版本。' }, { icon: 'folder' as const, title: '查看工作区', text: '查看当前 Sandbox 工作目录的文件，并介绍已有项目；如果目录为空，告诉我。' } ] : [ { icon: 'code' as const, title: '了解这个项目', text: '阅读当前项目，介绍目录结构、技术栈和核心流程。' }, { icon: 'terminal' as const, title: '检查代码质量', text: '检查当前项目的代码，找出潜在 bug，说明原因并提出修复建议。' }, { icon: 'branch' as const, title: '梳理当前改动', text: '查看当前 Git 改动，总结修改内容，并检查是否有遗漏。' } ];
-
-  const suggestions = project?.requirementUrl ? [
-    { icon: 'code' as const, title: '阅读需求并产出技术方案', description: '阅读飞书需求，结合业务模块和实际代码整理技术方案。', text: requirementPrompt(project) },
-    ...baseSuggestions.slice(1),
-  ] : baseSuggestions;
+  const suggestions = [
+    ...(project?.requirementUrl
+      ? [{ icon: 'code' as const, title: '阅读需求并产出技术方案', description: '阅读飞书需求，结合业务模块和实际代码整理技术方案。', text: requirementPrompt(project) }]
+      : sandbox ? [] : [{ icon: 'code' as const, title: '了解这个项目', text: '阅读当前项目，介绍目录结构、技术栈和核心流程。' }]),
+    taskCoordinatorSuggestion,
+    ...(sandbox
+      ? [{ icon: 'folder' as const, title: '查看工作区', text: '查看当前 Sandbox 工作目录的文件，并介绍已有项目；如果目录为空，告诉我。' }]
+      : [
+        { icon: 'terminal' as const, title: '检查代码质量', text: '检查当前项目的代码，找出潜在 bug，说明原因并提出修复建议。' },
+        { icon: 'branch' as const, title: '梳理当前改动', text: '查看当前 Git 改动，总结修改内容，并检查是否有遗漏。' },
+      ]),
+  ];
 
   if (watchMode && page === 'chat' && !wslExecutionUnavailable) return <WatchView session={session} onSessionUpdate={setSession} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} projectName={project ? projectDisplayName(project) : undefined} busy={busy} readOnly={projectReadOnly} allowStopWhileReadOnly={projectDeleting} onStop={() => void stop()} onRetry={() => void watchContinue(turnPrompt(session))} onOpenPhone={() => { const url = routeUrl('chat', { sessionId: selected, projectId: selectedProject }); window.location.assign(url); }} />;
   return <div className={`app-shell${page === 'chat' ? ' chat-shell' : ''}`} ref={shell}>

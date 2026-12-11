@@ -136,3 +136,53 @@ test('CoCell CLI routes native tools and their catalog through the protected Gue
     assert.equal(invoke(['invalid/tool']).status, 2);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('CoCell CLI forwards glab API stdin through a private temporary file', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-glab-stdin-'));
+  try {
+    const agent = join(root, 'agent'), client = join(root, 'client.mjs');
+    await writeFile(agent, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const index = args.findLastIndex(arg => arg === '--input' || arg.startsWith('--input='));
+const file = args[index].startsWith('--input=') ? args[index].slice(8) : args[index + 1];
+const body = fs.readFileSync(file);
+console.log(JSON.stringify({ args, file, body: body.toString('base64'), mode: fs.statSync(file).mode & 0o777,
+  directoryMode: fs.statSync(path.dirname(file)).mode & 0o777 }));
+if (args.includes('--fail-fixture')) process.exit(7);
+`, { mode: 0o755 });
+    const source = (await readFile(new URL('../../deploy/box-wrap/tool-client.mjs', import.meta.url), 'utf8'))
+      .replace('../../util/tool-working-directory.mjs', new URL('../../util/tool-working-directory.mjs', import.meta.url).href)
+      .replace('/opt/cellbox/bin/cellbox-container-agent', agent);
+    await writeFile(client, source);
+    const body = Buffer.from([0, 255, 1, 10, 123, 34, 125]);
+    const invoke = args => spawnSync(process.execPath, [client, ...args], { cwd: root, input: body, encoding: 'utf8' });
+    for (const [flag, exitCode] of [[['--input', '-'], 0], [['--input=-', '--fail-fixture'], 7]]) {
+      const result = invoke(['glab', 'api', 'graphql', ...flag]);
+      assert.equal(result.status, exitCode, result.stderr);
+      const observed = JSON.parse(result.stdout);
+      assert.equal(observed.body, body.toString('base64'));
+      assert.equal(observed.mode, 0o600);
+      assert.equal(observed.directoryMode, 0o700);
+      assert(!observed.args.includes(body.toString('base64')));
+      await assert.rejects(stat(observed.file), { code: 'ENOENT' });
+    }
+
+    const explicit = join(root, 'explicit.json');
+    await writeFile(explicit, 'explicit body');
+    const result = invoke(['glab', 'api', 'graphql', '--input', '-', '--input', explicit]);
+    assert.equal(result.status, 0, result.stderr);
+    const observed = JSON.parse(result.stdout);
+    assert.equal(observed.file, explicit);
+    assert.equal(Buffer.from(observed.body, 'base64').toString(), 'explicit body');
+    assert.equal(await readFile(explicit, 'utf8'), 'explicit body');
+
+    const oversized = spawnSync(process.execPath, [client, 'glab', 'api', 'graphql', '--input', '-'], {
+      cwd: root, input: Buffer.alloc(16 * 1024 * 1024 + 1), encoding: 'utf8',
+    });
+    assert.equal(oversized.status, 1);
+    assert.match(oversized.stderr, /Glab input exceeds 16 MiB/);
+    assert.equal(oversized.stdout, '');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

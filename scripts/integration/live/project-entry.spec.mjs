@@ -213,9 +213,11 @@ test('real browser: saved workspace, foreground project wake, manual resume, and
     await projectList(page);
     await env.json(`/api/projects/${id}/sandbox/checkpoint`, { method: 'POST', timeoutMs: env.config.operationTimeout });
     await page.reload();
+    const row = page.getByRole('article', { name: env.name('browser'), exact: true });
+    await row.getByRole('button', { name: '更多', exact: true }).click();
     const response = page.waitForResponse(r => r.request().method() === 'POST' &&
       new URL(r.url()).pathname === `/api/projects/${id}/sandbox/ensure-awake`, { timeout: env.config.operationTimeout });
-    await page.getByRole('article', { name: env.name('browser'), exact: true }).getByRole('button', { name: '进入项目' }).click();
+    await row.getByRole('button', { name: '进入项目', exact: true }).click();
     const result = await response;
     assert.equal(result.status(), 200);
     const awake = await result.json();

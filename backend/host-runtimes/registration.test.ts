@@ -333,6 +333,11 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       terminal = { status: 'occupied', terminateExternal };
       const occupied = await (await f.request(path, 'GET', operator)).json();
       assert.deepEqual(occupied.claudeTerminal, terminal);
+      // The v1 history reply needs only nativeId. The existing Session fields
+      // already carry the native binding and its registered working directory.
+      assert.equal(occupied.threadId, ids['claude-code']);
+      assert.equal(occupied.settings.workingDirectory, workspace.path);
+      assert.equal(occupied.settings.executionMode, 'local');
       assert.equal((await f.request(path + '/claude-reattach', 'POST', operator, {})).status, 400);
       const reattached = await f.request(path + '/claude-reattach', 'POST', operator, {
         terminateExternal: occupied.claudeTerminal.terminateExternal,

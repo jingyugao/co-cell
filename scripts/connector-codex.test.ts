@@ -218,10 +218,18 @@ test('Claude history crosses the connector limit in bounded fragments without lo
 test('Claude background jobs traverse the connector without creating a writer binding', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-claude-jobs-'));
   const directory = join(root, 'connector'), fake = join(root, 'claude');
-  const job = { kind: 'background', id: 'host-job', cwd: root, state: 'working', pid: process.pid };
+  const config = join(root, 'config'), threadId = randomUUID();
+  const nativeProject = join(config, 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(nativeProject, { recursive: true });
+  await mkdir(join(directory, 'bindings'), { recursive: true });
+  await writeFile(join(nativeProject, threadId + '.jsonl'), JSON.stringify({ type: 'user', uuid: randomUUID(),
+    cwd: root, sessionId: threadId, timestamp: new Date().toISOString(), message: { content: 'Existing conversation' } }) + '\n');
+  const job = { kind: 'background', id: 'host-job', sessionId: threadId, cwd: root, state: 'working', pid: process.pid };
   await writeFile(fake, '#!/bin/sh\nif [ "$1" = agents ]; then\nprintf "%s\\n" ' + "'" + JSON.stringify([job]) + "'\n" +
     'elif [ "$1" = logs ] && [ "$2" = host-job ]; then\nprintf "Host output\\n"\nelse\nexit 1\nfi\n', { mode: 0o700 });
   const connector = Reflect.construct(ConnectorExecution, [directory, undefined, '/does-not-exist', fake]) as ConnectorExecution;
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = config;
   try {
     const workspace = { workspaceId: 'a'.repeat(64), projectId: randomUUID(), path: root };
     const session = { id: randomUUID(), projectId: workspace.projectId, agentKind: 'claude-code' } as Session;
@@ -229,18 +237,23 @@ test('Claude background jobs traverse the connector without creating a writer bi
       connector.execute(workspace, operation, signal) } as unknown as HostGateway;
     const runtime = new RegisteredHostExecution(gateway);
     const signal = new AbortController().signal;
-    assert.deepEqual(await runtime.backgroundTasks(session, signal), {
-      status: 'available', tasks: [{ id: 'host-job', status: 'running' }],
+    assert.deepEqual(await runtime.backgroundTasks(session, signal), { status: 'available', tasks: [] });
+    await connector.execute(workspace, { action: 'import', agentKind: 'claude-code', sessionId: session.id,
+      sourceNativeId: threadId, requestId: randomUUID() }, signal);
+    const boundSession = { ...session, threadId };
+    assert.deepEqual(await runtime.backgroundTasks(boundSession, signal), {
+      status: 'available', tasks: [{ id: 'host-job', sessionId: threadId, status: 'running' }],
     });
-    const page = await runtime.backgroundTasks(session, signal, { taskId: 'host-job' });
+    const page = await runtime.backgroundTasks(boundSession, signal, { taskId: 'host-job' });
     assert.ok('cursor' in page);
     assert.equal(page.text, 'Host output\n');
-    const delta = await runtime.backgroundTasks(session, signal, { taskId: 'host-job', cursor: page.cursor });
+    const delta = await runtime.backgroundTasks(boundSession, signal, { taskId: 'host-job', cursor: page.cursor });
     assert.ok('cursor' in delta);
     assert.equal(delta.text, '');
     await assert.rejects(runtime.backgroundTasks({ ...session, threadId: randomUUID() }, signal), { code: 'BINDING_CONFLICT' });
   } finally {
     await connector.close();
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, expect } from '../support/fixtures.mjs';
-import { createThroughUI, projectList } from '../ui/fixture.mjs';
+import { createThroughUI, openProjectDetails, projectList } from '../ui/fixture.mjs';
 
 function parseSseEvents(text) {
   const events = [];
@@ -30,11 +30,6 @@ function compareProjectCreation(a, b) {
   const bCreatedAt = Number.isFinite(bDate) ? bDate : Number.NEGATIVE_INFINITY;
   if (aCreatedAt !== bCreatedAt) return aCreatedAt > bCreatedAt ? -1 : 1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-async function activeProjectCardIds(page) {
-  return page.locator('section[aria-label="使用中项目列表"] > article').evaluateAll(cards => cards.map(card =>
-    card.querySelector('[aria-label^="复制项目完整 ID "]')?.getAttribute('aria-label')?.slice('复制项目完整 ID '.length)));
 }
 
 test('real browser: saved workspace, foreground project wake, manual resume, and draft retention', async ({ livePage: page, environment: env }) => {
@@ -165,8 +160,10 @@ test('real browser: saved workspace, foreground project wake, manual resume, and
     assert.equal(resumed.sandboxOperation.status, 'succeeded');
     assert.equal(resumed.sandbox.id, box); assert.equal(resumed.sandbox.status, 'ready');
     assert.equal(events.some(event => event.event === 'error'), false);
-    const timeline = page.getByRole('article', { name: env.name('browser'), exact: true })
-      .getByRole('region', { name: '恢复时间线', exact: true });
+    const readyMs = performance.now() - start;
+    const detail = await openProjectDetails(page, env.name('browser'), '备份与记录');
+    const records = detail.getByRole('tabpanel', { name: '备份与记录', exact: true });
+    const timeline = records.getByRole('region', { name: '恢复时间线', exact: true });
     await expect(timeline).toBeVisible();
     await expect(timeline.locator('summary')).toContainText('恢复完成');
     await timeline.locator('summary').click();
@@ -177,9 +174,10 @@ test('real browser: saved workspace, foreground project wake, manual resume, and
     await env.waitProject(id, { kind: 'resume', status: 'ready', operationId: resumed.sandboxOperation.id });
 
     await page.reload();
-    const refreshedCard = page.getByRole('article', { name: env.name('browser'), exact: true });
-    await expect(refreshedCard).toBeVisible();
-    await expect(refreshedCard.getByRole('region', { name: '恢复时间线' })).toHaveCount(0);
+    await detail.getByRole('tab', { name: '备份与记录', exact: true }).click();
+    await expect(records).toBeVisible();
+    await expect(timeline).toHaveCount(0);
+    await detail.getByRole('button', { name: '返回项目列表', exact: true }).click();
 
     const projectsResponse = page.waitForResponse(response => response.request().method() === 'GET'
       && new URL(response.url()).pathname === '/api/projects', { timeout: env.config.operationTimeout });
@@ -188,8 +186,15 @@ test('real browser: saved workspace, foreground project wake, manual resume, and
     const activeProjects = actualProjects.filter(project => (project.status ?? (project.archivedAt ? 'archived' : 'active')) === 'active')
       .sort(compareProjectCreation);
     assert(activeProjects.some(project => project.id === id), 'The self-owned active project must remain in the list snapshot');
-    await expect.poll(() => activeProjectCardIds(page), { timeout: env.config.operationTimeout })
-      .toEqual(activeProjects.map(project => project.id));
+    const rows = page.getByRole('region', { name: '使用中项目列表', exact: true }).getByRole('article');
+    await expect(rows).toHaveCount(activeProjects.length);
+    for (const [index, project] of activeProjects.entries()) {
+      const row = rows.nth(index);
+      const more = row.getByRole('button', { name: '更多', exact: true });
+      if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
+      await expect(row.getByRole('link', { name: '项目详情', exact: true }))
+        .toHaveAttribute('href', `/projects/${encodeURIComponent(project.id)}/manage`);
+    }
 
     const reentry = page.waitForResponse(response => response.request().method() === 'GET'
       && new URL(response.url()).pathname === `/api/projects/${id}`, { timeout: env.config.operationTimeout });
@@ -199,7 +204,7 @@ test('real browser: saved workspace, foreground project wake, manual resume, and
     await expect(send).toBeEnabled({ timeout: env.config.operationTimeout });
     assert.deepEqual(lifecycleWrites, [`/api/projects/${id}/sandbox/resume`]);
     return { projectId: id, sandboxId: box, operationId: resumed.sandboxOperation.id,
-      readyMs: performance.now() - start,
+      readyMs,
       resumeProgress: progress.map(({ stage, elapsedMs, remoteStatus, remoteStage, resumePath }) => ({ stage, elapsedMs,
         ...(remoteStatus === undefined ? {} : { remoteStatus }), ...(remoteStage === undefined ? {} : { remoteStage }),
         ...(resumePath === undefined ? {} : { resumePath }) })) };

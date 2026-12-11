@@ -73,6 +73,8 @@ jobs:
       - name: Build and deploy the real stack
         run: node scripts/integration/ci/deploy.mjs
       - name: Run real core journeys (extended nightly)
+        env:
+          COCELL_E2E_WARM_HOME_TEST: '1'
         run: |
           test_args=(--max-failures=1)
           if [[ -n "$COCELL_E2E_GREP" ]]; then test_args=(--grep="$COCELL_E2E_GREP"); fi

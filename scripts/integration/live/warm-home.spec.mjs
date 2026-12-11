@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from '../support/fixtures.mjs';
+import { cellboxGroup, cellboxResource } from '../support/kubernetes.mjs';
 
 const exec = promisify(execFile);
-const warmLabel = 'cellbox.local/warm-pool';
-const warmSpec = 'cellbox.local/warm-spec';
+const warmLabel = `${cellboxGroup}/warm-pool`;
+const warmSpec = `${cellboxGroup}/warm-spec`;
 
 async function forwardService(context, namespace, service, port) {
   const child = spawn('kubectl', ['--context', context, '-n', namespace, 'port-forward', `service/${service}`, `:${port}`, '--address=127.0.0.1'], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -52,14 +53,15 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
   assert(Boolean(templateId) !== Boolean(configuredRevisionId), 'Configure exactly one Cellbox cellbox.templateId or cellbox.revisionId selector');
   const transport = await forwardService(context, namespace, 'cellbox-api', 8090);
   env.transports.push(transport);
-  const cellboxJSON = async path => {
+  const cellboxJSON = async (path, body) => {
+    const method = body === undefined ? 'GET' : 'POST';
     const response = await fetch(`${transport.base}${path}`, {
-      headers: { 'X-Cellbox-Client-ID': values.cellbox.clientId },
+      method, headers: { 'X-Cellbox-Client-ID': values.cellbox.clientId, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.any([env.controller.signal, AbortSignal.timeout(15_000)]), redirect: 'error',
     });
-    const body = await response.text();
-    assert(response.ok, `Cellbox GET ${path} failed: HTTP ${response.status}; ${body.slice(0, 500)}`);
-    return JSON.parse(body);
+    assert(response.ok, `Cellbox ${method} ${path} failed: HTTP ${response.status}`);
+    return response.json();
   };
   let revisionId = configuredRevisionId;
   if (templateId) {
@@ -75,16 +77,24 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
   const markerPath = '/home/agent/.cocell-warm-isolation-marker';
   const cases = [];
   const inspectBox = async (project, { active = true } = {}) => {
-    const box = await readJSON(['get', 'cellboxes.cellbox.local', `cellbox-${project.sandbox.id}`]);
+    const name = `cellbox-${project.sandbox.id}`;
+    // Cellbox publishes the local lifecycle result before synchronizing the Kubernetes view.
+    await kubectl(['wait', `--for=jsonpath={.status.phase}=${active ? 'Running' : 'Suspended'}`,
+      cellboxResource, name, '--timeout=20s']);
+    const box = await readJSON(['get', cellboxResource, name]);
     assert(box.spec.persistentHome, `Box ${project.sandbox.id} must use persistent HOME`);
-    if (selection) assert.equal(box.spec.container.image, selection.image, 'Box did not use the selected image');
+    const homeUID = box.spec.mounts?.length
+      ? box.spec.mounts.find(mount => mount.mountPath === '/home/agent')?.uid
+      : box.spec.homeVolumeUID ?? box.metadata.uid;
+    assert.match(homeUID, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
+    assert.equal(box.spec.container.image, selection.image, 'Box did not use the selected image');
     assert(box.status.specHash, `Box ${project.sandbox.id} has no finalized template hash`);
-    if (!active) return { box };
+    if (!active) return { box, homeUID };
     assert(box.status.podName && box.status.podUID, `Box ${project.sandbox.id} has no active Pod identity`);
     const pod = await readJSON(['get', 'pod', box.status.podName]);
     assert.equal(pod.metadata.uid, box.status.podUID, 'Cellbox status points at a different Pod UID');
     assert.equal(pod.spec.containers.length, 1, 'The integration fixture expects one business container');
-    return { box, pod };
+    return { box, pod, homeUID };
   };
 
   const eligibleCandidates = async box => {
@@ -102,13 +112,17 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
     const now = Date.now();
     return pods.items.filter(pod => {
       const ageMs = now - Date.parse(pod.metadata.creationTimestamp);
+      const container = pod.spec.containers[0];
       return pod.metadata.labels?.[warmLabel] === 'true'
-        && pod.metadata.annotations?.[warmSpec] === box.status.specHash
+        && /^[a-f0-9]{64}$/.test(pod.metadata.annotations?.[warmSpec])
+        && container.image === box.spec.container.image
+        && JSON.stringify(container.command) === JSON.stringify(box.spec.container.command)
+        && JSON.stringify(container.args) === JSON.stringify(box.spec.container.args)
         && pod.spec.nodeSelector?.['kubernetes.io/hostname'] === box.spec.nodeName
         && pod.spec.nodeName === box.spec.nodeName
         && !pod.metadata.deletionTimestamp
         && !pod.metadata.ownerReferences?.some(ref => ref.controller)
-        && !pod.metadata.labels?.['cellbox.local/owner']
+        && !pod.metadata.labels?.[`${cellboxGroup}/owner`]
         && !(pod.spec.schedulingGates?.length)
         // Warm leases have a short lifetime. Recent, still-unowned, ungated
         // matching Pods are the Kubernetes-visible candidates for acquisition.
@@ -125,7 +139,7 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
       await delay(500, undefined, { signal: env.controller.signal });
     }
     assert(candidates.length >= minimum,
-      `Expected ${minimum} recent, ungated, unowned warm Pod candidate(s) for template ${box.status.specHash}; found ${candidates.length}`);
+      `Expected ${minimum} recent, ungated, unowned warm Pod candidate(s) for Box ${box.metadata.name}; found ${candidates.length}`);
   };
 
   const guestJSON = async (podName, code) => JSON.parse(await kubectl([
@@ -134,14 +148,29 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
     'exec', podName, '--', '/usr/bin/env', 'HOME=/home/agent', '/usr/local/bin/node', '-e', code,
   ]));
 
-  const startWorker = async (podName, marker) => {
+  const startWorker = async (project, marker) => {
     const worker = `const fs=require('node:fs'),crypto=require('node:crypto');const fd=fs.openSync(${JSON.stringify(statePath)},'a');const state={pid:process.pid,count:0,marker:${JSON.stringify(marker)},memoryToken:crypto.randomUUID()};const write=()=>{state.count++;fs.writeSync(fd,JSON.stringify(state)+'\\n');fs.fsyncSync(fd)};write();setInterval(write,150);`;
     const launcher = `const {spawn}=require('node:child_process');const c=spawn('/usr/local/bin/node',['-e',${JSON.stringify(worker)}],{detached:true,stdio:'ignore'});c.unref();process.stdout.write(JSON.stringify({pid:c.pid,uid:process.getuid(),home:process.env.HOME}));`;
     // gVisor intentionally kills runtime-exec descendants during restore.
     // Start via the same init-owned guest supervisor used by CoCell commands.
-    const request = JSON.stringify({ argv: ['/usr/local/bin/node', '-e', launcher], timeoutMs: 10_000 });
-    const executed = await guestJSON(podName,
-      `fetch('http://127.0.0.1:40000/v1/exec',{method:'POST',headers:{'Content-Type':'application/json'},body:${JSON.stringify(request)},signal:AbortSignal.timeout(15000)}).then(async r=>{if(!r.ok)throw new Error(await r.text());console.log(JSON.stringify(await r.json()))}).catch(e=>{console.error(e);process.exitCode=1});`);
+    assert(env.projects.has(project.id), 'Worker must run in a Box owned by this test');
+    const path = `/v1/boxes/${encodeURIComponent(project.sandbox.id)}`;
+    const current = await cellboxJSON(path);
+    const operation = await cellboxJSON(`${path}/execs`, {
+      argv: ['/usr/local/bin/node', '-e', launcher], timeoutMs: 10_000, expectedGeneration: current.generation,
+    });
+    const execId = operation.result?.execId;
+    assert(execId);
+    const deadline = Date.now() + 20_000;
+    let execution;
+    do {
+      execution = await cellboxJSON(`/v1/execs/${encodeURIComponent(execId)}`);
+      if (execution.state !== 'running') break;
+      await delay(150, undefined, { signal: env.controller.signal });
+    } while (Date.now() < deadline);
+    assert.equal(execution.boxId, project.sandbox.id);
+    assert.equal(execution.state, 'exited', 'The HOME worker launcher did not exit');
+    const executed = execution.result;
     assert.equal(executed.exitCode, 0, executed.stderr);
     const started = JSON.parse(executed.stdout);
     assert.equal(started.home, '/home/agent');
@@ -180,24 +209,27 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
       cases.push({ project: ready, marker: `home-${index}-${runId}` });
     }
     const inspected = await Promise.all(cases.map(({ project }) => inspectBox(project)));
-    assert.equal(inspected[0].box.status.specHash, inspected[1].box.status.specHash,
-      'Projects must have identical templates to share the warm pool');
+    assert(isDeepStrictEqual(inspected[0].box.spec.container, inspected[1].box.spec.container),
+      'Projects must have identical container configurations to share the warm pool');
+    assert.notEqual(inspected[0].homeUID, inspected[1].homeUID, 'Projects must have distinct backing HOME directories');
     return inspected.map(({ box }) => ({ boxUID: box.metadata.uid, specHash: box.status.specHash, podName: box.status.podName }));
   });
 
   await env.step('Start a checkpointed process and unique HOME marker in each Box', async () => {
-    const before = await Promise.all(cases.map(async ({ project, marker }) => {
-      const { box, pod } = await inspectBox(project);
+    const before = await Promise.all(cases.map(async testCase => {
+      const { project, marker } = testCase;
+      const { box, pod, homeUID } = await inspectBox(project);
       await guestJSON(pod.metadata.name,
         `require('node:fs').writeFileSync(${JSON.stringify(markerPath)},${JSON.stringify(marker)},{mode:0o600});console.log(JSON.stringify({uid:process.getuid(),home:process.env.HOME}));`)
         .then(result => { assert.equal(result.uid, 0); assert.equal(result.home, '/home/agent'); });
-      const pid = await startWorker(pod.metadata.name, marker);
+      const pid = await startWorker(project, marker);
       const state = await waitForWorkerState(pod.metadata.name,
         current => current.pid === pid && current.marker === marker, 'detached HOME worker to initialize');
       assert.equal(state.pid, pid);
       assert.equal(state.marker, marker);
       const evidence = { boxUID: box.metadata.uid, podName: pod.metadata.name, pid, count: state.count, marker, memoryToken: state.memoryToken };
-      cases.find(item => item.project.id === project.id).before = evidence;
+      testCase.before = evidence;
+      testCase.homeUID = homeUID;
       return evidence;
     }));
     return before;
@@ -228,15 +260,18 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
       });
       assert.equal(resumed.sandbox.id, testCase.project.sandbox.id);
       const after = await inspectBox(resumed);
+      assert.equal(after.box.status.resumePath, 'warm_pool');
+      assert.equal(after.homeUID, testCase.homeUID);
       assert(candidateIdentities.some(candidate => candidate.uid === after.pod.metadata.uid),
         `Restore used ${after.pod.metadata.name}/${after.pod.metadata.uid}; captured eligible candidates were ${candidateIdentities.map(candidate => `${candidate.name}/${candidate.uid}`).join(', ')}`);
       assert.equal(after.pod.metadata.labels?.[warmLabel], 'true', 'Restored Pod lost its warm-pool label');
+      testCase.warmFingerprint = after.pod.metadata.annotations[warmSpec];
+      if (index > 0) assert.equal(testCase.warmFingerprint, cases[0].warmFingerprint, 'The Boxes did not use the same warm pool');
       assert(after.pod.metadata.ownerReferences?.some(ref => ref.controller && ref.uid === after.box.metadata.uid),
         'Claimed warm Pod is not owned by the restored Box');
       assert(!after.pod.spec.containers[0].volumeMounts?.some(mount => mount.mountPath === '/home/agent'),
         'A newly restored warm Pod must receive HOME through the runtime adapter, not a Pod volume');
       const peerCase = cases.find(item => item.project.id !== testCase.project.id);
-      const peer = await inspectBox(peerCase.project, { active: false });
       const currentState = await workerState(after.pod.metadata.name);
       assert(currentState.ready, 'Restored process has not written a complete HOME state record');
       assert.equal(currentState.pid, testCase.before.pid, 'Checkpointed process PID changed immediately after restore');
@@ -248,7 +283,7 @@ test('persistent HOME restores from a shared warm pool with per-Box isolation', 
       assert(state.alive, 'Restored process is not alive');
       assert.equal(state.uid, 0, 'Peer HOME isolation check did not run as root');
       assert.equal(state.markerFile, testCase.marker, 'Restored Box can see another Box HOME marker');
-      const peerPath = `/var/lib/cellbox/homes/${peer.box.metadata.uid}/data/.cocell-warm-isolation-marker`;
+      const peerPath = `/var/lib/cellbox/homes/${peerCase.homeUID}/data/.cocell-warm-isolation-marker`;
       const peerAccess = await guestJSON(after.pod.metadata.name,
         `const fs=require('node:fs');let readable=false;try{fs.readFileSync(${JSON.stringify(peerPath)});readable=true}catch{}console.log(JSON.stringify({uid:process.getuid(),readable}));`);
       assert.equal(peerAccess.uid, 0, 'Peer path probe must run as container root');

@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { test } from '../support/fixtures.mjs';
 import { createConversation, runAgent } from '../support/agent.mjs';
+import { cellboxGroup, cellboxResource } from '../support/kubernetes.mjs';
 
 test('real Sandbox connects directly to its model channel and keeps conversation history', async ({ environment: env }) => {
   const context = process.env.COCELL_E2E_KUBE_CONTEXT;
@@ -21,7 +22,7 @@ test('real Sandbox connects directly to its model channel and keeps conversation
     return { threadId: result.session.threadId };
   });
   await env.step('Inspect native provider metadata without reading credentials', async () => {
-    const boxes = JSON.parse(await kube(['get', 'cellboxes', '-l', `cellbox.local/box-id=${ready.sandbox.id}`, '-o', 'json']));
+    const boxes = JSON.parse(await kube(['get', cellboxResource, '-l', `${cellboxGroup}/box-id=${ready.sandbox.id}`, '-o', 'json']));
     assert.equal(boxes.items.length, 1);
     const box = boxes.items[0];
     const pod = JSON.parse(await kube(['get', 'pod', box.status.podName, '-o', 'json']));

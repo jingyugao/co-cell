@@ -4,6 +4,8 @@ import { execFileSync, execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
+export const cellboxGroup = 'cellbox.jingyugao.github.io';
+export const cellboxResource = `cellboxes.${cellboxGroup}`;
 /** Optional transport only: use the existing service and Secret; create no Pods. */
 export async function liveTransport(env) {
   if (env.COCELL_E2E_BASE_URL || !env.COCELL_E2E_KUBE_CONTEXT) return { env: {}, close() {} };
@@ -160,10 +162,11 @@ export async function failTestSandbox(env, projectId) {
   assert.equal(project.sandbox.status, 'ready');
   const cli = ['--context', context, '-n', namespace];
   const read = async args => JSON.parse((await exec('kubectl', [...cli, ...args, '-o', 'json'], { timeout: 30_000 })).stdout);
-  const box = await read(['get', 'cellboxes.cellbox.local', `cellbox-${project.sandbox.id}`]);
+  const box = await read(['get', cellboxResource, `cellbox-${project.sandbox.id}`]);
   assert(box.spec.persistentHome, 'Fault injection requires persistent HOME');
   assert.equal(box.status.phase, 'Running');
   const pod = await read(['get', 'pod', box.status.podName]);
+  assert.equal(pod.metadata.uid, box.status.podUID);
   assert.equal(pod.metadata.uid, box.status.podUID);
   assert(pod.metadata.ownerReferences.some(ref => ref.controller && ref.uid === box.metadata.uid));
   const path = `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod.metadata.name)}`;
@@ -173,7 +176,7 @@ export async function failTestSandbox(env, projectId) {
   });
   const deadline = Date.now() + env.config.operationTimeout;
   for (;;) {
-    const current = await read(['get', 'cellboxes.cellbox.local', box.metadata.name]);
+    const current = await read(['get', cellboxResource, box.metadata.name]);
     assert.equal(current.metadata.uid, box.metadata.uid, 'Fault injection changed HOME ownership');
     if (current.status.phase === 'Failed') break;
     assert(Date.now() < deadline, 'Lost test execution did not reach the failed state');

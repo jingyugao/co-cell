@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, copyFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, copyFile, writeFile, appendFile, rm } from 'node:fs/promises';
+import { isIPv4 } from 'node:net';
 import { join } from 'node:path';
 import { prepareCiSharedRoot } from './shared-directory.mjs';
 
@@ -134,7 +135,7 @@ const webValues = { image: { repository: 'docker.io/cocell-ci/web', tag: suffix,
   cellbox: { apiUrl: `http://cellbox-api.${namespace}.svc.cluster.local:8090`, clientId: 'cocell-ci', profile: 'cocell-ci' },
   publicUrl: 'http://127.0.0.1:3001', config: { codexModel: process.env.COCELL_E2E_MODEL, openaiBaseUrl: process.env.OPENAI_BASE_URL ?? '',
     codexModelMetadata: JSON.parse(process.env.CODEX_MODEL_METADATA_JSON || '{}') },
-  persistence: { size: '1Gi' }, sharedDirectory,
+  multiApi: { enabled: true, replicas: 2 }, persistence: { size: '1Gi' }, sharedDirectory,
 };
 const checkDirectory = await mkdtemp(join(cellbox, '.cocell-config-check-'));
 try {
@@ -158,6 +159,15 @@ const webValuesFile = join(work, 'co-cell-values.json');
 await writeFile(webValuesFile, JSON.stringify(webValues), { mode: 0o600 });
 exec('helm', ['upgrade', '--install', 'co-cell', 'deploy/helm/co-cell', '--kube-context', context, '-n', namespace,
   '-f', webValuesFile, '--wait', '--timeout', '5m'], { stdio: 'inherit' });
+// The runner also hosts the cluster, so it can reach both Pod IPs directly.
+const { spec: { selector } } = JSON.parse(exec('kubectl', kube(['get', 'service', 'co-cell', '-o', 'json'])));
+const labels = Object.entries(selector).map(([key, value]) => `${key}=${value}`).join(',');
+const { items: webPods } = JSON.parse(exec('kubectl', kube(['get', 'pods', '-l', labels, '-o', 'json'])));
+const apiIPs = webPods.filter(pod => !pod.metadata.deletionTimestamp &&
+  pod.status.conditions?.some(condition => condition.type === 'Ready' && condition.status === 'True'))
+  .map(pod => pod.status.podIP);
+assert(apiIPs.length === 2 && apiIPs.every(isIPv4) && apiIPs[0] !== apiIPs[1], 'Expected two distinct ready CoCell API Pods');
+await appendFile(process.env.GITHUB_ENV, `COCELL_E2E_API_A_URL=http://${apiIPs[0]}:3001\nCOCELL_E2E_API_B_URL=http://${apiIPs[1]}:3001\n`);
 // Keep the provenance, not configuration or credentials, in the uploaded report.
 await mkdir('tmp/integration/ci', { recursive: true });
 await writeFile('tmp/integration/ci/deployment.json', JSON.stringify({ commit: exec('git', ['rev-parse', 'HEAD']).trim(),

@@ -101,6 +101,14 @@ export async function homeRebuild(env) {
     env.report.homeRebuildEvidence.sameIdRebuildUnsupported = true;
     await env.persist();
     return { ...failure, sandboxId: current.sandbox.id, volumeId: archive.volumeId, snapshotId: archive.snapshotId };
-
+  });
+  await env.step('Release the deliberately failed Box and keep its workspace volume for cleanup backup', async () => {
+    const released = await env.json(`/api/projects/${project.id}/sandbox/release`, {
+      method: 'POST', expectedStatus: 200, timeoutMs: env.config.operationTimeout,
+    });
+    assert.equal(released.sandboxOperation.kind, 'release');
+    assert.equal(released.sandboxOperation.status, 'succeeded');
+    assert.equal(released.sandbox, undefined);
+    assert.deepEqual(released.sandboxMounts, ready.sandboxMounts);
   });
 }

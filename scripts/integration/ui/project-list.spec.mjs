@@ -66,8 +66,12 @@ test('WSL can complete and archive through project actions while the Runtime sta
   ui.projects.set('registered', {
     ...ui.projects.get('other'), id: 'registered', name: 'WSL 生命周期', executionMode: 'local', runtimeType: 'wsl',
     runtimeId: 'host-1', workspaceId: 'workspace-1', workspaceBindingStatus: 'bound', sandbox: undefined,
-    hostRuntime: { id: 'host-1', name: '开发机', status: 'online' },
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online' }, hostExecution: 'connector',
   });
+  const session = ui.sessions.get('old-session');
+  session.projectId = 'registered';
+  session.turns = [{ id: 'archived-turn', prompt: '归档前的问题', images: [], status: 'completed',
+    items: [{ id: 'archived-answer', type: 'agent_message', text: '归档后仍能查看的回答' }], startedAt: session.createdAt }];
   await page.goto('/projects/registered/manage');
   const lifecycle = page.getByRole('region', { name: '项目操作' });
   const environment = page.getByRole('region', { name: '运行环境' });
@@ -79,12 +83,20 @@ test('WSL can complete and archive through project actions while the Runtime sta
   await expect(environment).toContainText('在线');
   page.once('dialog', dialog => dialog.accept());
   await button(lifecycle, '归档项目').click();
-  await expect(environment).toContainText('已解绑');
+  await expect(lifecycle).toContainText('Workspace 保持绑定和只读');
+  await expect(environment).toContainText('已绑定（只读）');
   await expect(environment).toContainText('在线');
   await expect(button(page, '进入项目')).toHaveCount(0);
   expect(ui.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`)).toEqual([
     'PATCH /api/projects/registered', 'POST /api/projects/registered/archive',
   ]);
+  await page.getByRole('tab', { name: '会话', exact: true }).click();
+  await button(page, '旧会话').click();
+  await expect(page).toHaveURL(/\/sessions\/old-session$/);
+  await expect(page.getByText('归档后仍能查看的回答')).toBeVisible();
+  await expect(ui.editor).toBeDisabled();
+  await page.reload();
+  await expect(page.getByText('归档后仍能查看的回答')).toBeVisible();
 });
 
 test('project list search and lifecycle filters work at 320px', async ({ page, ui }) => {

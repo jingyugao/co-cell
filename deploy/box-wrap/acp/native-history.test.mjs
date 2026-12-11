@@ -134,6 +134,8 @@ for (const scenario of ['late transcript', 'same text twice', 'fork', 'ambiguous
       { id: 'agent_message_chunk:msg-answer', type: 'agent_message', text: 'Final' }];
     // Legacy accepted steering had text but no persisted position or native Turn link.
     const saved = { id: webId, prompt: initial.message.content, images: [], startedAt: stamp, status: 'completed', items,
+      userInputRequests: [{ id: 'question', questions: [{ title: 'Continue?' }], status: 'answered',
+        answer: 'Yes', createdAt: stamp, beforeItemIndex: 3 }],
       additionalUserInputs: Array(twice ? 2 : 1).fill(steer.message.content) };
     // The first submission may have been injected before losing its reply.
     // The only native user record could belong to either submission.
@@ -179,9 +181,11 @@ for (const scenario of ['late transcript', 'same text twice', 'fork', 'ambiguous
     assert.deepEqual(owner.additionalUserInputs, saved.additionalUserInputs);
     assert.deepEqual(owner.items.map(item => item.id), [items[0].id, failedItem.id, `${beforeSteer.uuid}-0`, items[2].id, `${nativeOnly.uuid}-0`, items[3].id]);
     assert.deepEqual(owner.items[1], failedItem);
+    assert.equal(owner.userInputRequests[0].beforeItemIndex, 4);
     assert.deepEqual(owner.additionalUserInputPositions, [{ beforeItemIndex: 3, itemId: steer.uuid },
       ...(twice ? [{ beforeItemIndex: 4, itemId: second.uuid }] : [])]);
     const persisted = JSON.parse(await readFile(stateFile, 'utf8')).turns[0];
+    assert.equal(persisted.userInputRequests[0].beforeItemIndex, 3);
     assert.deepEqual(persisted.additionalUserInputPositions, [{ beforeItemIndex: 2, itemId: steer.uuid },
       ...(twice ? [{ beforeItemIndex: 3, itemId: second.uuid }] : [])]);
     await host.close(); host = await start();
@@ -435,7 +439,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: waitingPrompt, result: { stopReason: 'end_turn' } }) + '\\n');
     return;
   }
-  appendFileSync(${JSON.stringify(calls)}, m.method + '\\n');
+  appendFileSync(${JSON.stringify(calls)}, m.method + (m.method === 'session/set_mode' ? ':' + m.params.modeId : '') + '\\n');
   let result = {};
   if (m.method === 'session/list') result = { sessions: [
     { sessionId, cwd, title: 'Native', updatedAt: '2026-01-01T00:00:00Z' },
@@ -519,6 +523,9 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (!webQuestion) await delay(10);
     }
     assert.ok(webQuestion);
+    assert.equal(webQuestion.beforeItemIndex, 3, 'the question stays after the tool calls that triggered it');
+    assert.ok((await readFile(calls, 'utf8')).includes('session/set_mode:bypassPermissions'),
+      'WSL web workers use the same non-interactive permission mode as Sandbox workers');
     assert.equal((await request(`/sessions/${webId}/answers`, { cwd: workspace, ownerTurnId: prompt.id,
       requestId: webQuestion.id, answers: ['yes'] })).status, 200);
     for (let i = 0; i < 100 && (await read()).turns.at(-1).status === 'running'; i++) await delay(15);
@@ -716,15 +723,17 @@ createInterface({ input: process.stdin }).on('line', line => {
       const bytes = await readFile(transcript);
       const after = await read();
       const matches = after.turns.filter(value => value.prompt === prompt.prompt);
-      assert.deepEqual(matches.map(({ items, ...metadata }) => metadata),
-        [Object.fromEntries(Object.entries(earlier).filter(([field]) => field !== 'items'))]);
+      const { items: earlierItems, ...earlierMetadata } = earlier;
+      assert.deepEqual(matches.map(({ items, ...metadata }) => metadata), [{
+        ...earlierMetadata, userInputRequests: [{ ...earlier.userInputRequests[0], beforeItemIndex: 5 }],
+      }]);
       assert.deepEqual(matches[0].items, [
-        { ...earlier.items[0], text: 'Checking the workspace' },
+        { ...earlierItems[0], text: 'Checking the workspace' },
         { id: `${assistant.uuid}-1`, type: 'agent_message', text: 'Here is the native answer' },
-        { ...earlier.items[1], status: 'completed', aggregated_output: '/workspace' },
+        { ...earlierItems[1], status: 'completed', aggregated_output: '/workspace' },
         { id: 'native-read', type: 'mcp_tool_call', server: 'claude', tool: 'Read', arguments: { path: 'file' },
           status: 'completed', result: { content: [{ type: 'text', text: 'file content' }] } },
-        earlier.items[2],
+        earlierItems[2],
       ]);
       assert.deepEqual(await readFile(transcript), bytes);
     });

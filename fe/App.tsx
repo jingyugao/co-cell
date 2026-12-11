@@ -34,7 +34,7 @@ import ProjectsPage from './features/projects/ProjectsPage';
 import ProjectDetailPage from './features/projects/ProjectDetailPage';
 import ResumeTimeline from './features/projects/ResumeTimeline';
 import ProjectPicker from './features/projects/ProjectPicker';
-import { canAutoResumeProject, canEnterProject, isCellboxProject, isProjectSandboxReady, isWslExecutionUnavailable } from '../util/project-sandbox';
+import { canAutoResumeProject, canEnterProject, canReadArchivedWslProject, isCellboxProject, isProjectSandboxReady, isWslExecutionUnavailable } from '../util/project-sandbox';
 import { WslEnvironmentPanel } from './features/projects/ProjectEnvironmentPanel';
 import { projectSandboxActions } from '../util/project-sandbox-actions';
 import AgentManagement from './features/shared-files/AgentManagement';
@@ -662,7 +662,7 @@ export default function App() {
   function selectSession(id: string | null, wake = true) {
     const projectId = id ? sessions.find(item => item.id === id)?.projectId ?? selectedProject : selectedProject;
     const target = projects.find(item => item.id === projectId);
-    if (target && (target.status ?? (target.archivedAt ? 'archived' : 'active')) !== 'active' && archivedProjectAccess.current !== target.id) {
+    if (target && !canEnterProject(target) && !canReadArchivedWslProject(target) && archivedProjectAccess.current !== target.id) {
       setError('项目未处于使用中状态，请先在项目管理中恢复。');
       navigate('projects', { projectId: null, sessionId: null });
       return;
@@ -673,7 +673,7 @@ export default function App() {
   function openProject(id: string, allowArchived = false) {
     const target = projects.find(item => item.id === id);
     const status = target?.status ?? (target?.archivedAt ? 'archived' : 'active');
-    if (target && status !== 'active' && !(allowArchived && status === 'archived')) {
+    if (target && status !== 'active' && !canReadArchivedWslProject(target) && !(allowArchived && status === 'archived')) {
       setError('项目未处于使用中状态，请先在项目管理中恢复。');
       navigate('projects', { projectId: null, sessionId: null });
       return;
@@ -687,7 +687,7 @@ export default function App() {
 
   function returnToChat() {
     const target = projects.find(item => item.id === selectedProject);
-    if (target && (target.status ?? (target.archivedAt ? 'archived' : 'active')) !== 'active' && archivedProjectAccess.current !== target.id) {
+    if (target && !canEnterProject(target) && !canReadArchivedWslProject(target) && archivedProjectAccess.current !== target.id) {
       const active = projects.find(canEnterProject);
       navigate('chat', { projectId: active?.id ?? null, sessionId: null });
       return;

@@ -25,6 +25,11 @@ export function canEnterProject(project: ProjectSummary): boolean {
   return !project.removedAt && (project.status ?? (project.archivedAt ? 'archived' : 'active')) === 'active';
 }
 
+export function canReadArchivedWslProject(project: ProjectSummary): boolean {
+  return Boolean(!project.removedAt && project.workspaceId && project.workspaceBindingStatus !== 'unbound'
+    && (project.status ?? (project.archivedAt ? 'archived' : 'active')) === 'archived');
+}
+
 /** Only a confirmed pause on the bound Box can start an automatic resume. */
 export function canAutoResumeProject(project: ProjectSummary): boolean {
   const box = project.sandbox;

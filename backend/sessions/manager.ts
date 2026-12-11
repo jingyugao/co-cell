@@ -1971,7 +1971,7 @@ export class SessionManager {
     const { coordinator, ...publicProject } = project;
     const runtimeType = projectRuntimeType(project);
     const status = project.status ?? (project.archivedAt ? 'archived' : 'active');
-    const workspaceBound = !project.removedAt && (status === 'active' || status === 'completed');
+    const workspaceBound = !project.removedAt && status !== 'deleting';
     return structuredClone({ ...publicProject, ...(coordinator ? { coordinator: { ...coordinator, messages: [], reports: [], participants: [] } } : {}), runtimeType, status, archivedAt: project.archivedAt ?? null, sessionCount: [...this.sessions.values()].filter(session => session.projectId === project.id).length,
       ...(project.workspaceId ? { workspaceBindingStatus: workspaceBound ? 'bound' : 'unbound' } : {}),
       ...(runtimeType === 'wsl' ? { hostExecution: 'unavailable' } : {}),

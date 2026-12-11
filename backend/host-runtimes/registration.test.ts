@@ -744,7 +744,7 @@ async function hostCli(f: Awaited<ReturnType<typeof fixture>>) {
   return { receipts, register, up };
 }
 
-test('WSL completion preserves the binding and archival rejects only that workspace', async t => {
+test('WSL completion and archival preserve the binding while writes stay disabled', async t => {
   const f = await fixture();
   t.after(() => f.close());
   const { runtimeId, credential } = await (await f.pair(await f.code())).json();
@@ -771,14 +771,14 @@ test('WSL completion preserves the binding and archival rejects only that worksp
   assert.equal(response.status, 200);
   const archived = await response.json();
   assert.equal(archived.status, 'archived');
-  assert.equal(archived.workspaceBindingStatus, 'unbound');
+  assert.equal(archived.workspaceBindingStatus, 'bound');
   assert.equal(archived.hostRuntime.status, 'online');
   assert.equal(archived.sandboxOperation, undefined);
-  assert.deepEqual((await claims(first)).rejectedWorkspace, {
-    workspaceId: first.workspaceId, projectId: first.projectId, code: 'WORKSPACE_UNREGISTERED',
-  });
+  assert.equal((await claims(first)).rejectedWorkspace, undefined);
   assert.equal((await claims(second)).rejectedWorkspace, undefined);
-  assert.equal((await f.workspace(credential, '/first')).status, 409);
+  assert.equal((await f.workspace(credential, '/first')).status, 200);
+  await f.store.executionScope(first.projectId, false);
+  await assert.rejects(f.store.executionScope(first.projectId, true), /项目工作区当前未授权/);
   assert.equal((await f.request(projectPath, 'PATCH', operator, { status: 'active' })).status, 409);
   const again = await (await f.request(`${projectPath}/archive`, 'POST', operator)).json();
   assert.deepEqual(again.lifecycleHistory, archived.lifecycleHistory);

@@ -162,15 +162,25 @@ function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
   return index === current.items.length ? items : current.items;
 }
 
-function advanceClaudeHistoryAnswers(current: Turn, turn: Turn): Turn['userInputRequests'] {
+function remapClaudeQuestion(request: NonNullable<Turn['userInputRequests']>[number], source: ThreadItem[], items: ThreadItem[]) {
+  if (!request.beforeItemIndex || source === items) return request;
+  const anchor = source[request.beforeItemIndex - 1];
+  const index = anchor ? items.findIndex(item => item.id === anchor.id && item.type === anchor.type) : -1;
+  return index < 0 || index + 1 === request.beforeItemIndex ? request : { ...request, beforeItemIndex: index + 1 };
+}
+
+function advanceClaudeHistoryAnswers(current: Turn, turn: Turn, items: ThreadItem[]): Turn['userInputRequests'] {
   const requests = current.userInputRequests;
-  if (!requests?.length || !turn.userInputRequests?.length) return requests;
-  const answered = new Map(turn.userInputRequests.filter(request => request.status === 'answered')
+  if (!requests?.length) return requests;
+  const answered = new Map(turn.userInputRequests?.filter(request => request.status === 'answered')
     .map(request => [request.id, request]));
   const merged = requests.map(request => {
-    if (request.status === 'answered') return request;
+    const positioned = remapClaudeQuestion(request, current.items, items);
+    if (request.status === 'answered') return positioned;
     const answer = answered.get(request.id);
-    return answer ? { ...request, ...answer } : request;
+    if (!answer) return positioned;
+    return { ...positioned, ...remapClaudeQuestion(answer, turn.items, items),
+      ...(positioned.beforeItemIndex !== undefined && { beforeItemIndex: positioned.beforeItemIndex }) };
   });
   return merged.some((request, index) => request !== requests[index]) ? merged : requests;
 }
@@ -182,7 +192,7 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
     // still owns it. Adopt the web identity and controls once they arrive.
     const items = extendClaudeHistoryItems(turn, current);
     return { ...turn, items, ...mergeClaudeSteers(turn, current, items),
-      userInputRequests: advanceClaudeHistoryAnswers(turn, current) };
+      userInputRequests: advanceClaudeHistoryAnswers(turn, current, items) };
   }
   if (claude && current.id === turn.id && !current.nativeTurnId && turn.nativeTurnId)
     current = { ...current, nativeTurnId: turn.nativeTurnId };
@@ -190,8 +200,8 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
   if (isTerminal(current.status) || nativeCopy) {
     if (!claude) return current;
     // An async reply can be delivered by a later turn after this one ends.
-    const userInputRequests = advanceClaudeHistoryAnswers(current, turn);
     const items = extendClaudeHistoryItems(current, turn);
+    const userInputRequests = advanceClaudeHistoryAnswers(current, turn, items);
     const incomingNotice = turn.taskNotification, currentNotice = current.taskNotification;
     const taskNotification = incomingNotice && currentNotice ? {
       ...currentNotice, ...incomingNotice,
@@ -206,7 +216,7 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
   if (!isTerminal(turn.status)) return live ? turn : current;
 
   const requests = new Map(current.userInputRequests?.filter(request => !request.blocking || request.status !== 'pending')
-    .map(request => [request.id, request]));
+    .map(request => [request.id, claude ? remapClaudeQuestion(request, current.items, turn.items) : request]));
   for (const request of turn.userInputRequests ?? []) {
     if (request.status === 'pending') continue;
     const previous = requests.get(request.id);

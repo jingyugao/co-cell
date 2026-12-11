@@ -245,7 +245,7 @@ export default function ProjectsPage({ projects, config, loading, onRefresh, onC
       <div className="project-list-identity"><h2>{project.name}</h2><code>{project.workingDirectory}</code></div>
       <div className="project-list-meta"><strong>WSL</strong><span>{project.hostRuntime?.name}</span>
         <span>{hostConnectionLabel(project)}</span>
-        {projectLifecycleStatus(project) === 'archived' && <span>已归档 · Workspace 已解绑</span>}</div>
+        {projectLifecycleStatus(project) === 'archived' && <span>已归档 · Workspace 保留只读绑定</span>}</div>
       <div className="project-list-actions">
         {onManageProject && <a className="secondary-button" href={routeUrl('projects', { projectId: project.id, sessionId: null }, '', true)}
           onClick={event => {

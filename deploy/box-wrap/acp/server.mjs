@@ -374,7 +374,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       await locked(state.id, async () => {
         const turn = [...state.turns].reverse().find(value => value.status === 'running');
         if (!turn) throw new Error('No active turn');
-        const request = { id: randomUUID(), questions, status: 'pending', createdAt: timestamp(), blocking: true };
+        const request = { id: randomUUID(), questions, status: 'pending', createdAt: timestamp(), beforeItemIndex: turn.items.length, blocking: true };
         (turn.userInputRequests ??= []).push(request);
         worker.questions.set(request.id, { rpcId: message.id, keys: entries.map(([name]) => name) });
         try { await save(state); } catch (error) { turn.userInputRequests.pop(); worker.questions.delete(request.id); throw error; }
@@ -392,7 +392,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       await locked(state.id, async () => {
         const turn = [...state.turns].reverse().find(value => value.status === 'running');
         if (!turn || !options.length) throw new Error('No active turn');
-        const request = { id: randomUUID(), questions: [{ title: String(toolCall.title ?? toolCall.name ?? '允许此操作？').slice(0, 20000), options: options.map(option => String(option.name).slice(0, 20000)) }], status: 'pending', createdAt: timestamp(), blocking: true };
+        const request = { id: randomUUID(), questions: [{ title: String(toolCall.title ?? toolCall.name ?? '允许此操作？').slice(0, 20000), options: options.map(option => String(option.name).slice(0, 20000)) }], status: 'pending', createdAt: timestamp(), beforeItemIndex: turn.items.length, blocking: true };
         (turn.userInputRequests ??= []).push(request);
         worker.questions.set(request.id, { rpcId: message.id, options: options.map(option => ({ name: option.name, optionId: option.optionId })) });
         try { await save(state); } catch (error) { turn.userInputRequests.pop(); worker.questions.delete(request.id); throw error; }
@@ -464,7 +464,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           try { await save(state); } catch (error) { state.threadId = null; throw error; }
         });
       }
-      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: local ? 'default' : 'bypassPermissions' });
+      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: 'bypassPermissions' });
       await configureWorker(worker, model, effort);
       worker.initialized = true;
       return worker;
@@ -844,7 +844,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       return locked(id, async () => {
         const state = sessions.get(id), turn = [...state.turns].reverse().find(value => value.status === 'running');
         if (!turn) throw failure(409, '当前没有运行中的任务');
-        const request = { id: randomUUID(), questions, status: 'pending', createdAt: timestamp() };
+        const request = { id: randomUUID(), questions, status: 'pending', createdAt: timestamp(), beforeItemIndex: turn.items.length };
         (turn.userInputRequests ??= []).push(request);
         try { await save(state); } catch (error) { turn.userInputRequests.pop(); throw error; }
         return { id: request.id };

@@ -3,7 +3,7 @@ import type { KeyboardEvent } from 'react';
 import type { ProjectSummary, SessionSummary } from '../../../protocol/types';
 import type { ProjectArchiveRequest } from '../../../protocol/project-lifecycle';
 import { projectDisplayName } from '../../../util/project-types';
-import { canEnterProject, isCellboxProject, projectRuntimeType } from '../../../util/project-sandbox';
+import { canEnterProject, canReadArchivedWslProject, isCellboxProject, projectRuntimeType } from '../../../util/project-sandbox';
 import { ApiError, errorMessage } from '../../lib/api';
 import { ResumeRequestError } from '../../lib/project-resume';
 import ArchiveViewer from '../archives/ArchiveViewer';
@@ -171,7 +171,7 @@ function ProjectDetail(props: Props) {
       </div>}
       {sessions.length > 0 ? <ul className="project-detail-list">
         {sessions.map(session => <li key={session.id}>
-          {environment.active ? <button type="button" className="archive-version-link" disabled={environment.projectUnconfirmed && !session.archivedAt}
+          {environment.active || canReadArchivedWslProject(project) ? <button type="button" className="archive-version-link" disabled={environment.projectUnconfirmed && !session.archivedAt}
             onClick={() => onOpenSession(session.id)}>{session.title}</button>
             : <strong>{session.title}</strong>}
           <span>{session.archivedAt ? '已归档' : '使用中'}</span>

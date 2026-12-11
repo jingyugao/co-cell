@@ -1,10 +1,10 @@
 import type { ProjectSummary, SessionSummary } from '../../protocol/types';
-import { canEnterProject } from '../../util/project-sandbox';
+import { canEnterProject, canReadArchivedWslProject } from '../../util/project-sandbox';
 
 export type Page = 'chat' | 'sandboxes' | 'projects' | 'defects' | 'skills' | 'files' | 'favorites' | 'connections' | 'api-resources' | 'images' | 'harness' | 'memory' | 'knowledge' | 'reports';
 export type Selection = { sessionId: string | null; projectId: string | null };
 type Route = Selection & { page: Page; hashSearch?: string; projectManage?: true; explicit: boolean; invalid: boolean };
-const isActiveProject = (project: ProjectSummary) => (project.status ?? (project.archivedAt ? 'archived' : 'active')) === 'active';
+const canOpenProject = (project: ProjectSummary) => canEnterProject(project) || canReadArchivedWslProject(project);
 const pages: Page[] = ['sandboxes', 'projects', 'defects', 'skills', 'files', 'favorites', 'connections', 'api-resources', 'images', 'harness', 'memory', 'knowledge', 'reports'];
 
 export function readRoute(location: Pick<Location, 'hash' | 'pathname'> = window.location): Route {
@@ -42,7 +42,7 @@ export function resolveSelection(route: ReturnType<typeof readRoute>, sessions: 
     if (!session || !project) {
       return { sessionId: null, projectId: null, error: '链接中的会话不存在或已删除，请从项目列表选择会话。' };
     }
-    if (!isActiveProject(project)) {
+    if (!canOpenProject(project)) {
       return { sessionId: null, projectId: null, error: '项目已归档或未处于使用中状态，请先在项目管理中恢复。' };
     }
     return { sessionId: session.id, projectId: session.projectId! };
@@ -50,7 +50,7 @@ export function resolveSelection(route: ReturnType<typeof readRoute>, sessions: 
   if (route.projectId) {
     const project = projects.find(item => item.id === route.projectId);
     if (!project) return { sessionId: null, projectId: null, error: '链接中的项目不存在或已删除，请从项目列表选择项目。' };
-    return !isActiveProject(project)
+    return !canOpenProject(project)
       ? { sessionId: null, projectId: null, error: '项目已归档或未处于使用中状态，请先在项目管理中恢复。' }
       : { sessionId: null, projectId: route.projectId };
   }

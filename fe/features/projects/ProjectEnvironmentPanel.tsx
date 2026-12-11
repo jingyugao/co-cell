@@ -56,6 +56,8 @@ type EnvironmentProps = {
 };
 
 export function WslEnvironmentPanel({ project }: { project: ProjectSummary }) {
+  const binding = project.workspaceBindingStatus === 'unbound' ? '已解绑'
+    : projectLifecycleStatus(project) === 'active' ? '已绑定' : '已绑定（只读）';
   return <section className="project-detail-card" aria-label="运行环境">
     <h2>运行环境</h2>
     <dl className="project-detail-fields">
@@ -63,8 +65,7 @@ export function WslEnvironmentPanel({ project }: { project: ProjectSummary }) {
       {project.workspaceId && <>
         {project.hostRuntime?.name && <div><dt>Connector</dt><dd>{project.hostRuntime.name}</dd></div>}
         <div><dt>Connector 连接状态</dt><dd>{hostConnectionLabel(project)}</dd></div>
-        <div><dt>Workspace 授权</dt><dd>{(project.workspaceBindingStatus ??
-          (projectLifecycleStatus(project) === 'archived' ? 'unbound' : 'bound')) === 'unbound' ? '已解绑' : '已绑定'}</dd></div>
+        <div><dt>Workspace 授权</dt><dd>{binding}</dd></div>
       </>}
       <div><dt>工作目录</dt><dd><code>{project.workingDirectory}</code></dd></div>
     </dl>

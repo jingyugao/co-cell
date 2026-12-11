@@ -164,7 +164,7 @@ export class HostRuntimeStore {
       const workspaceId = workspaceIdFor(runtimeId, path);
       const [existing] = await db.query<RowDataPacket[]>('SELECT id,status,removed_at FROM projects WHERE workspace_id=? FOR UPDATE', [workspaceId]);
       if (existing[0]?.removed_at) throw new HttpError(409, '工作区项目已删除');
-      if (existing[0]?.status === 'archived' || existing[0]?.status === 'deleting') throw new HttpError(409, '工作区授权已解除');
+      if (existing[0]?.status === 'deleting') throw new HttpError(409, '工作区正在删除');
       if (existing[0]) return { runtimeId, workspaceId, projectId: existing[0].id, path };
       const projectId = randomUUID(), at = new Date(this.now()).toISOString();
       const values = projectValues({ id: projectId, workspaceId, runtimeId, name: name ?? (format.basename(path) || path).slice(0, 100),
@@ -197,7 +197,7 @@ export class HostRuntimeStore {
         const { workspaceId, projectId, path } = workspace;
         if (workspaceId !== workspaceIdFor(id, path)) throw new ConnectorError(403, 'WORKSPACE_DENIED', '目录未获授权');
         const [grants] = await db.query<RowDataPacket[]>(`SELECT id,working_directory FROM projects
-          WHERE runtime_id=? AND workspace_id=? AND removed_at IS NULL AND status IN ('active','completed') FOR UPDATE`, [id, workspaceId]);
+          WHERE runtime_id=? AND workspace_id=? AND removed_at IS NULL AND status IN ('active','completed','archived') FOR UPDATE`, [id, workspaceId]);
         const grant = grants[0];
         if (grant && grant.working_directory !== path) throw new ConnectorError(403, 'WORKSPACE_DENIED', '目录未获授权');
         if (!grant || (projectId !== undefined && grant.id !== projectId)) rejectedWorkspace = { workspaceId, projectId };
@@ -215,7 +215,7 @@ export class HostRuntimeStore {
       r.generation,r.connected,r.last_seen_at,r.revoked_at
       FROM projects p JOIN host_runtimes r ON r.id=p.runtime_id WHERE p.id=? AND p.removed_at IS NULL`, [projectId]);
     const row = rows[0];
-    if (!row?.workspace_id || !['active', 'completed'].includes(row.status) || (write && row.status !== 'active'))
+    if (!row?.workspace_id || !['active', 'completed', 'archived'].includes(row.status) || (write && row.status !== 'active'))
       throw new ConnectorError(403, 'WORKSPACE_DENIED', '项目工作区当前未授权');
     if (row.revoked_at !== null) throw unauthorized();
     if (!row.connected || row.last_seen_at === null || this.now() - Number(row.last_seen_at) >= connectorV1.timeoutMs)
@@ -245,7 +245,7 @@ export class HostRuntimeStore {
           WHERE id=? AND removed_at IS NULL FOR UPDATE`, [session.projectId]);
         const project = projects[0];
         if (!project?.workspace_id || project.working_directory !== session.settings.workingDirectory
-          || !['active', 'completed'].includes(project.status) || importRequestId && project.status !== 'active')
+          || !['active', 'completed', 'archived'].includes(project.status) || importRequestId && project.status !== 'active')
           throw new ConnectorError(403, 'WORKSPACE_DENIED', '项目工作区当前未授权');
         const [bindings] = await db.query<RowDataPacket[]>('SELECT native_id,import_request_id,agent_kind FROM host_conversation_bindings WHERE session_id=? FOR UPDATE', [session.id]);
         if (bindings[0]) {

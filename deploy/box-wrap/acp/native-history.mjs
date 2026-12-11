@@ -650,7 +650,13 @@ function mergeLinkedItems(turn, nativeParts, sources) {
   const slot = previous < 0 ? web.length : previous + 1;
   insertions[slot] = insertions[slot].concat(pending);
   const items = insertions.flatMap((items, index) => index < merged.length ? [...items, merged[index]] : items);
-  if (!turn.additionalUserInputPositions?.length) return { items };
+  const userInputRequests = turn.userInputRequests?.map(request => {
+    if (!request.beforeItemIndex) return request;
+    const anchor = merged[request.beforeItemIndex - 1];
+    const beforeItemIndex = items.indexOf(anchor) + 1;
+    return beforeItemIndex ? { ...request, beforeItemIndex } : request;
+  });
+  if (!turn.additionalUserInputPositions?.length) return { items, userInputRequests };
   const itemIndexes = new Map(items.map((item, index) => [item, index]));
   const firstAfter = new Map();
   let next;
@@ -670,7 +676,7 @@ function mergeLinkedItems(turn, nativeParts, sources) {
     return { ...position, beforeItemIndex: successor ?? (itemId && index < web.length
       ? itemIndexes.get(merged[index]) : index ? itemIndexes.get(merged[index - 1]) + 1 : 0) };
   });
-  return { items, additionalUserInputPositions };
+  return { items, userInputRequests, additionalUserInputPositions };
 }
 
 /** Preserve ACP turns and their control state, while inserting native terminal turns. */

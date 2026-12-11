@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -16,6 +18,39 @@ import agent_build_worker as worker
 
 @unittest.skipUnless(worker.in_initial_root_namespace(), 'requires the initial root user namespace')
 class LinuxPublisherTest(unittest.TestCase):
+    def test_disposable_ci_directory_accepts_a_protected_release(self):
+        repo = Path(__file__).resolve().parents[3]
+        with tempfile.TemporaryDirectory(dir='/var/lib', prefix='cocell-test-') as directory:
+            root = Path(directory)
+            shared = root / 'cocell-ci-shared-48694268144'
+            subprocess.run(['node', '--input-type=module', '-e',
+                            "import { prepareCiSharedRoot } from './scripts/integration/ci/shared-directory.mjs';"
+                            "prepareCiSharedRoot(process.argv[1]);", str(shared)], cwd=repo, check=True)
+            tree = root / 'release'
+            for name in ('launch', 'protected/setup'):
+                worker.release.script(tree / name, 'exit 0')
+            bundle = root / 'harness.tar.gz'
+            worker.release.pack_tree(tree, bundle)
+            digest = worker.release.file_hash(bundle).hexdigest()
+            command = [sys.executable, str(repo / 'deploy/scripts/cellbox/harness_release.py'), 'publish', str(bundle),
+                       '--sha256', digest, '--shared-root', str(shared)]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            harness = shared / 'harness'
+            self.assertEqual((harness / 'current').read_text(), digest + '\n')
+            for path in (shared, harness, harness / 'versions', harness / 'versions' / digest):
+                info = path.stat()
+                self.assertEqual(info.st_uid, 0, path)
+                self.assertEqual(info.st_mode & 0o022, 0, path)
+            for name in ('agents', 'docs', 'skills', 'tools', 'runtime', 'runtime/debug-homes', 'harness/boxes', 'AGENTS.md'):
+                info = (shared / name).stat()
+                self.assertEqual((info.st_uid, info.st_gid), (1000, 1000), name)
+                self.assertTrue(stat.S_IMODE(info.st_mode) & stat.S_IWUSR, name)
+            os.chown(shared, 1000, 1000)
+            rejected = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(f'Untrusted Harness publication path: {shared}', rejected.stderr)
+
     def test_installer_identity_and_timeout_kill_the_namespace(self):
         with tempfile.TemporaryDirectory(dir='/var/lib', prefix='cocell-test-') as directory:
             root = Path(directory)

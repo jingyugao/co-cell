@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, copyFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { prepareCiSharedRoot } from './shared-directory.mjs';
 
 assert(process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux', 'Only deploy on a disposable GitHub Linux runner');
 assert(process.env.CODEX_API_KEY && process.env.COCELL_E2E_MODEL, 'Configure the integration model and API key');
@@ -22,8 +23,7 @@ await mkdir(work, { recursive: true, mode: 0o700 });
 const sharedDirectory = { enabled: true, hostPath: `/var/lib/cocell-ci-shared-${process.env.GITHUB_RUN_ID}`, nodeName };
 const mountsFile = join(work, 'mounts.json');
 await writeFile(mountsFile, JSON.stringify({ sharedDirectory }));
-exec('sudo', ['install', '-d', '-m', '755', '-o', '1000', '-g', '1000', sharedDirectory.hostPath, join(sharedDirectory.hostPath, 'runtime')]);
-exec('sudo', ['install', '-d', '-m', '700', '-o', '1000', '-g', '1000', join(sharedDirectory.hostPath, 'runtime/debug-homes')]);
+prepareCiSharedRoot(sharedDirectory.hostPath);
 const harness = 'deploy/scripts/cellbox/harness_release.py';
 const bundle = join(work, 'cocell-harness.tar.gz');
 exec('uv', ['run', '--no-project', 'python', harness, 'prepare'], { stdio: 'inherit' });

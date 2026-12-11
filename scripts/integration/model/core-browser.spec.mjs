@@ -44,7 +44,7 @@ test('core: real browser creates a project, sends commands and reloads an active
   const ready = await env.waitProject(projectId, { kind: 'create', status: 'ready' });
   const editor = page.getByRole('textbox', { name: '任务描述', exact: true });
   const send = page.getByRole('button', { name: '发送任务', exact: true });
-  const appConfig = await env.json('/api/config');
+  const appConfig = await env.json(`/api/config?projectId=${encodeURIComponent(projectId)}`);
   const native = appConfig.capabilities.nativeWebSocket === true;
   const waitNativeCommandStart = (sessionId, turnId) => {
     const find = () => nativeCommandStarts.find(event => event.sessionId === sessionId
@@ -80,7 +80,11 @@ test('core: real browser creates a project, sends commands and reloads an active
   assert(selectedModel, candidates.length
     ? `Model ${env.config.model} is ambiguous across channels; configure it as the default model or provide a unique option`
     : `Model ${env.config.model} is not available in API model options`);
-  await page.getByRole('combobox', { name: '切换模型', exact: true }).selectOption(selectedModel.id);
+  await page.getByRole('button', { name: /^配置模型，/ }).click();
+  const modelDialog = page.getByRole('dialog', { name: '配置', exact: true });
+  await modelDialog.getByRole('combobox', { name: '模型', exact: true }).selectOption(selectedModel.id);
+  await modelDialog.getByRole('button', { name: '完成', exact: true }).click();
+  await expect(modelDialog).toHaveCount(0);
   await editor.fill(`This is a real browser integration test. Do not use subagents, credentials or external systems. Run a foreground Node command that writes ${filename} with started-${marker}, prints started-${marker}, then waits 25 seconds and replaces its content with completed-${marker}. Use exec_command yield_time_ms=1000 and poll the same command until completion. Reply exactly completed-${marker}. Do not detach the command.`);
   await expect(send).toBeEnabled({ timeout: env.config.operationTimeout });
   const accepted = nextAcceptedTurn();

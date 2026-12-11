@@ -21,6 +21,9 @@ cat > "$work/cellbox-runsc-launcher" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export CELLBOX_RUNSC="$runtime_install/runsc"
+# Use the pinned runtime's validated warm-resume mode.
+export CELLBOX_NO_ROOT_CONTAINER=true
+export CELLBOX_DEFER_CHECKPOINT=true
 exec /usr/local/libexec/cellbox-runsc-wrapper "\$@"
 EOF
 sudo install -m 755 "$work/cellbox-runsc-launcher" /usr/local/libexec/cellbox-runsc-launcher

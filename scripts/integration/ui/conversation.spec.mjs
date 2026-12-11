@@ -1,5 +1,50 @@
 import { test, expect } from './fixture.mjs';
 
+const coordinatorPrompt = `你是本项目的协调者，负责理解我的目标、拆解和分派任务、跟踪进度，并向我汇报结果、阻塞和需要我决定的事项。
+
+具体编码、调试和验证交给 Codex worker；你只负责协调、进度记录和交接，不要亲自完成这些执行工作。
+
+收到任务后：
+1. 先了解项目当前状态、已有会话和进行中的工作，接续现有任务，避免重复派单。
+2. 给 worker 明确任务目标、修改范围和验收标准。
+3. 跟踪执行结果，不要只转发消息；确认结果后再向我汇报。
+4. 在完成、遇到阻塞、需要我决定或达到关键里程碑时主动汇报。
+5. 如果已有项目协调者，不要擅自接任或重复安排工作。
+
+汇报时按“当前结果、正在进行、阻塞或等待、下一步”组织，保持简洁。
+
+如果我还没有给出具体任务，只询问我需要协调什么；不要检查环境、派单或开始其他工作。`;
+
+for (const kind of ['Sandbox', 'WSL', 'Feishu Sandbox']) {
+  test(`a new ${kind} conversation offers one task coordinator and fills the draft without sending`, async ({ page, ui }) => {
+    const project = ui.projects.get('other');
+    if (kind === 'WSL') Object.assign(project, {
+      executionMode: 'local', runtimeType: 'wsl', hostExecution: 'connector', sandbox: undefined,
+      runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example',
+      hostRuntime: { id: 'host-1', name: '开发机', status: 'online', engines: ['codex'] },
+    });
+    if (kind === 'Feishu Sandbox') Object.assign(project, {
+      type: 2, requirementUrl: 'https://example.test/requirement/42',
+    });
+
+    await page.goto('/projects/other');
+    await expect(ui.editor).toBeEditable();
+    await expect(ui.editor).toHaveValue('');
+    const suggestions = page.locator('.suggestions');
+    const coordinator = suggestions.getByRole('button', { name: /^任务协调者/ });
+    await expect(coordinator).toHaveCount(1);
+    await expect(coordinator.getByText('拆解和分派任务，跟踪进度，汇报结果与阻塞。', { exact: true })).toBeVisible();
+    await expect(suggestions.getByText('项目协调者', { exact: true })).toHaveCount(0);
+    await expect(suggestions.getByText('检查运行环境', { exact: true })).toHaveCount(0);
+    await expect(suggestions.getByRole('button', { name: /^阅读需求并产出技术方案/ })).toHaveCount(kind === 'Feishu Sandbox' ? 1 : 0);
+
+    await coordinator.click();
+    await expect(ui.editor).toHaveValue(coordinatorPrompt);
+    await expect(page).toHaveURL(/\/projects\/other$/);
+    expect(ui.calls.filter(({ method, path }) => method === 'POST' && path.startsWith('/api/sessions'))).toEqual([]);
+  });
+}
+
 test('typing updates the draft without rerendering conversation history', async ({ page, ui }) => {
   await ui.complete('paused');
   const session = ui.sessions.get('old-session');

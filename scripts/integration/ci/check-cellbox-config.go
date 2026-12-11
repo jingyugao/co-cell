@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"cellbox.local/cellbox/internal/service"
+	"github.com/jingyugao/cell-box/internal/service"
 )
 
 // Copied inside the pinned Cellbox module so this uses its real schema.

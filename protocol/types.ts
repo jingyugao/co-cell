@@ -60,6 +60,7 @@ export const claudeEffortLevels = ['default', 'low', 'medium', 'high', 'xhigh', 
 export type ClaudeEffort = typeof claudeEffortLevels[number];
 export interface Settings {
   executionMode?: 'local' | 'sandbox';
+  /** The registered workspace path for a WSL Connector session. */
   workingDirectory: string;
   model: string;
   /** Stable channel-model identity; absent on legacy sessions. */
@@ -293,6 +294,7 @@ export interface Session {
   id: string;
   /** Legacy sessions without this field use Codex. */
   agentKind?: AgentKind;
+  /** Native conversation ID, or null until bound. For WSL Claude this is the UUID accepted by `claude --resume`. */
   threadId: string | null;
   /** Verified relative location of the Codex rollout, refreshed when it moves. */
   nativeHistoryPath?: string;

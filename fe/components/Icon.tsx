@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 
-type IconName = 'plus' | 'chat' | 'folder' | 'chevron' | 'settings' | 'panel' | 'arrow' | 'attach' | 'close' | 'terminal' | 'check' | 'globe' | 'code' | 'branch' | 'stop' | 'menu' | 'refresh' | 'trash' | 'bookmark' | 'form' | 'pin';
+type IconName = 'plus' | 'chat' | 'folder' | 'chevron' | 'settings' | 'panel' | 'arrow' | 'attach' | 'close' | 'terminal' | 'copy' | 'check' | 'globe' | 'code' | 'branch' | 'stop' | 'menu' | 'refresh' | 'trash' | 'bookmark' | 'form' | 'pin';
 const paths: Record<IconName, ReactNode> = {
+  copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></>,
   plus: <path d="M12 5v14M5 12h14" />, chat: <path d="M5 4h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8l-5 3V6a2 2 0 0 1 2-2Z" />,
   folder: <path d="M3 7V5h6l2 2h10v13H3V7Z" />, chevron: <path d="m9 5 7 7-7 7" />, settings: <><path d="M4 7h16M4 17h16" /><circle cx="9" cy="7" r="3" /><circle cx="15" cy="17" r="3" /></>,
   panel: <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M15 4v16" /></>, arrow: <path d="M12 19V5m-6 6 6-6 6 6" />, attach: <path d="m9 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8" />,

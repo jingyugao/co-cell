@@ -296,6 +296,8 @@ test('WSL Claude confirms terminal exit and clears a draft only after an accepte
     return route.fulfill({ json: { claudeTerminal: session.claudeTerminal } });
   });
   await page.goto('/sessions/old-session');
+  const copyResume = button(page, '复制终端恢复命令');
+  await expect(copyResume).toBeEnabled();
   await ui.editor.fill('保留草稿');
   const blocked = page.waitForResponse(response => response.url().endsWith('/old-session/turns') && response.status() === 409);
   await button(page, '发送任务').click();
@@ -305,6 +307,7 @@ test('WSL Claude confirms terminal exit and clears a draft only after an accepte
   session.claudeTerminal = { status: 'occupied', terminateExternal };
   await page.reload();
   await expect(page.getByText('本机终端正在使用这个会话', { exact: true })).toBeVisible();
+  await expect(copyResume).toBeEnabled();
   await expect(button(page, '发送任务')).toBeDisabled();
   await expect(ui.editor).toHaveValue('保留草稿');
   expect(requests).toEqual([]);

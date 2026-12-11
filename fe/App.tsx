@@ -24,6 +24,7 @@ import { completePageLoad, markPageLoad, pageLoadFailure, setPageLoadSession } f
 import { readRoute, resolveSelection, routeUrl, type Page, type Selection } from './lib/navigation';
 import ConversationHistory from './features/chat/ConversationHistory';
 import ClaudeBackgroundTasks from './features/chat/ClaudeBackgroundTasks';
+import CopyTerminalResumeCommand, { terminalResumeCommand } from './features/chat/CopyTerminalResumeCommand';
 import type { FileSelection } from './features/chat/Markdown';
 import { SubagentHistoryButton, useSubagentConversations } from './features/chat/SubagentConversations';
 import SettingsModal from './features/chat/SettingsModal';
@@ -416,6 +417,7 @@ export default function App() {
     onState: async () => { await refreshWorkspace(); }, onError: setError,
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
+  const resumeCommand = session?.id === selected ? terminalResumeCommand(project, session) : undefined;
   const boundHostClaude = hostProject && session?.agentKind === 'claude-code' && Boolean(session.threadId);
   const claudeTerminal = boundHostClaude ? session?.claudeTerminal : undefined;
   const claudeTerminalBlocked = boundHostClaude && (session?.historyError || claudeTerminal?.status !== 'idle');
@@ -927,6 +929,8 @@ export default function App() {
         onManage={() => navigate('projects', { sessionId: null, projectId: project.id }, false, true)} />
       : <main className='main-pane'>
 	      <header className='topbar'><button className='icon-button mobile-only' aria-label='打开导航' onClick={() => setSidebar(true)}><Icon name='menu' /></button><div className='breadcrumbs'><span title={project ? projectDisplayName(project) : undefined}>{project ? projectDisplayName(project) : (settings ? basename(settings.workingDirectory) : 'CoCell')}</span><span className='slash'>/</span><strong>{session?.title || '新建会话'}</strong></div><div className='topbar-actions'>
+        {session && resumeCommand && <CopyTerminalResumeCommand key={'terminal-resume:' + session.id + ':' + session.threadId} command={resumeCommand}
+          onError={() => { if (selectionCurrent(session.id)) setError('复制终端恢复命令失败，请检查剪贴板权限后重试。'); }} />}
         {session?.id === selected && session?.agentKind === 'claude-code' &&
           <ClaudeBackgroundTasks key={'background:' + session.id} sessionId={session.id} revision={taskRevision} />}
         {subagentSessionId && session && <SubagentHistoryButton key={subagentSessionId} sessionId={subagentSessionId}

@@ -34,6 +34,12 @@ export interface ProjectMessage {
   takeoverReady?: true;
   error?: string;
 }
+export interface ProjectRequestResult {
+  requestId: string;
+  found: boolean;
+  messages: ProjectMessage[];
+  reports: CoordinatorProgress[];
+}
 export interface ProjectCoordinatorState {
   coordinatorSessionId?: string;
   generation: number;

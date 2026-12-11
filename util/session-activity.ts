@@ -1,11 +1,22 @@
 import type { Session, SessionActivity, Turn } from '../protocol/types.js';
 
+export function currentForegroundTurn(turns: Turn[]): Turn | undefined {
+  let latest: Turn | undefined;
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const turn = turns[index];
+    if (turn.turnOrigin === 'task_notification') continue;
+    if (turn.status === 'running') return turn;
+    latest ??= turn;
+  }
+  return latest;
+}
+
 export function sessionStatusFromTurns(turns: Turn[]): Session['status'] {
-  return turns.some(turn => turn.status === 'running') ? 'running' : turns.at(-1)?.status ?? 'idle';
+  return currentForegroundTurn(turns)?.status ?? 'idle';
 }
 
 export function sessionActivity(session: Pick<Session, 'status' | 'turns' | 'archivedAt'>): SessionActivity {
-  const latestTurn = session.turns.at(-1);
+  const latestTurn = currentForegroundTurn(session.turns);
   return {
     status: session.status,
     hasPendingInput: !session.archivedAt && session.status !== 'unknown'

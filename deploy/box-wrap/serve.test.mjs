@@ -157,7 +157,7 @@ if (modes === 'codex') {
     const login = spawnSync('/bin/sh', ['-c', '. "$HOME/.cocell-release-path"; command -v co-cell; co-cell serve --help'],
       { encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' } });
     assert.equal(login.status, 0, login.stderr);
-    assert.match(login.stdout, /^\/release\/bin\/co-cell\nUsage: co-cell serve/);
+    assert.match(login.stdout, /^\/release\/commands\/co-cell\nUsage: co-cell serve/);
 
     const channelId = randomUUID();
     clients[0].send(JSON.stringify({ type: 'open', generation: 1, channelId, service: 'claude-http',

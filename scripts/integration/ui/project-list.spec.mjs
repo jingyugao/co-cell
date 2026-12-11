@@ -66,8 +66,12 @@ test('WSL can complete and archive through project actions while the Runtime sta
   ui.projects.set('registered', {
     ...ui.projects.get('other'), id: 'registered', name: 'WSL 生命周期', executionMode: 'local', runtimeType: 'wsl',
     runtimeId: 'host-1', workspaceId: 'workspace-1', workspaceBindingStatus: 'bound', sandbox: undefined,
-    hostRuntime: { id: 'host-1', name: '开发机', status: 'online' },
+    hostRuntime: { id: 'host-1', name: '开发机', status: 'online' }, hostExecution: 'connector',
   });
+  const session = ui.sessions.get('old-session');
+  session.projectId = 'registered';
+  session.turns = [{ id: 'archived-turn', prompt: '归档前的问题', images: [], status: 'completed',
+    items: [{ id: 'archived-answer', type: 'agent_message', text: '归档后仍能查看的回答' }], startedAt: session.createdAt }];
   await page.goto('/projects/registered/manage');
   const lifecycle = page.getByRole('region', { name: '项目操作' });
   const environment = page.getByRole('region', { name: '运行环境' });
@@ -79,12 +83,20 @@ test('WSL can complete and archive through project actions while the Runtime sta
   await expect(environment).toContainText('在线');
   page.once('dialog', dialog => dialog.accept());
   await button(lifecycle, '归档项目').click();
-  await expect(environment).toContainText('已解绑');
+  await expect(lifecycle).toContainText('Workspace 保持绑定和只读');
+  await expect(environment).toContainText('已绑定（只读）');
   await expect(environment).toContainText('在线');
   await expect(button(page, '进入项目')).toHaveCount(0);
   expect(ui.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`)).toEqual([
     'PATCH /api/projects/registered', 'POST /api/projects/registered/archive',
   ]);
+  await page.getByRole('tab', { name: '会话', exact: true }).click();
+  await button(page, '旧会话').click();
+  await expect(page).toHaveURL(/\/sessions\/old-session$/);
+  await expect(page.getByText('归档后仍能查看的回答')).toBeVisible();
+  await expect(ui.editor).toBeDisabled();
+  await page.reload();
+  await expect(page.getByText('归档后仍能查看的回答')).toBeVisible();
 });
 
 test('project list search and lifecycle filters work at 320px', async ({ page, ui }) => {
@@ -259,7 +271,7 @@ test('registered Host imports selected conversations with stable per-row request
   expect(requests[2].conversations).toEqual([requests[1].conversations[2]]);
 });
 
-test('WSL Claude handoff keeps a draft and prevents sending while the terminal owns the session', async ({ page, ui }) => {
+test('WSL Claude confirms terminal exit and clears a draft only after an accepted submission', async ({ page, ui }) => {
   const terminateExternal = 'a'.repeat(64);
   const project = { ...ui.projects.get('other'), id: 'registered', executionMode: 'local', hostExecution: 'connector',
     runtimeId: 'host-1', workspaceId: 'workspace-1', workingDirectory: '/src/example', sandbox: undefined,
@@ -267,51 +279,57 @@ test('WSL Claude handoff keeps a draft and prevents sending while the terminal o
   ui.projects.set(project.id, project);
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code', archivedAt: null,
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'cocell' } };
+    threadId: '00000000-0000-4000-8000-000000000001', claudeTerminal: { status: 'idle' } };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
   const requests = [];
-  let submissions = 0;
+  const submissions = [];
+  let acceptSubmission = false;
   await page.route('**/api/sessions/old-session/turns', route => {
-    submissions++;
+    submissions.push(route.request().postDataJSON());
+    if (acceptSubmission) return route.fulfill({ status: 202, json: { turnId: 'accepted-turn' } });
     return route.fulfill({ status: 409, json: { error: '本机终端正在使用这个会话', code: 'SESSION_ACTIVE' } });
   });
-  await page.route('**/api/sessions/old-session/claude-writer', route => {
-    const body = route.request().postDataJSON();
-    requests.push(body);
-    const { mode } = body;
-    session.claudeWriter = { mode, owner: 'idle' };
-    return route.fulfill({ json: { claudeWriter: session.claudeWriter } });
+  await page.route('**/api/sessions/old-session/claude-reattach', route => {
+    requests.push(route.request().postDataJSON());
+    session.claudeTerminal = { status: 'idle' };
+    return route.fulfill({ json: { claudeTerminal: session.claudeTerminal } });
   });
   await page.goto('/sessions/old-session');
-  await expect(page.getByText('CoCell 持有写入权')).toBeVisible();
   await ui.editor.fill('保留草稿');
   const blocked = page.waitForResponse(response => response.url().endsWith('/old-session/turns') && response.status() === 409);
   await button(page, '发送任务').click();
   await blocked;
   await expect(ui.editor).toBeEnabled();
   await expect(ui.editor).toHaveValue('保留草稿');
-  session.claudeWriter = { mode: 'terminal', owner: 'terminal', headUuid: session.threadId, terminateExternal };
+  session.claudeTerminal = { status: 'occupied', terminateExternal };
   await page.reload();
   await expect(page.getByText('本机终端正在使用这个会话', { exact: true })).toBeVisible();
   await expect(button(page, '发送任务')).toBeDisabled();
   await expect(ui.editor).toHaveValue('保留草稿');
   expect(requests).toEqual([]);
+  session.status = 'running';
+  await page.reload();
+  await expect(page.getByText('会话运行中，暂时无法接回网页')).toBeVisible();
+  await expect(button(page, '结束本机 Claude 进程并接回网页')).toHaveCount(0);
+  await expect(button(page, '追加消息')).toBeDisabled();
+  session.status = 'completed';
+  await page.reload();
+  page.once('dialog', dialog => dialog.dismiss());
+  await button(page, '结束本机 Claude 进程并接回网页').click();
+  await expect(button(page, '发送任务')).toBeDisabled();
+  expect(requests).toEqual([]);
+  page.once('dialog', dialog => dialog.accept());
   await button(page, '结束本机 Claude 进程并接回网页').click();
   await expect(button(page, '发送任务')).toBeEnabled();
   await expect(ui.editor).toHaveValue('保留草稿');
-  await button(page, '交给终端').click();
-  await expect(page.getByText('claude --resume ' + session.threadId)).toBeVisible();
-  await expect(button(page, '发送任务')).toBeDisabled();
-  await expect(ui.editor).toHaveValue('保留草稿');
-  page.once('dialog', dialog => dialog.dismiss());
-  await button(page, '退出终端后接回网页').click();
-  await expect(button(page, '发送任务')).toBeDisabled();
-  page.once('dialog', dialog => dialog.accept());
-  await button(page, '退出终端后接回网页').click();
-  await expect(button(page, '发送任务')).toBeEnabled();
-  expect(requests).toEqual([{ mode: 'cocell', terminateExternal }, { mode: 'terminal' }, { mode: 'cocell', confirmUnanchored: true }]);
-  expect(submissions).toBe(1);
+  expect(requests).toEqual([{ terminateExternal }]);
+  expect(submissions).toHaveLength(1);
+  acceptSubmission = true;
+  await button(page, '发送任务').click();
+  await expect(ui.editor).toHaveValue('');
+  expect(submissions).toHaveLength(2);
+  expect(submissions[1]).toEqual(submissions[0]);
 });
 
 test('WSL Claude pagination loads older history after empty SSE and refreshes it on revision changes', async ({ page, ui }) => {
@@ -322,7 +340,7 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
   const turn = (id, prompt, startedAt) => ({ id, prompt, images: [], items: [], status: 'completed', startedAt });
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'idle' },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeTerminal: { status: 'idle' },
     turns: [turn('recent', '最近消息', '2026-01-02T00:00:00Z')], historyNextCursor: 'before:recent', historyRevision: '1'.repeat(64) };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
@@ -391,7 +409,7 @@ test('WSL Claude SSE catches up missing pages and finishes a displaced running t
   const middle = turn('three', '断线期间的消息', 3), latest = turn('four', '最新消息', 4);
   const session = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'cocell', owner: 'idle' },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeTerminal: { status: 'idle' },
     turns: [running, turn('two', '旧消息', 2)], historyNextCursor: 'before:one' };
   ui.sessions.set(session.id, session);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
@@ -452,9 +470,10 @@ test('WSL Claude keeps an empty new binding when initial HTTP history returns fr
   ui.projects.set(project.id, project);
   const initial = { ...ui.sessions.get('old-session'), projectId: project.id, agentKind: 'claude-code',
     settings: { ...ui.sessions.get('old-session').settings, executionMode: 'local', workingDirectory: project.workingDirectory },
-    threadId: '00000000-0000-4000-8000-000000000001', claudeWriter: { mode: 'terminal', owner: 'idle' },
+    threadId: '00000000-0000-4000-8000-000000000001', claudeTerminal: { status: 'unknown' },
     turns: [], historyNextCursor: null };
-  const rebound = { ...initial, threadId: '00000000-0000-4000-8000-000000000002' };
+  const rebound = { ...initial, threadId: '00000000-0000-4000-8000-000000000002',
+    claudeTerminal: { status: 'occupied', terminateExternal: 'a'.repeat(64) } };
   ui.sessions.set(initial.id, initial);
   await page.route('**/api/projects/registered/open', route => route.fulfill({ json: project }));
   await page.addInitScript(session => {
@@ -478,11 +497,11 @@ test('WSL Claude keeps an empty new binding when initial HTTP history returns fr
 
   await page.goto('/sessions/old-session');
   await started;
-  await expect(page.getByText(`claude --resume ${initial.threadId}`, { exact: true })).toBeVisible();
+  await expect(page.getByText('无法确认 Claude 终端占用状态', { exact: true })).toBeVisible();
   const loading = page.getByText('正在加载历史消息…', { exact: true });
   await expect(loading).toBeVisible();
   await page.evaluate(session => window.emitTestSession({ type: 'state', session }), rebound);
-  const newThread = page.getByText(`claude --resume ${rebound.threadId}`, { exact: true });
+  const newThread = page.getByText('本机终端正在使用这个会话', { exact: true });
   await expect(newThread).toBeVisible();
   releaseHistory();
   await expect(loading).toHaveCount(0);

@@ -11,7 +11,7 @@ import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type 
 import { CLAUDE_HOST_PORT, sandboxClaudeDefault, type ClaudeBoxClient } from '../execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
 import type { AgentKind } from '../../protocol/types.js';
-import type { SandboxRuntime, ServiceProxyAccess } from '../execution/container-runtime.js';
+import { mapAppServerTurn, type SandboxRuntime, type ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
 import { canAutoResumeProject, isCellboxProject, projectRuntimeType } from '../../util/project-sandbox.js';
@@ -25,10 +25,9 @@ import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
 import { RecordWriteQueue } from '../infra/storage/record-write-queue.js';
 import { ProjectCoordinator } from '../projects/coordinator.js';
-import { projectOverview } from '../projects/overview.js';
+import { latestTurnActivityAt, projectOverview, projectWork, type OverviewHistoryObservation, type WorkerActivity } from '../projects/overview.js';
 import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
-import type { ClaudeWriterChange } from '../../protocol/runtime-connector.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import { runTurn } from '../execution/runner.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
@@ -50,7 +49,7 @@ import { AppServerRpcError } from '../../packages/agentcore/src/index.mjs';
 import type { NativeSessionConnection } from '../../protocol/native-app-server.js';
 import type { NativeRelayEvent } from '../execution/native-relay.js';
 import { sessionMetadata } from '../../util/session-metadata.js';
-import { sessionActivity, sessionStatusFromTurns } from '../../util/session-activity.js';
+import { currentForegroundTurn, sessionActivity, sessionStatusFromTurns } from '../../util/session-activity.js';
 import { abortable } from '../../util/abortable.js';
 import type { CompactionContent, CompactionSelector, SessionActivityEntry } from '../../protocol/types.js';
 
@@ -1143,7 +1142,7 @@ export class SessionManager {
           ?? Promise.resolve(undefined), deadline);
         if (!snapshot) return;
         const { turns } = snapshot.snapshot;
-        return { activity: sessionActivity({ ...stored, turns, status: sessionStatusFromTurns(turns) }) };
+        return { activity: sessionActivity({ ...stored, turns, status: snapshot.snapshot.status ?? sessionStatusFromTurns(turns) }) };
       }
       const session = { ...stored, sandbox: box };
       if (!this.sandbox) return;
@@ -1308,7 +1307,7 @@ export class SessionManager {
       if (!turns.some(turn => turn.status === 'running') && (hasQueuedAnswers ?? turns.some(turn =>
         turn.userInputRequests?.some(request => request.deliveryStatus === 'queued')))) this.recoverQueuedClaudeAnswers(session);
       const view = { ...session, turns, turnCount: turnCount ?? turns.length, historyNextCursor: nextCursor ?? null, historyRevision,
-        status: sessionStatusFromTurns(turns) };
+        status: result.snapshot.status ?? sessionStatusFromTurns(turns) };
       if (watch) { watch.etag = result.etag; watch.box = box; watch.snapshot = view; }
       return view;
     } catch (error) {
@@ -1346,7 +1345,7 @@ export class SessionManager {
         }
       }
       const view = session.agentKind === 'claude-code'
-        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeWriter: page.claudeWriter,
+        ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeTerminal: page.claudeTerminal,
           status: sessionStatusFromTurns(page.turns), historyNextCursor: page.nextCursor ?? null, historyRevision: page.historyRevision }
         : this.nativeSessionView(metadata, page);
       if (page.status === 'active') view.status = 'running';
@@ -1362,11 +1361,11 @@ export class SessionManager {
     return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
   }
 
-  async changeClaudeWriter(id: string, change: ClaudeWriterChange) {
+  async reattachClaude(id: string, terminateExternal: string) {
     const session = await this.readMetadata(id);
     if (session.agentKind !== 'claude-code' || !this.registeredHostSession(session))
-      throw new HttpError(404, '此会话不支持 Claude WSL 写入交接');
-    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().changeClaudeWriter(current, change));
+      throw new HttpError(404, '此会话不支持从 WSL 终端接回');
+    return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().reattachClaude(current, terminateExternal));
   }
 
   async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
@@ -1579,6 +1578,7 @@ export class SessionManager {
     const session = await this.refreshSessionSandbox(stored);
     if (session.agentKind !== 'claude-code') throw new HttpError(404, '此会话没有 Claude 后台任务');
     signal.throwIfAborted();
+    if (!session.threadId) return log ? { status: 'missing' as const } : { status: 'available' as const, tasks: [] };
     if (this.registeredHostSession(session)) return this.requireRegisteredHost().backgroundTasks(session, signal, log);
     if (session.settings.executionMode !== 'sandbox' || !session.sandbox || !this.claude)
       throw new HttpError(503, 'Claude 运行环境暂不可用');
@@ -1799,7 +1799,7 @@ export class SessionManager {
 
   observeRegisteredProject(id: string) { return this.projects.refreshOne(id, true); }
 
-  async listProjectOverviews(ids: string[], includeSessions = false): Promise<ProjectOverview[]> {
+  async listProjectOverviews(ids: string[], includeSessions = false, signal?: AbortSignal, refreshHistory = false): Promise<ProjectOverview[]> {
     const selected = new Set(ids);
     const stored = ids.length === 1 ? [await this.state.getProject(ids[0])] : await this.state.listProjects();
     const projects = stored.filter((project): project is Project => Boolean(project && !project.removedAt
@@ -1809,28 +1809,124 @@ export class SessionManager {
 
     const boxes = projects.flatMap(project => project.sandbox ? [project.sandbox] : []);
     const runtimeIds = [...new Set(projects.flatMap(p => p.workspaceId && p.runtimeId ? [p.runtimeId] : []))];
-    const [sessions, observations, hosts] = await Promise.all([
-      projects.length === 1 ? this.state.listProjectSessions(projects[0].id) : this.state.listSessions(),
-      boxes.length === 1 && !this.sandbox?.querySandboxes
-        ? querySandbox(this.sandbox, boxes[0], true).then(box => new Map([[box.id, box]]))
-        : this.observeProjectSandboxes(boxes),
+    const observationsPromise = boxes.length === 1 && !this.sandbox?.querySandboxes
+      ? querySandbox(this.sandbox, boxes[0], true).then(box => new Map([[box.id, box]]))
+      : this.observeProjectSandboxes(boxes);
+    const [sessions, hosts] = await Promise.all([
+      projects.length === 1 ? this.state.listProjectSessions(projects[0].id, true) : this.state.listSessions(true),
       runtimeIds.length && this.registeredHost ? this.registeredHost.store.list(runtimeIds).catch(() => []) : [],
     ]);
     const byProject = new Map(projects.map(project => [project.id, [] as Session[]]));
     for (const session of sessions) {
       const group = session.projectId && byProject.get(session.projectId);
-      if (group) group.push(this.storedSessionView(session));
+      if (!group) continue;
+      const view = this.storedSessionView(session);
+      if (!view.turns.length && session.turns.length) view.turns = session.turns;
+      if (view.status === 'unknown' && session.status !== 'idle') view.status = session.status;
+      group.push(view);
     }
     const byHost = new Map(hosts.map(host => [host.id, host]));
+    const work = new Map(projects.map(project => [project.id, projectWork(project, byProject.get(project.id)!)]));
+    const observableProjects = projects.filter(project => !project.archivedAt && project.status !== 'archived' && project.status !== 'deleting');
+    const boundSessions = (project: Project) => byProject.get(project.id)!.filter(session => session.threadId && !this.deleting.has(session.id));
+    const recentFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
+    // Observe Host terminal activity independently of Box discovery.
+    const hostReads = observableProjects.filter(project => project.workspaceId && project.runtimeId
+      && byHost.get(project.runtimeId)?.status === 'online').flatMap(boundSessions).sort(recentFirst);
+    const [observations, history] = await Promise.all([
+      observationsPromise,
+      this.observeOverviewHistory(hostReads, (session, deadline) => this.registeredHost?.history(session, undefined, 1, deadline), 6_000, signal),
+    ]);
+    const workerActivity = this.observeOverviewWorkers(observableProjects.flatMap(project => {
+      const box = project.sandbox && observations.get(project.sandbox.id);
+      if (project.workspaceId || box?.status !== 'ready' || project.sandboxOperation?.status === 'running') return [];
+      const { workerIds } = work.get(project.id)!;
+      return boundSessions(project).filter(session => workerIds.has(session.id)).map(session => ({ ...session, sandbox: box }));
+    }), signal);
+    const target = refreshHistory && ids.length === 1 ? observableProjects[0] : undefined;
+    const box = target && !target.workspaceId && target.sandbox ? observations.get(target.sandbox.id) : undefined;
+    if (target && box?.status === 'ready' && target.sandboxOperation?.status !== 'running') {
+      // A manual refresh samples the most recently updated bindings.
+      const boxReads = boundSessions(target).sort(recentFirst).slice(0, 16);
+      const boxHistory = await this.observeOverviewHistory(boxReads, (session, deadline) => session.agentKind === 'claude-code'
+        ? this.claude?.snapshot(box.id, session.id, undefined, deadline, { limit: 1 }).then(result => result?.snapshot)
+        : this.sandbox?.history?.({ ...session, sandbox: box }, { limit: 1, signal: deadline }), 4_000, signal);
+      for (const [id, observation] of boxHistory) history.set(id, observation);
+    }
+    const observedWorkers = await workerActivity;
     return projects.map(project => {
       const sessions = byProject.get(project.id)!;
       if (includeSessions) sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       const box = project.sandbox && observations.get(project.sandbox.id);
       return projectOverview(project, sessions, {
-        includeSessions, box: box?.status === 'unknown' ? undefined : box,
+        includeSessions, history, work: work.get(project.id)!, workerActivity: observedWorkers, box: box?.status === 'unknown' ? undefined : box,
         host: project.runtimeId ? byHost.get(project.runtimeId) : undefined,
       });
     });
+  }
+
+  private async observeOverviewWorkers(sessions: Session[], signal?: AbortSignal) {
+    const activity = new Map<string, WorkerActivity>();
+    const deadline = AbortSignal.any([AbortSignal.timeout(4_000), ...(signal ? [signal] : [])]);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, sessions.length) }, async () => {
+      while (next < sessions.length && !deadline.aborted) {
+        const session = sessions[next++];
+        try {
+          if (session.agentKind === 'claude-code' && this.claude) {
+            const value = await abortable(this.claude.activity(session.sandbox!.id, session.id, deadline), deadline);
+            activity.set(session.id, value);
+          } else if (session.agentKind !== 'claude-code' && this.sandbox?.nativeRequest) {
+            const page = await abortable(this.sandbox.nativeRequest(session, 'thread/turns/list',
+              { threadId: session.threadId, itemsView: 'notLoaded', sortDirection: 'desc', limit: 1 }, undefined, deadline), deadline)
+              .catch(() => undefined);
+            const rawTurn = page?.data?.[0];
+            if (typeof rawTurn?.id === 'string' && ['inProgress', 'completed', 'failed', 'interrupted'].includes(rawTurn.status)) {
+              const turn = mapAppServerTurn(rawTurn);
+              activity.set(session.id, { threadId: session.threadId, turnId: turn.id, status: turn.status,
+                activityAt: turn.completedAt ?? (rawTurn.startedAt != null ? turn.startedAt : undefined) });
+              continue;
+            }
+            const result = await abortable(this.sandbox.nativeRequest(session, 'thread/read',
+              { threadId: session.threadId, includeTurns: false }, undefined, deadline), deadline);
+            const thread = result?.thread;
+            const status = thread?.status?.type;
+            if (thread?.id === session.threadId && (status === 'active' || status === 'idle' || status === 'notLoaded')) {
+              const stored = currentForegroundTurn(session.turns);
+              const storedStatus = stored?.status ?? session.status;
+              const current = status === 'active' ? 'running' : storedStatus === 'running' || storedStatus === 'unknown' ? 'idle' : storedStatus;
+              activity.set(session.id, { threadId: thread.id, status: current,
+                turnId: stored?.status === current ? stored.nativeTurnId ?? stored.id : undefined });
+            }
+          }
+        } catch { /* Fall back to the persisted Turn or Session state. */ }
+      }
+    }));
+    return activity;
+  }
+
+  private async observeOverviewHistory(sessions: Session[],
+    read: (session: Session, signal: AbortSignal) => Promise<Pick<SessionTurnPage, 'turns'> | undefined> | undefined,
+    readTimeout: number, signal?: AbortSignal) {
+    const activity = new Map<string, OverviewHistoryObservation | null>();
+    const deadline = AbortSignal.any([AbortSignal.timeout(12_000), ...(signal ? [signal] : [])]);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, sessions.length) }, async () => {
+      while (next < sessions.length && !deadline.aborted) {
+        const session = sessions[next++];
+        const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(readTimeout)]);
+        try {
+          const history = read(session, readSignal);
+          const page = history && await abortable(history, readSignal);
+          activity.set(session.id, page ? {
+            at: latestTurnActivityAt(page.turns), status: sessionStatusFromTurns(page.turns), observedAt: new Date().toISOString(),
+          } : null);
+        } catch {
+          activity.set(session.id, null);
+        }
+      }
+    }));
+    return activity;
   }
 
   private async observeProjectSandboxes(sandboxes: NonNullable<Project['sandbox']>[]) {
@@ -1875,7 +1971,7 @@ export class SessionManager {
     const { coordinator, ...publicProject } = project;
     const runtimeType = projectRuntimeType(project);
     const status = project.status ?? (project.archivedAt ? 'archived' : 'active');
-    const workspaceBound = !project.removedAt && (status === 'active' || status === 'completed');
+    const workspaceBound = !project.removedAt && status !== 'deleting';
     return structuredClone({ ...publicProject, ...(coordinator ? { coordinator: { ...coordinator, messages: [], reports: [], participants: [] } } : {}), runtimeType, status, archivedAt: project.archivedAt ?? null, sessionCount: [...this.sessions.values()].filter(session => session.projectId === project.id).length,
       ...(project.workspaceId ? { workspaceBindingStatus: workspaceBound ? 'bound' : 'unbound' } : {}),
       ...(runtimeType === 'wsl' ? { hostExecution: 'unavailable' } : {}),
@@ -2601,7 +2697,7 @@ export class SessionManager {
     if (registered || stored.agentKind === 'claude-code') {
       const view = registered ? await this.readRegisteredHostSession(stored, watch, signal)
         : await this.readClaudeSession(stored, watch, signal, true);
-      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeWriter, view.historyNextCursor, view.historyRevision,
+      const key = JSON.stringify([view.threadId, view.status, view.sandbox?.id, view.historyError, view.updatedAt, view.claudeTerminal, view.historyNextCursor, view.historyRevision,
         !registered && stored.agentKind === 'claude-code' ? watch.etag : view.turns]);
       if (!signal.aborted && this.subscriptionPolls.get(id) === watch && watch.last !== key) {
         watch.last = key;

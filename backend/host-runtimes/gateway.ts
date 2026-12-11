@@ -3,18 +3,20 @@ import { STATUS_CODES, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { clientFrame, connectorClose, connectorExecution, connectorV1 as v1, heartbeatFrame, readsClaudeBackground, readsHostWorkspace, type HostExecutionOperation,
-  type HostRuntimeSummary } from '../../protocol/runtime-connector.js';
+  type HostRuntimeSummary, type WorkspaceScope } from '../../protocol/runtime-connector.js';
 import { boxConnector as boxWire, parseTunnelFrame, validClaudeRequest, type BoxRoute,
   type ClaudeTunnelRequest, type ClaudeTunnelResult } from '../../protocol/cellbox-connector.mjs';
 import { ConnectorError, HostRuntimeStore } from './store.js';
 import { BoxTransport, boxOffline, type NativeSocket } from './box-transport.js';
+import { abortable } from '../../util/abortable.js';
 
 export function runtimeBearer(header?: string) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header ?? '')?.[1] ?? '';
 }
 type PendingRequest = { resolve(value: unknown): void; reject(error: Error): void; disconnected(): void };
 type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; backgroundTasks: boolean;
-  engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest>; box?: BoxTransport };
+  engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest>; historyReads: Map<string, Promise<unknown>>;
+  box?: BoxTransport };
 type Audit = (event: string, metadata: { runtimeId?: string; generation?: number; projectId?: string; code?: string; requestId?: string; action?: string }) => void;
 export interface GatewayPeer {
   dispatch(projectId: string, operation: HostExecutionOperation, signal?: AbortSignal): Promise<unknown>;
@@ -124,7 +126,8 @@ export class HostGateway {
     });
     try {
       const identity = await this.store.connect(token, box);
-      binding = { ...identity, ws, models, backgroundTasks, pending: new Map(), ...(box && { box: new BoxTransport(ws, identity.generation) }) };
+      binding = { ...identity, ws, models, backgroundTasks, pending: new Map(), historyReads: new Map(),
+        ...(box && { box: new BoxTransport(ws, identity.generation) }) };
       if (ws.readyState === WebSocket.OPEN) {
         const previous = this.current.get(identity.runtimeId);
         if (previous && previous.generation >= identity.generation) ws.close(connectorClose.STALE_GENERATION, 'STALE_GENERATION');
@@ -180,12 +183,30 @@ export class HostGateway {
     if (!binding.models && (operation.action === 'claude-defaults' || operation.action === 'codex-models'
       || 'claudeConfig' in operation && operation.claudeConfig || 'codexModel' in operation && operation.codexModel))
       throw new ConnectorError(409, 'MODELS_UNSUPPORTED', '请升级 Host Connector 后选择模型');
+    signal?.throwIfAborted();
+    if (operation.action === 'history' && operation.limit === 1) {
+      // Overview and activity readers may reach this Gateway from different API replicas.
+      // Keep only in-flight reads and let each caller stop waiting independently.
+      const key = JSON.stringify([workspace.workspaceId, projectId, operation.agentKind, operation.sessionId, operation.cursor]);
+      let read = binding.historyReads.get(key);
+      if (!read) {
+        read = this.sendOperation(binding, workspace, operation, false, 6_000)
+          .finally(() => binding.historyReads.delete(key));
+        binding.historyReads.set(key, read);
+      }
+      return abortable(read, signal);
+    }
+    return this.sendOperation(binding, workspace, operation, write, connectorExecution.timeoutMs, signal);
+  }
+
+  private async sendOperation(binding: Connection, workspace: WorkspaceScope, operation: HostExecutionOperation,
+    write: boolean, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     if (binding.pending.size >= connectorExecution.maxPending || binding.ws.bufferedAmount > connectorExecution.maxBytes)
       throw new ConnectorError(429, 'RUNTIME_BUSY', 'Host Connector 繁忙');
-    signal?.throwIfAborted();
+    const { runtimeId, generation } = binding;
     const id = randomUUID();
-    const metadata = { runtimeId, generation, projectId, requestId: id, action: operation.action };
-    const deadline = Date.now() + connectorExecution.timeoutMs;
+    const metadata = { runtimeId, generation, projectId: workspace.projectId, requestId: id, action: operation.action };
+    const deadline = Date.now() + timeoutMs;
     this.audit('runtime.execution_dispatched', metadata);
     return new Promise((resolve, reject) => {
       const cleanup = () => { clearTimeout(timeout); signal?.removeEventListener('abort', abort); binding.pending.delete(id); };
@@ -199,7 +220,7 @@ export class HostGateway {
         },
       };
       const abort = () => complete.disconnected();
-      const timeout = setTimeout(abort, connectorExecution.timeoutMs);
+      const timeout = setTimeout(abort, timeoutMs);
       signal?.addEventListener('abort', abort, { once: true });
       binding.pending.set(id, complete);
       binding.ws.send(JSON.stringify({ type: 'execute', generation, id, deadline, workspace, operation }), error => {

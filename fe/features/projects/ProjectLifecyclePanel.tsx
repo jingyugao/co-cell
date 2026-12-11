@@ -48,7 +48,7 @@ export default function ProjectLifecyclePanel({ project, environment, busy, run,
   function submitArchive(existing = false) {
     if (busy || (existing ? !useExistingBackup || !latestBackup : !archive?.allowed)) return;
     const message = type === 'wsl'
-      ? '归档将解除当前 Workspace 的授权。Host 目录、原生对话和其他工作区将保留。确认归档？'
+      ? '归档只修改项目状态，保留 Workspace 授权、Host 目录和原生对话，不删除或备份文件。确认归档？'
       : cleanup
         ? '项目已归档。将继续清理 Sandbox 和缓存，不会重新备份磁盘。确认重试清理？'
         : existing && latestBackup
@@ -75,6 +75,6 @@ export default function ProjectLifecyclePanel({ project, environment, busy, run,
       onRestore={version => void run('恢复项目', () => onRestoreProject(project.id, version))} />}
     {type === 'cellbox' && environment.archived && (cleanup ? <p>请先完成归档清理。</p> : !latestBackup && <p>暂无可恢复备份</p>)}
     {type === 'cellbox' && archive && !cleanup && !hasDiskSource && !latestBackup && <p>当前没有 Sandbox，也没有成功备份，暂时无法归档。</p>}
-    {type === 'wsl' && environment.archived && project.workspaceId && <p>当前 Workspace 已解绑，Host 目录和原生对话仍保留。</p>}
+    {type === 'wsl' && environment.archived && project.workspaceId && <p>项目仅归档记录，Workspace 保持绑定和只读，Host 目录与原生对话均保留。</p>}
   </section>;
 }

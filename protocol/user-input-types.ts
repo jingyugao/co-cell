@@ -8,6 +8,8 @@ export interface UserInputRequest {
   /** Durable delivery state of the submitted reply, independent of native execution. */
   deliveryStatus?: import('./input-request-types.js').InputDeliveryStatus;
   createdAt: string;
+  /** Zero-based turn item boundary where the agent asked the question. */
+  beforeItemIndex?: number;
   answeredAt?: string;
   answer?: string;
   answers?: string[];

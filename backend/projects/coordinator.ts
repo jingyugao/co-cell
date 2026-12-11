@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../../protocol/types.js';
-import type { CoordinatorActor, CoordinatorProgress, ProjectCoordinatorState, ProjectMessage } from '../../protocol/project-coordinator.js';
+import type { CoordinatorActor, CoordinatorProgress, ProjectCoordinatorState, ProjectMessage, ProjectRequestResult } from '../../protocol/project-coordinator.js';
 import { HttpError } from '../../util/errors.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 
@@ -28,7 +28,7 @@ function coordinatorPrompt(project: Project, sessionId: string, generation: numb
   return [
     `你是 CoCell 项目「${project.name}」(${project.id}) 的协调者，你自己的 CoCell Session ID 是 ${sessionId}，代际 ${generation}。`,
     '负责拆解任务、跟踪在途工作并汇报。具体工作交给 Codex 或 Claude worker，你不亲自执行。沿用原 worker，避免重复启动。',
-    ...(handoff ? [`先读取 ${handoff.documentRef}，核对待办、在途 worker 和待回复的 requestId。`] : []),
+    ...(handoff ? [`先读取 ${handoff.documentRef}，核对待办。用项目状态中的 workers 和 pendingRequests 定位在途 worker 和待回复 requestId。`] : []),
     `运行 ${projectCommand} status ${scope} --include-sessions --json，核对项目和会话状态及在途任务。`,
     `如需补充上下文，在同一执行环境按项目工作目录和会话标识直接只读原生历史。 ${claudeHistory} Codex 的 /sessions 在 $CODEX_HOME 下（默认 ~/.codex/sessions），按 threadId 定位。仅查看归属明确的项目会话，不 fork、不写 transcript。`,
     handoff
@@ -150,7 +150,7 @@ export class ProjectCoordinator {
       state.handoff = { handoffId, targetSessionId, documentRef, generation: state.generation };
       const cli = project.executionMode === 'sandbox' ? 'co-cell' : 'cocell';
       state.messages.push({ messageId: randomUUID(), requestId: handoffId, kind: 'handoff', status: 'queued', createdAt: new Date().toISOString(),
-        message: `交接项目 ${id} 的协调职责。停止新派单和启动 worker，保持已有 worker 运行。请在 ${documentRef} 记录目标、进度、阻塞、待回复 requestId 和每个在途 worker 的 Session ID。完成后运行 ${cli} project complete ${id} --session ${state.coordinatorSessionId} --generation ${state.generation} --handoff-id ${handoffId}。` });
+        message: `交接项目 ${id} 的协调职责。停止新派单和启动 worker，保持已有 worker 运行。运行 ${cli} project status ${id} --session ${state.coordinatorSessionId} --json，从 workers 和 pendingRequests 读取在途 worker 与待回复 requestId。请在 ${documentRef} 记录目标、进度、阻塞、待回复 requestId 和每个在途 worker 的 Session ID。完成后运行 ${cli} project complete ${id} --session ${state.coordinatorSessionId} --generation ${state.generation} --handoff-id ${handoffId}。` });
     });
     this.schedule(id);
     return project.coordinator!.handoff!;
@@ -172,10 +172,12 @@ export class ProjectCoordinator {
     this.schedule(id);
     return project.coordinator!;
   }
-  async result(id: string, requestId: string) {
+  async result(id: string, requestId: string): Promise<ProjectRequestResult> {
     const state = await this.current(id);
-    return { requestId, messages: state.messages.filter(item => item.requestId === requestId).map(item => item.status === 'submitting' ? { ...item, status: 'unknown' as const } : item),
-      reports: state.reports.filter(item => item.requestId === requestId) };
+    const messages = state.messages.filter(item => item.requestId === requestId)
+      .map(item => item.status === 'submitting' ? { ...item, status: 'unknown' as const } : item);
+    const reports = state.reports.filter(item => item.requestId === requestId);
+    return { requestId, found: Boolean(messages.length || reports.length), messages, reports };
   }
   private schedule(id: string) { setImmediate(() => { void this.deliver(id, undefined, true).catch(() => {}); }); }
   async resume(id: string, actor?: CoordinatorActor) { return this.deliver(id, actor, false); }

@@ -19,13 +19,17 @@ test('a completed Claude Turn accepts steer position corrections through paged r
   const failed = { ...tool, id: 'web-only', command: '', status: 'failed' as const };
   const thought = { id: 'thought', type: 'reasoning' as const, text: 'Thinking after steer' };
   const final = { id: 'final', type: 'agent_message' as const, text: 'Final' };
+  const question = { id: 'positioned-question', questions: [{ title: 'Continue?' }], createdAt: now,
+    status: 'answered' as const, answer: 'Yes', beforeItemIndex: 4 };
   const original: Turn = { ...turn('web', now), nativeTurnId: 'original', items: [tool, failed, thought, final],
+    userInputRequests: [question],
     additionalUserInputs: ['send this', 'send this'], additionalUserInputPositions: [{ beforeItemIndex: 4 }, { beforeItemIndex: 4 }] };
   const split: Turn = { ...turn('steer-native', now), prompt: 'send this' };
   const latest = turn('next', '2026-09-25T00:00:00.000Z');
   const first: Session = { ...base, agentKind: 'claude-code', historyRevision: 'original',
     historyNextCursor: 'before:next', turns: [latest] };
   const corrected: Turn = { ...original, items: [tool, failed, thought, { ...thought, id: 'inserted' }, final],
+    userInputRequests: [{ ...question, beforeItemIndex: 5 }],
     additionalUserInputPositions: [{ beforeItemIndex: 2, itemId: split.id }, { beforeItemIndex: 3, itemId: 'steer-other' }] };
   let displayed = first, refresh = false;
   const coordinator = new HostHistoryCoordinator(() => displayed, value => { displayed = value; }, async cursor => {
@@ -43,6 +47,7 @@ test('a completed Claude Turn accepts steer position corrections through paged r
   assert.deepEqual(displayed.turns[0].items, corrected.items);
   assert.deepEqual(displayed.turns[0].additionalUserInputs, corrected.additionalUserInputs);
   assert.deepEqual(displayed.turns[0].additionalUserInputPositions, corrected.additionalUserInputPositions);
+  assert.deepEqual(displayed.turns[0].userInputRequests, corrected.userInputRequests);
   assert.equal(displayed.turns[0].status, 'completed');
   assert.equal(displayed.historyNextCursor, null);
 
@@ -51,6 +56,7 @@ test('a completed Claude Turn accepts steer position corrections through paged r
   assert.deepEqual(stale.turns.map(turn => turn.id), [original.id, latest.id]);
   assert.deepEqual(stale.turns[0].items, corrected.items);
   assert.deepEqual(stale.turns[0].additionalUserInputPositions, corrected.additionalUserInputPositions);
+  assert.deepEqual(stale.turns[0].userInputRequests, corrected.userInputRequests);
 });
 const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (reason: Error) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };

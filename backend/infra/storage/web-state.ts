@@ -29,8 +29,8 @@ export interface StoredSessionBatch {
 }
 
 export interface WebStateStore {
-  init(): Promise<void>; listProjects(): Promise<Project[]>; listSessions(): Promise<Session[]>;
-  listProjectSessions(projectId: string): Promise<Session[]>;
+  init(): Promise<void>; listProjects(): Promise<Project[]>; listSessions(includeNativeStatus?: boolean): Promise<Session[]>;
+  listProjectSessions(projectId: string, includeNativeStatus?: boolean): Promise<Session[]>;
   getProject(id: string): Promise<Project | undefined>; getSession(id: string): Promise<Session | undefined>;
   getSessionsWithProjects(ids: string[]): Promise<StoredSessionBatch>;
   listQuestionReplies(sessionIds: string[]): Promise<InputRequestRecord[]>;
@@ -228,14 +228,14 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     const [rows] = await this.pool.query<Array<RowDataPacket & Record<string, unknown>>>(`SELECT ${PROJECT_COLUMNS} FROM projects`);
     return rows.map(projectFromRow);
   }
-  async listSessions(): Promise<Session[]> {
+  async listSessions(includeNativeStatus = false): Promise<Session[]> {
     const [rows] = await this.pool.query<Array<RowDataPacket & Record<string, unknown>>>(`SELECT ${SESSION_COLUMNS} FROM sessions`);
-    return this.hydrateSessions(rows);
+    return (await this.hydrateSessionsWithProjects(rows, this.pool, includeNativeStatus)).sessions;
   }
-  async listProjectSessions(projectId: string): Promise<Session[]> {
+  async listProjectSessions(projectId: string, includeNativeStatus = false): Promise<Session[]> {
     const [rows] = await this.pool.query<Array<RowDataPacket & Record<string, unknown>>>(
       `SELECT ${SESSION_COLUMNS} FROM sessions WHERE project_id = ?`, [projectId]);
-    return this.hydrateSessions(rows);
+    return (await this.hydrateSessionsWithProjects(rows, this.pool, includeNativeStatus)).sessions;
   }
   async getSessionsWithProjects(ids: string[]): Promise<StoredSessionBatch> {
     if (!ids.length) return { sessions: [], projects: new Map() };
@@ -248,7 +248,8 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     return (await this.hydrateSessionsWithProjects(rows, executor)).sessions;
   }
 
-  private async hydrateSessionsWithProjects(rows: Array<Record<string, unknown>>, executor: Pick<Pool, 'query'>): Promise<StoredSessionBatch> {
+  private async hydrateSessionsWithProjects(rows: Array<Record<string, unknown>>, executor: Pick<Pool, 'query'>,
+    includeNativeStatus = false): Promise<StoredSessionBatch> {
     // Native threads never hydrate conversation content from the CoCell database.
     const ids = rows.filter(row => row.execution_mode !== 'sandbox').map(row => String(row.id));
     const placeholders = ids.map(() => '?').join(',');
@@ -269,6 +270,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     const sessions = rows.map(row => {
       const decoded = sessionFromRow(row);
       const session = decoded.settings.executionMode === 'sandbox' && decoded.agentKind !== 'claude-code' ? sessionMetadata(decoded) : decoded;
+      if (includeNativeStatus && decoded.status !== 'idle') session.status = decoded.status;
       session.turns = bySession.get(session.id) ?? [];
       const project = session.projectId ? projects.get(session.projectId) : undefined;
       if (project?.sandbox) session.sandbox = project.sandbox;

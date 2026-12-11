@@ -134,7 +134,7 @@ export const test = base.extend({
           data.status = 'archived'; data.archivedAt = now; delete data.sandbox;
           data.completedAt = null;
           delete data.archiveCleanupSourceId; delete data.pendingSandboxCleanup;
-          if (data.workspaceId) data.workspaceBindingStatus = 'unbound';
+          if (data.workspaceId) data.workspaceBindingStatus = 'bound';
           else data.sandboxOperation = operation('archive', 'succeeded');
         } else if (method === 'POST' && path.endsWith('/sandbox/release')) {
           delete data.sandbox;

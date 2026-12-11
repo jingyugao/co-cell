@@ -299,7 +299,7 @@ export interface Session {
   /** Transient Codex history failure; never replaced with a MySQL transcript. */
   historyError?: string;
   /** Current writer of a WSL Claude conversation, observed by the Host Connector. */
-  claudeWriter?: import('./runtime-connector.js').ClaudeWriterState;
+  claudeTerminal?: import('./runtime-connector.js').ClaudeTerminalState;
   title: string;
   settings: Settings;
   status: SessionStatus;

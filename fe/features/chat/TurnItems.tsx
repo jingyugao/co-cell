@@ -35,16 +35,26 @@ export default function TurnItems({ turn, highlightedItemIds, subagents = [], ..
     beforeItemIndex: Math.max(0, Math.min(turn.items.length,
       turn.additionalUserInputPositions?.[index]?.beforeItemIndex ?? turn.items.length)),
   }));
+  const itemIds = new Set(turn.items.map(item => item.id));
+  const { sessionId } = resources;
+  const questions = (turn.userInputRequests ?? []).filter(request => !itemIds.has(request.id)).map(request => ({
+    request,
+    beforeItemIndex: Math.max(0, Math.min(turn.items.length, request.beforeItemIndex ?? turn.items.length)),
+  }));
+  const renderQuestions = (beforeItemIndex: number) => sessionId && questions.filter(question => question.beforeItemIndex === beforeItemIndex)
+    .map(({ request }) => <UserInputCard key={request.id} request={request} sessionId={sessionId} turnId={turn.id}
+      readOnly={resources.readOnly} onAnswered={resources.onUserInputAnswered ?? (() => {})} onNativeAnswer={resources.onNativeAnswer} />);
   const renderInputs = (beforeItemIndex: number) => additionalInputs.filter(input => input.beforeItemIndex === beforeItemIndex)
     .map(input => <div className="user-message additional-user-message" key={`${turn.id}-additional-${input.index}`}><small>追加消息</small><p>{userInputReplyDisplayText(input.text)}</p></div>);
   const boundaries = new Set(turn.compactions?.map(boundary => boundary.beforeItemIndex));
   for (const input of additionalInputs) boundaries.add(input.beforeItemIndex);
+  if (sessionId) for (const question of questions) boundaries.add(question.beforeItemIndex);
   if (subagentIndex >= 0) boundaries.add(subagentIndex);
   return <>
     {groupThreadItems(turn.items, boundaries, mobile).map(group => {
       const index = group.startIndex;
       const first = group.type === 'item' ? group.item : group.items[0];
-      return <Fragment key={first.id}>{renderInputs(index)}{index === subagentIndex && <SubagentConversations agents={subagents} {...resources} />}<CompactionBoundaries turn={turn} index={index} {...resources} />{group.type === 'reasoning'
+      return <Fragment key={first.id}>{renderInputs(index)}{renderQuestions(index)}{index === subagentIndex && <SubagentConversations agents={subagents} {...resources} />}<CompactionBoundaries turn={turn} index={index} {...resources} />{group.type === 'reasoning'
         ? <ReasoningSummary pending={turn.status === 'running' && index + group.items.length === turn.items.length} entries={group.items.map(item => ({ item, timestamp: turn.itemTimestamps?.[item.id] || turn.startedAt, anchorId: `turn-${turn.id}-item-${item.id}`, highlighted: highlightedItemIds?.includes(item.id) }))} {...resources} />
         : group.type === 'tools' ? <ToolCallGroup turnStatus={turn.status} entries={group.items.map(item => ({ item, timestamp: turn.itemTimestamps?.[item.id] || turn.startedAt, anchorId: `turn-${turn.id}-item-${item.id}`, highlighted: highlightedItemIds?.includes(item.id) }))} {...resources} />
         : isCompactionBoundaryItem(turn, index) ? null : <div id={`turn-${turn.id}-item-${group.item.id}`} className={highlightedItemIds?.includes(group.item.id) ? 'billing-item-selected' : undefined}>{resources.sessionId && turn.userInputRequests?.some(request => request.id === group.item.id)
@@ -54,6 +64,6 @@ export default function TurnItems({ turn, highlightedItemIds, subagents = [], ..
     {renderInputs(turn.items.length)}
     <CompactionBoundaries turn={turn} index={turn.items.length} {...resources} />
     {subagentIndex < 0 && <SubagentConversations agents={subagents} {...resources} />}
-    {resources.sessionId && turn.userInputRequests?.filter(request => !turn.items.some(item => item.id === request.id)).map(request => <UserInputCard key={request.id} request={request} sessionId={resources.sessionId!} turnId={turn.id} readOnly={resources.readOnly} onAnswered={resources.onUserInputAnswered ?? (() => {})} onNativeAnswer={resources.onNativeAnswer} />)}
+    {renderQuestions(turn.items.length)}
   </>;
 }

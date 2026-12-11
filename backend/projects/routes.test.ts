@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { RegisteredHostExecution } from '../host-runtimes/execution.js';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
+import { validClaudeRequest } from '../../protocol/cellbox-connector.mjs';
+import type { ProjectOverview } from '../../protocol/project-overview.js';
 import type { AppConfig, Project, ProjectSummary, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { createApp } from '../app.js';
+import { ClaudeBoxClient } from '../execution/claude-box.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { SessionManager } from '../sessions/manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
@@ -26,7 +31,8 @@ test('project overview separates business and runtime status and opts into legac
   await store.saveSession({ ...session, id: 's1', projectId: 'p1', title: 'session', agentKind: 'claude-code',
     threadId: 'thread', status: 'idle', settings: { ...defaults, executionMode: 'sandbox' } });
   await store.saveSession({ ...session, id: 's2', projectId: 'p2', title: 'worker', threadId: null, status: 'running', settings: defaults });
-  await store.saveSession({ ...session, id: 's3', projectId: 'p2', title: 'done', threadId: null, status: 'completed', settings: defaults });
+  await store.saveSession({ ...session, id: 's3', projectId: 'p2', title: 'done', threadId: null, status: 'completed', settings: defaults,
+    turns: [{ id: 'turn', prompt: 'run', images: [], items: [], status: 'completed', startedAt: at, completedAt: observedAt }] });
   let boxPhase = 'failed';
   const runtime = { async querySandboxes(boxes) {
     return boxes.map(value => ({ ...value, phase: boxPhase, status: boxPhase === 'failed' ? 'unavailable' : 'ready', observedAt }));
@@ -44,6 +50,7 @@ test('project overview separates business and runtime status and opts into legac
   assert.deepEqual(first.sessionCounts, { running: 0, idle: 0, unknown: 1 });
   assert.equal(first.activity, 'not_observed');
   assert.equal(first.lastActivityAt, at);
+  assert.equal(first.historyCoverage, 'unavailable');
   assert.equal(first.latestProgress, null);
   assert.equal(first.coordinatorSessionId, null);
   assert.equal(first.generation, 0);
@@ -51,6 +58,8 @@ test('project overview separates business and runtime status and opts into legac
   assert.equal(first.needsAttention, true);
   assert.deepEqual(first.attentionReasons, ['box_failed']);
   assert.equal(second.activity, 'running');
+  assert.equal(second.lastActivityAt, observedAt);
+  assert.equal(second.activitySource, 'stored_turn');
   assert.deepEqual(second.sessionCounts, { running: 1, idle: 1, unknown: 0 });
   assert.equal(second.needsAttention, false);
   boxPhase = 'running';
@@ -67,8 +76,233 @@ test('project overview separates business and runtime status and opts into legac
   const [empty] = await (await app.request('/api/projects/overview?id=p3')).json();
   assert.equal(empty.lastActivityAt, null);
   assert.equal(empty.activity, 'not_observed');
+  assert.equal(empty.activitySource, 'not_observed');
   assert.equal((await app.request('/api/projects/overview?id=missing')).status, 404);
   assert.equal((await app.request('/api/projects/overview?' + Array(101).fill('id=p1').join('&'))).status, 400);
+});
+
+test('concurrent overviews of 1,041 bound Box sessions use stored activity while still observing Host Turns', async () => {
+  const store = new MemoryWebStateStore();
+  const staleAt = '2026-12-09T11:40:09.969Z';
+  const boxAt = '2026-12-10T15:45:00.000Z';
+  const nativeAt = '2026-12-10T15:44:53.058Z';
+  const defaults = { executionMode: 'local', workingDirectory: '/workspace' } as Settings;
+  const project = { workingDirectory: '/workspace', requirementUrl: null, status: 'active' } as const;
+  const session = { id: 'host-session', projectId: 'host', threadId: 'host-thread', title: 'Host Session',
+    startedAt: staleAt, createdAt: staleAt, updatedAt: staleAt, status: 'idle', archivedAt: null, settings: defaults } as const;
+  await store.saveProject({ ...project, id: 'host', name: 'WSL', executionMode: 'local', workspaceId: 'workspace',
+    runtimeId: 'runtime', createdAt: staleAt, updatedAt: staleAt });
+  await store.saveSession({ ...session, turns: [] });
+  await store.saveProject({ ...project, id: 'box', name: 'Box', executionMode: 'sandbox', updatedAt: boxAt, createdAt: staleAt,
+    sandbox: { id: 'box', status: 'ready', template: 'base', workingDirectory: '/workspace' } });
+  for (let i = 0; i < 1_041; i++) {
+    await store.saveSession({ ...session, id: 'box-session-' + i, projectId: 'box', threadId: 'box-thread-' + i,
+      updatedAt: i === 1_040 ? boxAt : staleAt, settings: { ...defaults, executionMode: 'sandbox' }, turns: [] });
+  }
+  const reads: string[] = [];
+  const boxReads: string[] = [];
+  const runtime = {
+    async querySandboxes(boxes) {
+      await delay(30);
+      assert.ok(reads.length, 'Host observation starts before Box discovery completes');
+      return boxes;
+    },
+    async history(session) {
+      boxReads.push(session.id);
+      return { turns: [] };
+    },
+  } satisfies Partial<SandboxRuntime>;
+  const manager = new SessionManager('/unused', defaults, store, runtime as unknown as SandboxRuntime);
+  manager.setRegisteredHostExecution({
+    store: { async list() { return [{ id: 'runtime', status: 'online' }]; } },
+    async history({ id }: { id: string }) {
+      reads.push(id);
+      await delay(80);
+      return { turns: [{ id: 'native-turn', status: 'completed', startedAt: staleAt, completedAt: nativeAt }] };
+    },
+  } as unknown as RegisteredHostExecution);
+  const app = new Hono();
+  installProjectsRoutes(app, manager);
+
+  const requests = ['', '?id=host&includeSessions=true', '?includeSessions=true', '?id=box'];
+  const batches = await Promise.all(requests.map(async query => {
+    const response = await app.request('/api/projects/overview' + query);
+    assert.equal(response.status, 200);
+    return await response.json() as ProjectOverview[];
+  }));
+  assert.equal(boxReads.length, 0);
+  const rows = batches.slice(0, 3).map(batch => batch.find(item => item.id === 'host')!);
+  assert.deepEqual(rows.map(row => row.lastKnownActivityAt), [nativeAt, nativeAt, nativeAt]);
+  assert.ok(rows.every(row => row.activitySource === 'native_turn' && row.historyCoverage === 'complete'));
+  assert.deepEqual(rows.slice(1).map(row => row.sessions?.[0]?.status), ['completed', 'completed']);
+  assert.deepEqual(reads, ['host-session', 'host-session', 'host-session']);
+  for (const batch of [batches[0], batches[2], batches[3]]) {
+    const box = batch.find(item => item.id === 'box')!;
+    assert.equal(box.runtime.status, 'ready');
+    assert.equal(box.sessionCount, 1_041);
+    assert.equal(box.lastKnownActivityAt, boxAt);
+    assert.equal(box.activitySource, 'session_metadata');
+    assert.equal(box.historyCoverage, 'not_observed');
+    assert.equal(box.observedAt, null);
+  }
+  assert.equal((await app.request('/api/projects/overview?refreshHistory=true')).status, 400);
+  const refreshed = await app.request('/api/projects/overview?id=box&refreshHistory=true');
+  assert.equal(refreshed.status, 200);
+  assert.equal(boxReads.length, 16);
+  assert.equal(boxReads[0], 'box-session-1040');
+  const [box] = await refreshed.json();
+  assert.equal(box.historyCoverage, 'partial');
+  assert.ok(box.observedAt);
+});
+
+test('default overview follows bound workers and pending request IDs across a handoff without reading history', async () => {
+  const store = new MemoryWebStateStore();
+  const at = '2026-12-11T01:00:00Z', finishedAt = '2026-12-11T01:00:15Z';
+  const settings = { executionMode: 'sandbox', workingDirectory: '/workspace' } as Settings;
+  const sandbox = { id: 'box', status: 'ready', template: 'base', workingDirectory: '/workspace' } as const;
+  const nativeClaude = '20000000-0000-4000-8000-000000000001';
+  await store.saveProject({ id: 'p', name: 'Handoff', status: 'active', requirementUrl: null, sandbox,
+    executionMode: 'sandbox', workingDirectory: '/workspace', createdAt: at, updatedAt: at, coordinator: {
+      coordinatorSessionId: 'old', generation: 1,
+      handoff: { handoffId: 'handoff', documentRef: 'handoff.md', targetSessionId: 'next', generation: 1 },
+      participants: ['old', 'next', 'claude', 'codex', 'stored', 'archived', 'foreign'].map(sessionId => ({ sessionId, joinedAt: at, inboxStart: at })),
+      messages: [
+        { kind: 'handoff', messageId: 'handoff-message', requestId: 'handoff', sessionId: 'old', message: 'Handoff', status: 'accepted', generation: 1, createdAt: at },
+        { kind: 'message', messageId: 'queued', requestId: 'pending-one', sourceSessionId: 'claude', message: 'Request', status: 'queued', createdAt: at },
+        { kind: 'message', messageId: 'accepted', requestId: 'pending-two', sourceSessionId: 'codex', message: 'Request', status: 'accepted', createdAt: at },
+        { kind: 'message', messageId: 'reported', requestId: 'answered', message: 'Request', status: 'accepted', createdAt: at },
+      ],
+      reports: [{ sessionId: 'old', generation: 1, requestId: 'answered', summary: 'Done', activity: 'completed', blockers: [], reportedAt: at }],
+    } });
+  for (const id of ['old', 'next', 'claude', 'codex', 'stored', 'unrelated', 'archived', 'foreign']) {
+    await store.saveSession({ id, projectId: id === 'foreign' ? 'other' : 'p', agentKind: id === 'codex' ? 'codex' : 'claude-code',
+      title: id, status: 'unknown', threadId: id, archivedAt: id === 'archived' ? at : null, createdAt: at, startedAt: at,
+      updatedAt: at, settings, turns: id === 'stored' ? [{ id: 'stored-turn', status: 'running', prompt: 'Run', items: [], images: [], startedAt: at }] : [] });
+  }
+  let done = false;
+  const reads: string[] = [];
+  const runtime = { async querySandbox(box) { return box; }, async history() { assert.fail('must not read Box history'); },
+    async nativeRequest(session, method, params) {
+      reads.push(session.id);
+      assert.equal(session.sandbox?.id, 'box');
+      assert.equal(method, 'thread/turns/list');
+      assert.deepEqual(params, { threadId: 'codex', itemsView: 'notLoaded', sortDirection: 'desc', limit: 1 });
+      return { data: [{ id: 'codex-turn', status: done ? 'completed' : 'inProgress', startedAt: Date.parse(at) / 1000,
+        completedAt: done ? Date.parse(finishedAt) / 1000 : null }] };
+    } } satisfies Partial<SandboxRuntime>;
+  const manager = new SessionManager('/unused', settings, store, runtime as unknown as SandboxRuntime);
+  manager.setClaudeRuntime(new ClaudeBoxClient(async () => assert.fail('must use the bound Box'), undefined, undefined, async (box, path) => {
+    assert.equal(box, 'box');
+    assert.ok(validClaudeRequest({ path, method: 'GET', headers: {} }), 'the Box Connector must accept the activity request');
+    const match = /^\/sessions\/(claude|stored)\/binding\?activity=true$/.exec(path);
+    assert.ok(match, path);
+    reads.push(match[1]);
+    if (match[1] === 'stored') return new Response(null, { status: 503 });
+    return Response.json({ threadId: nativeClaude, turnId: 'claude-turn', status: done ? 'completed' : 'running',
+      activityAt: done ? finishedAt : at });
+  }));
+  const app = new Hono();
+  installProjectsRoutes(app, manager);
+  const get = async (include = '') => (await (await app.request('/api/projects/overview?id=p' + include)).json())[0];
+  const during = await get();
+  assert.equal(during.activeWorkerCount, 3);
+  assert.equal(during.sessions, undefined);
+  assert.deepEqual(Object.fromEntries(during.workers.map((w: { sessionId: string }) => [w.sessionId, w])), {
+    claude: { sessionId: 'claude', threadId: nativeClaude, turnId: 'claude-turn', status: 'running', activityAt: at },
+    codex: { sessionId: 'codex', threadId: 'codex', turnId: 'codex-turn', status: 'running', activityAt: new Date(at).toISOString() },
+    stored: { sessionId: 'stored', threadId: 'stored', turnId: 'stored-turn', status: 'running', activityAt: at },
+  });
+  assert.deepEqual(during.pendingRequests, [
+    { requestId: 'pending-one', status: 'queued', sourceSessionId: 'claude' },
+    { requestId: 'pending-two', status: 'accepted', sourceSessionId: 'codex' },
+  ]);
+  assert.equal(during.historyCoverage, 'not_observed');
+  assert.deepEqual([...reads].sort(), ['claude', 'codex', 'stored']);
+  await store.mutateProject('p', project => {
+    const state = project.coordinator!;
+    delete state.handoff;
+    state.coordinatorSessionId = 'next';
+    state.generation++;
+    state.messages[1].status = 'submitting';
+  });
+  const switched = await get();
+  assert.deepEqual(switched.workers.find((w: { sessionId: string }) => w.sessionId === 'codex'),
+    during.workers.find((w: { sessionId: string }) => w.sessionId === 'codex'));
+  done = true;
+  const after = await get('&includeSessions=true');
+  assert.equal(after.activeWorkerCount, 1);
+  assert.equal(after.workers.find((w: { sessionId: string }) => w.sessionId === 'claude').status, 'completed');
+  assert.equal(after.sessions.find((s: { id: string }) => s.id === 'claude').status, 'completed');
+  assert.equal(after.sessions.find((s: { id: string }) => s.id === 'unrelated').status, 'unknown');
+  assert.deepEqual(after.workers.find((w: { sessionId: string }) => w.sessionId === 'codex'),
+    { sessionId: 'codex', threadId: 'codex', turnId: 'codex-turn', status: 'completed', activityAt: new Date(finishedAt).toISOString() });
+  assert.deepEqual(after.pendingRequests.map(({ status }: { status: string }) => status), ['submitting', 'accepted']);
+  assert.deepEqual([...reads].sort(), ['claude', 'claude', 'claude', 'codex', 'codex', 'codex', 'stored', 'stored', 'stored']);
+});
+
+test('overview exposes partial, unavailable and offline native history separately from the last known time', async () => {
+  const store = new MemoryWebStateStore();
+  const oldAt = '2026-12-10T15:59:00Z';
+  const storedAt = '2026-12-10T15:59:30Z';
+  const newAt = '2026-12-10T16:00:30Z';
+  const defaults = { executionMode: 'local', workingDirectory: '/workspace' } as Settings;
+  await store.saveProject({ id: 'host', name: 'WSL', workingDirectory: '/workspace', requirementUrl: null,
+    executionMode: 'local', workspaceId: 'workspace', runtimeId: 'runtime', createdAt: oldAt, updatedAt: oldAt });
+  const turn = { id: 'turn', status: 'completed' as const, startedAt: oldAt, completedAt: storedAt, items: [], images: [], prompt: '' };
+  const saved = { id: 'saved', projectId: 'host', threadId: 'old-thread', title: 'Saved', startedAt: oldAt,
+    createdAt: oldAt, updatedAt: oldAt, agentKind: 'claude-code', status: 'idle', archivedAt: null, settings: defaults } as const;
+  await store.saveSession({ ...saved, turns: [turn] });
+  await store.saveSession({ ...saved, id: 'native', threadId: 'new-thread', turns: [] });
+  let status = 'online';
+  let missing = new Set(['saved', 'native']);
+  let reads = 0;
+  const manager = new SessionManager('/unused', defaults, store);
+  manager.setRegisteredHostExecution({
+    store: { async list() { return [{ id: 'runtime', status }]; } },
+    async history({ id }: { id: string }) {
+      reads++;
+      if (missing.has(id)) throw new Error('native history unavailable');
+      return { turns: [{ ...turn, completedAt: id === 'saved' ? oldAt : newAt }] };
+    },
+  } as unknown as RegisteredHostExecution);
+  const app = new Hono();
+  installProjectsRoutes(app, manager);
+  const read = async () => {
+    const response = await app.request('/api/projects/overview?id=host&includeSessions=true');
+    assert.equal(response.status, 200);
+    return (await response.json())[0];
+  };
+  const lost = await read();
+  assert.equal(lost.runtime.status, 'online');
+  assert.equal(lost.lastKnownActivityAt, storedAt);
+  assert.equal(lost.lastActivityAt, storedAt);
+  assert.equal(lost.activitySource, 'stored_turn');
+  assert.equal(lost.historyCoverage, 'unavailable');
+  assert.equal(lost.observedAt, null);
+  assert.equal(lost.sessionCounts.unknown, 2);
+
+  status = 'offline';
+  reads = 0;
+  const offline = await read();
+  assert.equal(reads, 0);
+  assert.equal(offline.runtime.status, 'offline');
+  assert.equal(offline.historyCoverage, 'unavailable');
+  assert.equal(offline.lastKnownActivityAt, storedAt);
+  assert.equal(offline.observedAt, null);
+
+  status = 'online';
+  missing.delete('saved');
+  const partial = await read();
+  assert.equal(partial.historyCoverage, 'partial');
+  assert.equal(partial.lastKnownActivityAt, storedAt);
+  assert.equal(partial.activitySource, 'stored_turn');
+  const restoredAfter = Date.now();
+  missing.clear();
+  const restored = await read();
+  assert.equal(restored.historyCoverage, 'complete');
+  assert.equal(restored.activitySource, 'native_turn');
+  assert.equal(restored.lastKnownActivityAt, newAt);
+  assert.ok(Date.parse(restored.observedAt) >= restoredAfter);
 });
 
 function fixture(upstream: (request: Request) => Response, filePath = '/workspace/test.html') {

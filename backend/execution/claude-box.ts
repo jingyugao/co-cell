@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { constants as bufferConstants } from 'node:buffer';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
-import type { Session, Turn } from '../../protocol/types.js';
+import type { Session, SessionStatus, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
 import { claudeBackgroundLog, claudeBackgroundPath, claudeBackgroundTasks, type ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
@@ -13,6 +13,7 @@ type ServiceAccess = (box: string, port: number) => Promise<{url: string; header
 export type ClaudeBoxTransport = (box: string, path: string, options: RequestInit) => Promise<Response | undefined>;
 interface Snapshot {
   threadId: string | null;
+  status?: SessionStatus;
   turns: Turn[];
   nextCursor?: string | null;
   historyRevision?: string;
@@ -20,6 +21,8 @@ interface Snapshot {
   hasQueuedAnswers?: boolean;
 }
 const bindingSchema = z.object({ threadId: z.guid().nullable() });
+const activitySchema = bindingSchema.extend({ turnId: z.string().optional(), activityAt: z.string().optional(),
+  status: z.enum(['idle', 'running', 'completed', 'failed', 'cancelled', 'unknown']) });
 const snapshotFragment = bindingSchema.extend({ fragment: z.string().max(700_000).regex(/^[A-Za-z0-9+/]+={0,2}$/),
   nextFragment: z.string().max(4096).nullable() });
 export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
@@ -138,6 +141,13 @@ export class ClaudeBoxClient {
     const binding = bindingSchema.safeParse(data);
     if (!binding.success) throw new HttpError(502, 'Claude 会话绑定无效');
     return binding.data;
+  }
+
+  async activity(box: string, session: string, signal: AbortSignal) {
+    const response = await this.request(box, '/sessions/' + encodeURIComponent(session) + '/binding?activity=true', { signal });
+    const activity = activitySchema.safeParse(await response.json());
+    if (!activity.success) throw new HttpError(502, 'Claude 会话活动响应无效');
+    return activity.data;
   }
 
   async verify(box: string, session: string) {

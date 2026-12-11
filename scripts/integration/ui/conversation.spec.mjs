@@ -291,6 +291,22 @@ test('Claude host-owned running turns do not display Codex receipt warnings', as
   await expect(page.locator('.assistant-header')).toContainText('正在处理你的任务');
 });
 
+test('a Claude question renders at its saved position instead of after later work', async ({ page, ui }) => {
+  await ui.complete('paused');
+  const session = ui.sessions.get('old-session');
+  session.agentKind = 'claude-code';
+  session.status = 'completed';
+  const request = { id: 'permission-1', questions: [{ title: 'Run this command?', options: ['Yes', 'No'] }],
+    status: 'answered', answer: 'Yes', createdAt: session.createdAt, beforeItemIndex: 1, blocking: true };
+  session.turns = [{ id: 'question-position', prompt: '按顺序执行', images: [], status: 'completed',
+    startedAt: session.createdAt, completedAt: session.createdAt,
+    items: [{ id: 'before', type: 'agent_message', text: '问题之前' }, { id: 'after', type: 'agent_message', text: '问题之后' }],
+    userInputRequests: [request] }];
+  await page.goto('/sessions/old-session');
+  await expect(page.locator('.turn-items .agent-message, .turn-items .user-input-card'))
+    .toHaveText([/问题之前/, /已回答Yes/, /问题之后/]);
+});
+
 test('a queued Claude answer stays visible while delivery status changes', async ({ page, ui }) => {
   await ui.complete('paused');
   const session = ui.sessions.get('old-session');

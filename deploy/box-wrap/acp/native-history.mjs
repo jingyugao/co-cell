@@ -82,8 +82,8 @@ export async function readClaudeNativeHistory(configDirectory, cwd, sessionId) {
   return value;
 }
 
-/** Inspect the latest conversational record and its ancestry for a writer handoff. */
-export async function readClaudeConversationHead(configDirectory, cwd, sessionId, ancestor, { capture = false, baseline } = {}) {
+/** Validate the transcript and identify the native input appended by a web turn. */
+export async function readClaudeConversationHead(configDirectory, cwd, sessionId, { capture = false, baseline } = {}) {
   const { value } = await readTranscript(transcriptPath(configDirectory, cwd, sessionId), bytes => {
     const parents = new Map();
     const candidates = new Set();
@@ -96,18 +96,20 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
     for (const record of records) {
       const index = recordCount++;
       if (record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
-      if (appended && index >= (baseline?.recordCount ?? 0) && record.type === 'user' && !record.isMeta
-        && record.turnOrigin !== 'task_notification'
-        && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())) {
-        if (!parents.has(record.uuid)) candidates.add(record.uuid);
-        else candidates.add(undefined);
+      if (appended) {
+        if (index >= (baseline?.recordCount ?? 0) && record.type === 'user' && !record.isMeta
+          && record.turnOrigin !== 'task_notification'
+          && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())) {
+          candidates.add(parents.has(record.uuid) ? undefined : record.uuid);
+        }
+        parents.set(record.uuid, record.parentUuid ?? record.logicalParentUuid);
       }
-      parents.set(record.uuid, record.parentUuid ?? record.logicalParentUuid);
       if (record.type === 'user' || record.type === 'assistant') headUuid = record.uuid;
     }
-    if (!headUuid && !capture) throw new Error('无法确认 Claude 会话父链');
-    const checkpoint = capture ? { size: bytes.length, digest: digest(bytes), recordCount } : undefined;
-    if (!ancestor && !appended) return { headUuid, follows: true, checkpoint };
+    if (!headUuid && !capture) throw new Error('无法确认 Claude 会话记录');
+    if (capture) return { checkpoint: { headUuid, size: bytes.length, digest: digest(bytes), recordCount } };
+    if (!appended) return { headUuid };
+    const ancestor = baseline?.headUuid;
     const seen = new Set();
     let node = headUuid;
     while (node && parents.has(node) && !seen.has(node) && node !== ancestor) {
@@ -117,7 +119,7 @@ export async function readClaudeConversationHead(configDirectory, cwd, sessionId
     const follows = ancestor ? node === ancestor : !node;
     const [candidate] = candidates;
     const nativeTurnId = follows && candidates.size === 1 && seen.has(candidate) ? candidate : undefined;
-    return { headUuid, follows, checkpoint, nativeTurnId };
+    return { headUuid, nativeTurnId };
   });
   return value;
 }
@@ -221,20 +223,30 @@ function descendsFrom(parents, node, ancestor) {
   return false;
 }
 
-function notificationPrompt(content) {
-  const header = content?.find(part => part?.type === 'text')?.text;
-  if (typeof header !== 'string' || !header.startsWith('<task-notification>')) return '后台任务通知';
-  const metadata = header.slice(0, 1024).split(/<(?:summary|result)>/, 1)[0];
-  const task = /<task-id>([a-z0-9_-]{1,32})<\/task-id>/i.exec(metadata)?.[1];
-  const status = /<status>(completed|failed|stopped|killed|cancelled|canceled)<\/status>/i.exec(metadata)?.[1]?.toLowerCase();
-  const labels = { completed: '已完成', failed: '失败', stopped: '已停止', killed: '已终止', cancelled: '已取消', canceled: '已取消' };
-  return ['后台任务通知', task, labels[status]].filter(Boolean).join(' · ');
+const taskIdPattern = /^[a-z0-9][a-z0-9_-]{0,95}$/i;
+const notificationLabels = new Map(Object.entries({ completed: '已完成', failed: '失败', stopped: '已停止', killed: '已终止',
+  cancelled: '已取消' }));
+const taskStatusAliases = new Map(Object.entries({ working: 'running', blocked: 'waiting', done: 'completed', error: 'failed',
+  canceled: 'cancelled' }));
+export const terminalClaudeTaskStatus = status => notificationLabels.has(status);
+export function claudeTaskStatus(value) {
+  if (typeof value !== 'string') return;
+  const status = value.toLowerCase();
+  return taskStatusAliases.get(status) ?? (terminalClaudeTaskStatus(status) || status === 'running' || status === 'waiting' ? status : undefined);
+}
+
+function mergeTaskStatus(current, next) {
+  if (next === 'cancelled' && (current === 'stopped' || current === 'killed')) return next;
+  return terminalClaudeTaskStatus(current) ? current : next ?? current;
 }
 
 function notificationFields(header) {
-  const field = name => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i').exec(header)?.[1]?.trim() || undefined;
-  return { id: field('task-id'), status: field('status'), outputFile: field('output-file'),
-    summary: field('summary'), result: field('result') };
+  if (typeof header !== 'string' || !header.startsWith('<task-notification>')) return {};
+  const metadata = header.split(/<(?:summary|result)>/i, 1)[0];
+  const field = (name, source = metadata) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i').exec(source)?.[1]?.trim() || undefined;
+  const id = field('task-id');
+  return { id: taskIdPattern.test(id ?? '') ? id : undefined, status: field('status')?.toLowerCase(), toolUseId: field('tool-use-id'),
+    outputFile: field('output-file'), summary: field('summary', header), result: field('result', header) };
 }
 
 function launchedTask(record, tools) {
@@ -248,9 +260,67 @@ function launchedTask(record, tools) {
     const agentId = tool && /^(?:\*\*Async agent\*\*|Async agent) launched successfully[.\s]/.test(output)
       ? /^agentId:\s*([a-z0-9_-]+)\b/im.exec(output)?.[1] : undefined;
     const id = result?.backgroundTaskId ?? (result?.isAsync === true ? result.agentId : agentId);
-    if (id) return { id, description: result?.description ?? tool,
-      outputFile: result?.outputFile ?? result?.output_file ?? /^output_file:[ \t]*(.+)$/m.exec(output)?.[1]?.trim() };
+    if (tool && typeof id === 'string' && taskIdPattern.test(id)) return { id, toolUseId: part.tool_use_id, description: result?.description ?? tool,
+      outputFile: result?.outputFile ?? result?.output_file ?? /^output_file:[ \t]*(.+)$/m.exec(output)?.[1]?.trim()
+        ?? /^Command running in background with ID: \S+\. Output is being written to: (\S+?)\.(?:\s|$)/.exec(output)?.[1] };
   }
+}
+
+function taskRecordReader() {
+  const tools = new Map(), stops = new Map(), launches = new Map();
+  return record => {
+    const event = record.type === 'system' ? record.subtype : record.type;
+    const content = contentParts(record);
+    if (record.type === 'assistant') {
+      for (const part of content ?? []) {
+        if (part?.type !== 'tool_use' || typeof part.id !== 'string') continue;
+        if (['Bash', 'Agent', 'Task'].includes(part.name)) {
+          tools.set(part.id, typeof part.input?.description === 'string' ? part.input.description.slice(0, 512) : part.name);
+        } else if (part.name === 'TaskStop' && taskIdPattern.test(part.input?.task_id ?? '')) {
+          stops.set(part.id, part.input.task_id);
+        }
+      }
+      return;
+    }
+    const explicit = record.type === 'user' && record.turnOrigin === 'task_notification';
+    const attachment = record.type === 'attachment' && record.attachment?.type === 'queued_command'
+      && record.attachment.commandMode === 'task-notification' && record.attachment.origin?.kind === 'task-notification';
+    const queued = record.type === 'queue-operation' && record.operation === 'enqueue' && record.sessionId;
+    if (explicit || attachment || queued) {
+      const fields = notificationFields(queued ? record.content : attachment ? record.attachment.prompt
+        : content?.find(part => part?.type === 'text')?.text);
+      const launch = launches.get(fields.id);
+      // A plain queue entry must match its native launch and tool use.
+      if (queued && (!launch?.toolUseId || fields.toolUseId !== launch.toolUseId)) return;
+      return { ...fields, status: claudeTaskStatus(fields.status), notice: true, explicit, attachment, queued,
+        outputFile: queued ? launch.outputFile : fields.outputFile };
+    }
+    if (event === 'task_started' || event === 'task_progress' || event === 'task_notification') {
+      const id = record.task_id ?? record.taskId;
+      if (typeof id !== 'string' || !taskIdPattern.test(id)) return;
+      const item = { id, description: record.description, status: claudeTaskStatus(record.status),
+        outputFile: record.output_file ?? record.outputFile, summary: record.summary, sessionId: record.task_session_id ?? record.taskSessionId };
+      if (event === 'task_started') launches.set(id, { ...launches.get(id), ...item, toolUseId: record.tool_use_id ?? launches.get(id)?.toolUseId });
+      return { ...item, notice: event === 'task_notification', started: event === 'task_started' };
+    }
+    if (record.type !== 'user') return;
+    for (const part of content ?? []) {
+      if (part?.type !== 'tool_result') continue;
+      const id = stops.get(part.tool_use_id);
+      if (!id) continue;
+      stops.delete(part.tool_use_id);
+      const result = record.toolUseResult;
+      if (!part.is_error && launches.has(id) && result?.task_id === id
+        && (result.message === 'Successfully stopped task: ' + id || result.message?.startsWith?.('Successfully stopped task: ' + id + ' ('))) {
+        return { id, status: 'cancelled', notice: true };
+      }
+    }
+    const launch = launchedTask(record, tools);
+    if (launch) {
+      launches.set(launch.id, launch);
+      return { ...launch, started: true };
+    }
+  };
 }
 
 /** Task metadata from the same verified transcript as conversation history. */
@@ -259,49 +329,29 @@ export function createClaudeTaskHistoryReader(configDirectory) {
   return async (cwd, sessionId) => {
     const path = transcriptPath(configDirectory, cwd, sessionId);
     const entry = await readTranscript(path, bytes => {
-      const tasks = new Map(), tools = new Map();
+      const tasks = new Map();
+      const readTask = taskRecordReader();
       for (const record of transcriptRecords(bytes, cwd, sessionId, true)) {
         if (record.isSidechain || record.sessionId !== sessionId) continue;
-        const event = record.type === 'system' ? record.subtype : record.type;
-        let item;
-        if (record.type === 'assistant') {
-          for (const part of contentParts(record) ?? []) {
-            if (part?.type !== 'tool_use' || !['Agent', 'Task', 'Bash'].includes(part.name) || typeof part.id !== 'string') continue;
-            const description = part.input?.description;
-            tools.set(part.id, typeof description === 'string' ? description.slice(0, 512) : part.name);
-            if (tools.size > 500) tools.delete(tools.keys().next().value);
-          }
-        } else if (event === 'task_started' || event === 'task_progress' || event === 'task_notification') {
-          item = { id: record.task_id ?? record.taskId, description: record.description, status: record.status,
-            outputFile: record.output_file ?? record.outputFile, summary: record.summary, sessionId: record.task_session_id ?? record.taskSessionId };
-        } else if (record.type === 'user' && record.turnOrigin === 'task_notification') {
-          const header = contentParts(record)?.find(part => part?.type === 'text')?.text;
-          if (typeof header === 'string' && header.startsWith('<task-notification>')) item = notificationFields(header);
-        } else if (record.type === 'user') item = launchedTask(record, tools);
-        if (typeof item?.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,95}$/i.test(item.id)) continue;
+        const item = readTask(record);
+        if (!item?.id) continue;
         const task = tasks.get(item.id) ?? { id: item.id, sessionId, cwd };
-        const terminal = event === 'task_notification' || record.turnOrigin === 'task_notification';
+        const status = mergeTaskStatus(task.status, item.status);
         if (validTimestamp(record.timestamp)) {
-          if (event === 'task_started' && task.status && !['running', 'waiting'].includes(task.status)) {
-            delete task.startedAt;
-            delete task.status;
-            delete task.summary;
-          }
-          if (!terminal && !task.startedAt) task.startedAt = record.timestamp;
-          task.lastActivityAt = record.timestamp;
+          if (item.started && !task.startedAt && !terminalClaudeTaskStatus(task.status)) task.startedAt = record.timestamp;
+          if (!terminalClaudeTaskStatus(task.status) || terminalClaudeTaskStatus(item.status))
+            task.lastActivityAt = record.timestamp;
         }
         if (typeof item.description === 'string') task.description = item.description.slice(0, 512);
-        if (typeof item.status === 'string') task.status = item.status;
-        if (typeof (item.summary ?? item.result) === 'string') task.summary = (item.summary ?? item.result).slice(0, 512);
+        task.status = status;
+        if (status === item.status && typeof (item.summary ?? item.result) === 'string') task.summary = (item.summary ?? item.result).slice(0, 512);
         if (idPattern.test(item.sessionId ?? '')) task.childSessionId = item.sessionId;
         if (typeof record.cwd === 'string' && isAbsolute(record.cwd)) task.cwd = record.cwd;
         if (typeof item.outputFile === 'string' && item.outputFile.length <= 4096) {
           task.outputFile = item.outputFile;
           task.outputCwd = task.cwd;
         }
-        tasks.delete(task.id);
         tasks.set(task.id, task);
-        if (tasks.size > 100) tasks.delete(tasks.keys().next().value);
       }
       return [...tasks.values()];
     }, cache.get(path), 64 * 1024 * 1024);
@@ -314,20 +364,39 @@ export function createClaudeTaskHistoryReader(configDirectory) {
 
 function projectNotifications(records) {
   const nodes = new Map();
-  const inputs = [];
+  const notices = new Map();
+  const readTask = taskRecordReader();
   for (const record of records) {
-    if (record.isSidechain || !idPattern.test(record.uuid ?? '')) continue;
+    if (record.isSidechain) continue;
     const content = contentParts(record);
-    const notification = record.type === 'user' && record.turnOrigin === 'task_notification';
-    const input = record.type === 'user' && (notification || content?.some(part => part && part.type !== 'tool_result'));
+    const explicit = record.type === 'user' && record.turnOrigin === 'task_notification';
     const assistant = record.type === 'assistant';
-    const node = { id: record.uuid, parent: record.parentUuid ?? record.logicalParentUuid, input, content,
+    const hasUuid = idPattern.test(record.uuid ?? '');
+    const fields = readTask(record);
+    const { id, status, outputFile } = fields ?? {};
+    const nativeInput = hasUuid && (explicit || fields?.attachment && terminalClaudeTaskStatus(status) && id);
+    const notification = validTimestamp(record.timestamp) && (nativeInput || fields?.notice && id && terminalClaudeTaskStatus(status));
+    const key = id ?? record.uuid;
+    if (notification) {
+      const notice = notices.get(key) ?? { id: nativeInput ? record.uuid : 'claude-task:' + id, timestamp: record.timestamp, inputs: [] };
+      notice.status = mergeTaskStatus(notice.status, status);
+      notice.prompt = ['后台任务通知', id, notificationLabels.get(notice.status)].filter(Boolean).join(' · ');
+      if (notice.status === status) {
+        notice.summary = fields?.summary ?? notice.summary;
+        notice.result = fields?.result ?? notice.result;
+      }
+      notice.outputFile = outputFile ?? notice.outputFile;
+      notices.set(key, notice);
+    }
+    if (!hasUuid) continue;
+    const input = Boolean(nativeInput && notification) || (record.type === 'user' && !record.isMeta && content?.some(part => part && part.type !== 'tool_result'));
+    const node = { id: record.uuid, parent: record.parentUuid ?? record.logicalParentUuid, input, content, explicit,
       timestamp: record.timestamp, messageId: assistant ? record.message?.id : undefined,
       text: assistant ? content?.filter(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim()).map(part => part.text) : undefined,
       terminal: assistant && record.message?.stop_reason === 'end_turn',
-      prompt: notification && validTimestamp(record.timestamp) ? notificationPrompt(content) : undefined };
+      notice: nativeInput && notification ? notices.get(key) : undefined };
     nodes.set(node.id, node);
-    if (node.prompt) inputs.push(node);
+    node.notice?.inputs.push(node);
   }
   // A new user input is a boundary. Follow native parents, including tool results.
   const owners = new Map(), endings = new Map();
@@ -339,37 +408,40 @@ function projectNotifications(records) {
     }
     const owner = current?.input ? current : owners.get(current?.id);
     for (const id of path) owners.set(id, owner);
-    if (owner?.prompt) {
+    if (owner?.notice) {
       const previous = endings.get(owner);
       if (!previous?.terminal || node.terminal) endings.set(owner, node);
     }
   }
   const turns = [];
-  for (const input of inputs) {
-    const end = endings.get(input), branch = [];
-    for (let node = end; node && node !== input; node = nodes.get(node.parent)) branch.push(node);
-    branch.reverse();
+  for (const { id, timestamp, prompt, summary, result, outputFile, inputs } of notices.values()) {
     const messages = new Map();
-    for (const { id, messageId, text } of branch) {
-      if (!text?.length) continue;
-      const key = typeof messageId === 'string' && messageId ? 'agent_message_chunk:' + messageId : 'native-notification:' + id;
-      if (!messages.has(key)) messages.set(key, new Set());
-      for (const part of text) messages.get(key).add(part);
-    }
-    const header = input.content?.find(part => part?.type === 'text')?.text ?? '';
-    const { summary, result, outputFile } = notificationFields(header);
-    const reports = [];
-    for (const node of branch) for (const part of node.content ?? []) {
-      if (part?.type === 'tool_result') {
-        const text = typeof part.content === 'string' ? part.content : part.content?.filter(p => p?.type === 'text').map(p => p.text).join('\n');
-        if (text && !reports.includes(text)) reports.push(text);
+    const reports = new Set();
+    let completedAt;
+    for (const input of inputs) {
+      const end = endings.get(input), branch = [];
+      for (let node = end; node && node !== input; node = nodes.get(node.parent)) branch.push(node);
+      // An inline attachment can precede the foreground Turn's end_turn.
+      if (input.explicit && end?.terminal && validTimestamp(end.timestamp)) completedAt = end.timestamp;
+      for (const node of branch.reverse()) {
+        if (node.text?.length) {
+          const key = typeof node.messageId === 'string' && node.messageId ? 'agent_message_chunk:' + node.messageId : 'native-notification:' + node.id;
+          if (!messages.has(key)) messages.set(key, new Set());
+          for (const text of node.text) messages.get(key).add(text);
+        }
+        for (const part of node.content ?? []) {
+          if (part?.type !== 'tool_result') continue;
+          const text = typeof part.content === 'string' ? part.content : Array.isArray(part.content)
+            ? part.content.filter(p => p?.type === 'text').map(p => p.text).join('\n') : undefined;
+          if (text) reports.add(text);
+        }
       }
     }
-    turns.push({ id: input.id, turnOrigin: 'task_notification', prompt: input.prompt, images: [], status: 'completed',
-      taskNotification: { reporting: end?.terminal ? 'completed' : 'incomplete', summary, result, report: reports.join('\n\n') || undefined },
+    turns.push({ id, turnOrigin: 'task_notification', prompt, images: [], status: 'completed',
+      taskNotification: { reporting: completedAt ? 'completed' : 'incomplete', summary, result, report: [...reports].join('\n\n') || undefined },
       outputFile,
-      items: [...messages].map(([id, parts]) => ({ id, type: 'agent_message', text: [...parts].join('\n\n') })),
-      startedAt: input.timestamp, ...(end?.terminal && validTimestamp(end.timestamp) ? { completedAt: end.timestamp } : {}) });
+      items: [...messages].map(([itemId, parts]) => ({ id: itemId, type: 'agent_message', text: [...parts].join('\n\n') })),
+      startedAt: timestamp, ...(completedAt ? { completedAt } : {}) });
   }
   return turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 }
@@ -578,7 +650,13 @@ function mergeLinkedItems(turn, nativeParts, sources) {
   const slot = previous < 0 ? web.length : previous + 1;
   insertions[slot] = insertions[slot].concat(pending);
   const items = insertions.flatMap((items, index) => index < merged.length ? [...items, merged[index]] : items);
-  if (!turn.additionalUserInputPositions?.length) return { items };
+  const userInputRequests = turn.userInputRequests?.map(request => {
+    if (!request.beforeItemIndex) return request;
+    const anchor = merged[request.beforeItemIndex - 1];
+    const beforeItemIndex = items.indexOf(anchor) + 1;
+    return beforeItemIndex ? { ...request, beforeItemIndex } : request;
+  });
+  if (!turn.additionalUserInputPositions?.length) return { items, userInputRequests };
   const itemIndexes = new Map(items.map((item, index) => [item, index]));
   const firstAfter = new Map();
   let next;
@@ -598,7 +676,7 @@ function mergeLinkedItems(turn, nativeParts, sources) {
     return { ...position, beforeItemIndex: successor ?? (itemId && index < web.length
       ? itemIndexes.get(merged[index]) : index ? itemIndexes.get(merged[index - 1]) + 1 : 0) };
   });
-  return { items, additionalUserInputPositions };
+  return { items, userInputRequests, additionalUserInputPositions };
 }
 
 /** Preserve ACP turns and their control state, while inserting native terminal turns. */

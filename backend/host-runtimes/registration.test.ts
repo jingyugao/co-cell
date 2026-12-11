@@ -15,7 +15,7 @@ import { getRequestListener } from '@hono/node-server';
 import type { Pool } from 'mysql2/promise';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connectorV1 as v1, type HostRuntimeSummary, type WorkspaceRegistration } from '../../protocol/runtime-connector.js';
-import type { AppConfig } from '../../protocol/types.js';
+import type { AppConfig, Turn } from '../../protocol/types.js';
 import { createApp } from '../app.js';
 import { PROJECT_COLUMNS, SESSION_COLUMNS } from '../infra/storage/relational-records.js';
 import { MySqlWebStateStore } from '../infra/storage/web-state.js';
@@ -165,8 +165,8 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const ids = { codex: '146d790c-2d23-4537-98a5-55033dc8a193', 'claude-code': 'b700757a-276e-4947-b4b0-0a514a84eb45' };
   const submitted: any[] = [];
   const terminateExternal = 'a'.repeat(64);
-  let writer: { mode: string; owner: string; terminateExternal?: string } = { mode: 'cocell', owner: 'idle' };
-  const writerRequests: unknown[] = [];
+  let terminal: { status: string; terminateExternal?: string } = { status: 'idle' };
+  const reattachRequests: unknown[] = [];
   let claudeNextCursor: string | null = 'before:first';
   let holdHistory = false;
   let historyRevision = '1'.repeat(64);
@@ -175,7 +175,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
   const backgroundReads: any[] = [];
   const fragmentCursor = 'fragment:00000000-0000-4000-8000-000000000001:524288';
   const olderTurn = { id: 'older', prompt: 'older page', images: [], status: 'completed', items: [], startedAt: '2025-01-01T00:00:00Z' };
-  const claudeTurns = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
+  const claudeTurns: Turn[] = [{ id: 'first', prompt: 'real first question', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:00Z' }];
   ws.on('message', raw => {
     const { id, operation } = JSON.parse(raw.toString());
     if (holdHistory && operation.action === 'history') return;
@@ -188,19 +188,19 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     }
     if (operation.action === 'submit') submitted.push(operation);
     if (operation.action.startsWith('claude-background-')) backgroundReads.push(operation);
-    if (operation.action === 'claude-writer') {
-      writerRequests.push(operation.terminateExternal);
-      writer = { mode: operation.mode, owner: 'idle' };
+    if (operation.action === 'claude-reattach') {
+      reattachRequests.push(operation.terminateExternal);
+      terminal = { status: 'idle' };
     }
     const result = operation.action === 'claude-defaults' ? { model: 'host-claude' }
       : operation.action === 'codex-models' ? [{ model: 'host-codex', isDefault: true }, { model: 'codex-alternate', isDefault: false }]
       : operation.action === 'claude-background-tasks' ? { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] }
       : operation.action === 'claude-background-log' ? { status: 'available', text: 'increment', cursor: 'next', reset: false }
       : operation.action === 'import' ? { nativeId, ...(operation.agentKind === 'claude-code' && { title: '<local-command-caveat>bad title' }) } : operation.action === 'submit' ? { nativeId, turnId: 'synthetic-turn' }
-      : operation.action === 'claude-writer' ? { claudeWriter: writer }
+      : operation.action === 'claude-reattach' ? { claudeTerminal: terminal }
       : { nativeId, turns: operation.agentKind === 'claude-code' ? operation.cursor?.endsWith('before:first') ? [olderTurn] : claudeTurns : [],
         nextCursor: operation.agentKind === 'claude-code' && !operation.cursor?.endsWith('before:first') ? claudeNextCursor : null,
-        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeWriter: operation.agentKind === 'claude-code' ? writer : undefined,
+        title: operation.agentKind === 'claude-code' ? 'real first question' : undefined, status: 'notLoaded', claudeTerminal: operation.agentKind === 'claude-code' ? terminal : undefined,
         historyRevision: operation.agentKind === 'claude-code' ? historyRevision : undefined };
     ws.send(JSON.stringify({ type: 'executionResult', generation, id, ok: true, result }));
   });
@@ -218,12 +218,11 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
     const claude = session.agentKind === 'claude-code';
     const option = claude ? config.claudeModelOptions[1] : config.modelOptions[2];
     const path = '/api/sessions/' + session.id;
-    const handoff = await f.request(path + '/claude-writer', 'POST', operator, { mode: 'terminal' });
-    assert.equal(handoff.status, claude ? 200 : 404);
+    if (!claude)
+      assert.equal((await f.request(path + '/claude-reattach', 'POST', operator, { terminateExternal })).status, 404);
     if (claude) {
-      assert.deepEqual((await handoff.json()).claudeWriter, { mode: 'terminal', owner: 'idle' });
       const refreshed = await (await f.request(path, 'GET', operator)).json();
-      assert.deepEqual(refreshed.claudeWriter, writer);
+      assert.deepEqual(refreshed.claudeTerminal, terminal);
       assert.deepEqual(await (await f.request(path + '/background-tasks', 'GET', operator)).json(),
         { status: 'available', tasks: [{ id: 'job-1', status: 'running' }] });
       assert.deepEqual(await (await f.request(path + '/background-tasks/job-1/logs?cursor=prior', 'GET', operator)).json(),
@@ -239,7 +238,13 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
       const reader = stream.body!.getReader();
       try {
         await reader.read();
-        claudeTurns.push({ id: 'terminal', prompt: 'terminal continuation', images: [], status: 'completed', items: [], startedAt: '2026-01-01T00:00:01Z' });
+        const completedAt = new Date(Date.now() + 60_000).toISOString();
+        claudeTurns.push({ id: 'terminal', prompt: 'terminal continuation', images: [], status: 'completed', items: [],
+          startedAt: new Date(Date.parse(completedAt) - 1_000).toISOString(), completedAt });
+        const [overview] = await (await f.request('/api/projects/overview?id=' + workspace.projectId, 'GET', operator)).json();
+        assert.equal(overview.runtime.status, 'online');
+        assert.equal(overview.activity, 'not_observed');
+        assert.equal(Date.parse(overview.lastActivityAt), Date.parse(completedAt));
         const next = async () => {
           for (;;) {
             const event = await reader.read();
@@ -249,7 +254,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
         };
         await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
         await t.test('SSE forwards a notification and its later incomplete report', async () => {
-          const notice = { id: 'notice', prompt: '后台任务通知', images: [], status: 'completed', items: [],
+          const notice: Turn = { id: 'notice', prompt: '后台任务通知', images: [], status: 'completed', items: [],
             startedAt: '2026-01-01T00:00:02Z', turnOrigin: 'task_notification',
             taskNotification: { reporting: 'incomplete', report: '' } };
           claudeTurns.push(notice);
@@ -261,7 +266,7 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
             }
           };
           await Promise.race([waitFor('后台任务通知'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE notification timed out')), 4000))]);
-          notice.taskNotification.report = 'notification report';
+          notice.taskNotification!.report = 'notification report';
           await Promise.race([waitFor('notification report'), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE report timed out')), 4000))]);
         });
         claudeNextCursor = 'before:changed';
@@ -325,15 +330,16 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
           } finally { controller.abort(); holdFragment = false; }
         });
       }
-      writer = { mode: 'terminal', owner: 'terminal', terminateExternal };
+      terminal = { status: 'occupied', terminateExternal };
       const occupied = await (await f.request(path, 'GET', operator)).json();
-      assert.deepEqual(occupied.claudeWriter, writer);
-      const reattached = await f.request(path + '/claude-writer', 'POST', operator, {
-        mode: 'cocell', terminateExternal: occupied.claudeWriter.terminateExternal,
+      assert.deepEqual(occupied.claudeTerminal, terminal);
+      assert.equal((await f.request(path + '/claude-reattach', 'POST', operator, {})).status, 400);
+      const reattached = await f.request(path + '/claude-reattach', 'POST', operator, {
+        terminateExternal: occupied.claudeTerminal.terminateExternal,
       });
       assert.equal(reattached.status, 200);
-      assert.deepEqual((await reattached.json()).claudeWriter, { mode: 'cocell', owner: 'idle' });
-      assert.deepEqual(writerRequests, [undefined, terminateExternal]);
+      assert.deepEqual((await reattached.json()).claudeTerminal, { status: 'idle' });
+      assert.deepEqual(reattachRequests, [terminateExternal]);
     }
     assert.equal(session.settings.modelEntryId, 'host-connector');
     const rejected = await f.request(path, 'PATCH', operator, { settings: { model: 'hidden', modelEntryId: 'hidden' } });
@@ -399,6 +405,42 @@ test('Gateway addresses an authorized Workspace and fences in-flight operations 
   await unknown;
   await f.gateway.revoke(one.runtimeId);
   await assert.rejects(f.gateway.dispatch(workspace.projectId, { action: 'discover', agentKind: 'codex' }), { code: 'UNAUTHORIZED' });
+});
+
+test('concurrent first-page reads share one Connector request with independent cancellation', { timeout: 5_000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { credential } = await (await f.pair(await f.code())).json();
+  const { projectId, workspaceId, path } = await (await f.workspace(credential, '/repo/one')).json();
+  const ws = new WebSocket(f.url.replace('http:', 'ws:') + v1.connect, v1.subprotocol,
+    { headers: { authorization: 'Bearer ' + credential, [v1.executionHeader]: '1' } });
+  const { generation } = JSON.parse((await once(ws, 'message'))[0].toString());
+  ws.send(JSON.stringify({ type: 'heartbeat', generation, engines: ['claude-code'], workspace: { projectId, workspaceId, path } }));
+  await once(ws, 'message');
+
+  const operation = { action: 'history', agentKind: 'claude-code', sessionId: randomUUID(), limit: 1 } as const;
+  const cancel = new AbortController();
+  const frames: string[] = [];
+  const completedAt = '2026-12-10T15:44:53.058Z';
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  ws.on('message', async raw => {
+    const input = JSON.parse(raw.toString());
+    assert.deepEqual(input.operation, operation);
+    frames.push(input.id);
+    await held;
+    ws.send(JSON.stringify({ type: 'executionResult', generation, id: input.id, ok: true, result: { completedAt } }));
+  });
+  const cancelled = assert.rejects(f.gateway.dispatch(projectId, operation, cancel.signal));
+  const results = Promise.allSettled(Array.from({ length: 10 }, () => f.gateway.dispatch(projectId, operation)));
+  await once(ws, 'message');
+  cancel.abort();
+  await cancelled;
+  release();
+  assert.deepEqual(await results, Array.from({ length: 10 }, () => ({ status: 'fulfilled', value: { completedAt } })));
+  assert.equal(frames.length, 1);
+  assert.deepEqual(await f.gateway.dispatch(projectId, operation), { completedAt });
+  assert.equal(frames.length, 2, 'a later read observes fresh history');
 });
 
 test('confirmed batch direct import binds both engines, deduplicates requests and rejects rebinding', async t => {
@@ -702,7 +744,7 @@ async function hostCli(f: Awaited<ReturnType<typeof fixture>>) {
   return { receipts, register, up };
 }
 
-test('WSL completion preserves the binding and archival rejects only that workspace', async t => {
+test('WSL completion and archival preserve the binding while writes stay disabled', async t => {
   const f = await fixture();
   t.after(() => f.close());
   const { runtimeId, credential } = await (await f.pair(await f.code())).json();
@@ -729,14 +771,14 @@ test('WSL completion preserves the binding and archival rejects only that worksp
   assert.equal(response.status, 200);
   const archived = await response.json();
   assert.equal(archived.status, 'archived');
-  assert.equal(archived.workspaceBindingStatus, 'unbound');
+  assert.equal(archived.workspaceBindingStatus, 'bound');
   assert.equal(archived.hostRuntime.status, 'online');
   assert.equal(archived.sandboxOperation, undefined);
-  assert.deepEqual((await claims(first)).rejectedWorkspace, {
-    workspaceId: first.workspaceId, projectId: first.projectId, code: 'WORKSPACE_UNREGISTERED',
-  });
+  assert.equal((await claims(first)).rejectedWorkspace, undefined);
   assert.equal((await claims(second)).rejectedWorkspace, undefined);
-  assert.equal((await f.workspace(credential, '/first')).status, 409);
+  assert.equal((await f.workspace(credential, '/first')).status, 200);
+  await f.store.executionScope(first.projectId, false);
+  await assert.rejects(f.store.executionScope(first.projectId, true), /项目工作区当前未授权/);
   assert.equal((await f.request(projectPath, 'PATCH', operator, { status: 'active' })).status, 409);
   const again = await (await f.request(`${projectPath}/archive`, 'POST', operator)).json();
   assert.deepEqual(again.lifecycleHistory, archived.lifecycleHistory);

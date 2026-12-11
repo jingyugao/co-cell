@@ -1,5 +1,5 @@
 import type { Session } from './types.js';
-import type { NativeTurnOptions } from '../packages/agentcore/src/index.mjs';
+import type { CodexThreadProviderMismatchError, NativeTurnOptions } from '../packages/agentcore/src/index.mjs';
 
 /** CoCell handles this JSON-RPC request on the browser's existing socket;
  * it is never forwarded to Codex. Only successful renewals extend the lease. */
@@ -21,6 +21,11 @@ export interface NativeSessionConnection {
   /** Non-sensitive native thread/start options; provider credentials stay in the Sandbox. */
   threadOptions: Record<string, unknown>;
   turnOptions: NativeTurnOptions;
+}
+
+/** HTTP 409 when the selected provider differs from the provider returned by Codex for an existing thread. */
+export interface NativeThreadProviderMismatchResponse extends Pick<CodexThreadProviderMismatchError, 'code' | 'threadId' | 'expectedProvider' | 'actualProvider'> {
+  error: string;
 }
 
 /** Persist the native identity before submitting the first turn. Safe to repeat. */

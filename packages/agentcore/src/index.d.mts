@@ -16,6 +16,13 @@ export interface AppServerSocket {
 export interface AppServerClientOptions { command?: string; args?: string[]; cwd?: string; env?: NodeJS.ProcessEnv; url?: string; headers?: Record<string, string>;
   openSocket?: () => Promise<AppServerSocket>; requestTimeoutMs?: number }
 export class AppServerRpcError extends Error { readonly rpc: RpcError; constructor(rpc: RpcError, method: string); }
+export class CodexThreadProviderMismatchError extends Error {
+  readonly code: 'CODEX_THREAD_PROVIDER_MISMATCH';
+  readonly threadId: string;
+  readonly expectedProvider: string;
+  readonly actualProvider: string;
+  constructor(threadId: string, expectedProvider: string, actualProvider: string);
+}
 export class CodexAppServerClient extends EventEmitter {
   constructor(options?: AppServerClientOptions);
   static spawn(options?: AppServerClientOptions): Promise<CodexAppServerClient>;

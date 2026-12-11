@@ -1,13 +1,22 @@
 import { once } from 'node:events';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SandboxLifecycle, type SandboxProvider } from '@co-cell/sandbox';
 import { ContainerCodexRuntime } from './container-runtime.js';
 import type { ProjectSandboxes } from '../sandboxes/project-sandboxes.js';
-import type { Session } from '../../protocol/types.js';
+import type { AppConfig, Session } from '../../protocol/types.js';
+import type { SandboxState } from '../../protocol/sandbox-types.js';
 import { AppServerReader } from './app-server-reader.js';
 import { CodexAppServerClient } from '../../packages/agentcore/src/index.mjs';
 import { permissionModes } from '../../protocol/permission-modes.js';
+import { createApp } from '../app.js';
+import { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
+import type { SandboxInventoryReader } from '../sandboxes/inventory.js';
+import { SessionManager } from '../sessions/manager.js';
+import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 
 test('managed Codex permissions reach thread setup and override an existing turn policy', async t => {
   const resumed: Array<Record<string, unknown>> = [];
@@ -44,6 +53,79 @@ test('managed Codex permissions reach thread setup and override an existing turn
       assert.equal(prepared.turnOptions.approvalPolicy, policies[i] ? 'never' : undefined);
     }
   } finally { await runtime.close(); }
+});
+
+test('Codex connection and turn submission reject provider conflicts without rebinding the session', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-provider-conflict-'));
+  const logDirectory = join(directory, 'logs');
+  const logger = new RuntimeLog({ directory: logDirectory });
+  const methods: string[] = [];
+  let selectedProvider = 'selected';
+  let resumedId = 'original';
+  t.mock.method(CodexAppServerClient.prototype, 'connect', async () => {});
+  t.mock.method(CodexAppServerClient.prototype, 'request', async (method: string, params: { threadId: string }) => {
+    methods.push(method);
+    if (method === 'thread/fork') return { thread: { id: 'implicit-fork' }, modelProvider: selectedProvider };
+    assert.equal(method, 'thread/resume');
+    assert.equal(params.threadId, 'original');
+    return { thread: { id: resumedId }, modelProvider: 'original-provider' };
+  });
+  const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider, logger,
+    sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: '',
+    paths: { root: '/workspace', node: '/node' }, appServer: async () => ({ url: 'ws://test' }),
+    prepareRemote: async () => false, resolveModel: async () => ({ modelProvider: selectedProvider }),
+  });
+  t.mock.method(runtime as any, 'acquire', async () => ({ sandbox: {}, metadata: { id: 'box-one' } }));
+  t.mock.method(runtime as any, 'prepareEnvironment', async () => {});
+  t.mock.method(runtime, 'querySandbox', async (value: SandboxState) => ({ ...value, status: 'ready' }));
+  const state = new MemoryWebStateStore();
+  const now = new Date().toISOString();
+  const session: Session = { id: 'session-one', projectId: 'project-one', threadId: 'original', title: 'Test', status: 'idle', turns: [], archivedAt: null,
+    createdAt: now, updatedAt: now, startedAt: now,
+    settings: { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'test', modelReasoningEffort: 'low',
+      sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true },
+  };
+  const manager = new SessionManager(directory, session.settings, state, runtime);
+  try {
+    await state.saveProject({ id: 'project-one', name: 'Test', requirementUrl: null, status: 'active', executionMode: 'sandbox',
+      workingDirectory: '/workspace', createdAt: now, updatedAt: now,
+      sandbox: { id: 'box-one', template: 'test', status: 'ready', workingDirectory: '/workspace' } });
+    await state.saveSession(session);
+    await manager.init();
+    const app = createApp(manager, { defaults: session.settings } as AppConfig, ['localhost'], {} as SandboxInventoryReader);
+    const post = (path: string, body?: object) => app.request(`/api/sessions/${session.id}/${path}`, {
+      method: 'POST', headers: { Host: 'localhost', 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    for (const path of ['connection', 'turns']) {
+      const response = await post(path, path === 'turns' ? { prompt: 'should not be sent' } : undefined);
+      const { error, ...detail } = await response.json();
+      assert.equal(response.status, 409, error);
+      assert.match(error, /"original".*"selected".*"original-provider"/);
+      assert.deepEqual(detail, { code: 'CODEX_THREAD_PROVIDER_MISMATCH', threadId: 'original',
+        expectedProvider: 'selected', actualProvider: 'original-provider' });
+      assert.equal((await state.getSession(session.id))?.threadId, 'original');
+    }
+    assert.deepEqual(methods, ['thread/resume', 'thread/resume']);
+    selectedProvider = 'original-provider';
+    const resumed = await post('connection');
+    assert.equal(resumed.status, 200);
+    assert.equal((await resumed.json()).threadId, 'original');
+    resumedId = 'unexpected-thread';
+    assert.equal((await post('connection')).status, 502);
+    assert.equal((await state.getSession(session.id))?.threadId, 'original');
+
+    await logger.flush();
+    const [file] = await readdir(logDirectory);
+    const entries = (await readFile(join(logDirectory, file), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(entries.length, 2);
+    for (const { timestamp, ...entry } of entries) {
+      assert.ok(Number.isFinite(Date.parse(timestamp)));
+      assert.deepEqual(entry, { event: 'session.thread_provider_mismatch', sessionId: session.id, projectId: session.projectId, sandboxId: 'box-one',
+        sourceThreadId: 'original', targetThreadId: null, reason: 'CODEX_THREAD_PROVIDER_MISMATCH',
+        expectedProvider: 'selected', actualProvider: 'original-provider' });
+    }
+  } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test('turns reuse the read transport and keep native success when remote usage cleanup fails', async t => {

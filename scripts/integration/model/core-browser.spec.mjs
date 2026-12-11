@@ -93,7 +93,7 @@ test('core: real browser creates a project, sends commands and reloads an active
   const session = await env.json(`/api/sessions/${sessionId}`);
   await env.step('Reload after the agent command starts; preserve the active native turn', async () => {
     if (native) await waitNativeCommandStart(sessionId, turnId);
-    else await waitCommandStart(env, session, marker);
+    else await waitCommandStart(env, session, turnId, marker);
     const running = await env.json(`/api/sessions/${sessionId}`);
     assert.equal(running.turns.find(turn => turn.id === turnId || turn.nativeTurnId === turnId)?.status, 'running');
     await page.reload();

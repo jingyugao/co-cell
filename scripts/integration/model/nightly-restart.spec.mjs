@@ -23,7 +23,7 @@ test('nightly: Web restart recovers an active native turn without executing its 
   env.report.restartCommand = { command, prompt, marker, folder };
   await env.persist();
   const { turnId } = await submit(env, session, prompt);
-  await waitCommandStart(env, session, `started-${marker}`);
+  await waitCommandStart(env, session, turnId, `started-${marker}`);
   const before = await env.json(`/api/sessions/${session.id}`);
   assert.equal(before.turns.find(turn => turn.id === turnId || turn.nativeTurnId === turnId)?.status, 'running');
   assert(before.threadId);

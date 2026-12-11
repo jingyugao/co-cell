@@ -13,7 +13,7 @@ test('core: SSE reconnect preserves an active turn, stop converges and the next 
     await events.wait(message => message.type === 'snapshot' && message.session.id === session.id);
     const { turnId } = await env.step('Start an actual long-running foreground command', () => submit(env, session,
       `This is a platform integration test. Do not use subagents, credentials or external systems. Run one foreground Node command that writes ${filename} containing ${marker}, prints ${marker}, then waits 120 seconds before exiting. Use exec_command yield_time_ms=1000 and poll that same command until completion. Wait before ending your turn; do not detach it or start unrelated work.`));
-    await waitCommandStart(env, session, marker);
+    await waitCommandStart(env, session, turnId, marker);
     const running = await env.json(`/api/sessions/${session.id}`);
     assert.equal(running.turns.find(turn => turn.id === turnId || turn.nativeTurnId === turnId)?.status, 'running');
     const threadId = running.threadId; assert(threadId);

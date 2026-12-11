@@ -39,14 +39,17 @@ export async function runAgent(env, session, prompt) {
 
 export const fileURL = (project, path) => `/api/projects/${project.id}/files/content?path=${encodeURIComponent(`${project.workingDirectory}/${path}`)}`;
 
-export async function waitCommandStart(env, session, turnId, marker) {
-  return waitFor(env, `actual command execution in turn ${turnId}`, () => env.json(`/api/sessions/${session.id}`), current => {
+export async function waitForRunningTurnFile(env, session, turnId, path, contents) {
+  return waitFor(env, `workspace file written during turn ${turnId}`, async () => {
+    const current = await env.json(`/api/sessions/${session.id}`);
     const turn = current.turns.find(turn => turn.id === turnId || turn.nativeTurnId === turnId);
     // A history snapshot can omit the accepted turn while the read is unavailable.
     if (!turn) return false;
-    assert.equal(turn.status, 'running', env.redact(turn.error ?? 'Turn ended before the expected command output'));
-    return turn.items.some(item => item.type === 'command_execution' && item.status === 'in_progress' && item.command.includes(marker));
-  });
+    assert.equal(turn.status, 'running', env.redact(turn.error ?? 'Turn ended before the workspace file was observed'));
+    // Native history may only include the command item after the process exits.
+    const { response, data } = await env.request(path, { expectedStatus: [200, 404] });
+    return response.status === 200 && typeof data === 'string' && data.trim() === contents;
+  }, Boolean);
 }
 
 /** A real SSE connection; reconnection must receive a fresh server snapshot. */

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { test, expect } from '../support/fixtures.mjs';
 import { createThroughUI } from '../ui/fixture.mjs';
-import { fileURL, finish, waitCommandStart } from '../support/agent.mjs';
+import { fileURL, finish, waitForRunningTurnFile } from '../support/agent.mjs';
 
 test('core: real browser creates a project, sends commands and reloads an active conversation', async ({ livePage: page, environment: env }) => {
   const marker = randomUUID(), filename = `browser-${marker}.txt`;
@@ -93,7 +93,7 @@ test('core: real browser creates a project, sends commands and reloads an active
   const session = await env.json(`/api/sessions/${sessionId}`);
   await env.step('Reload after the agent command starts; preserve the active native turn', async () => {
     if (native) await waitNativeCommandStart(sessionId, turnId);
-    else await waitCommandStart(env, session, turnId, marker);
+    else await waitForRunningTurnFile(env, session, turnId, fileURL(ready, filename), `started-${marker}`);
     const running = await env.json(`/api/sessions/${sessionId}`);
     assert.equal(running.turns.find(turn => turn.id === turnId || turn.nativeTurnId === turnId)?.status, 'running');
     await page.reload();

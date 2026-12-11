@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { test } from '../support/fixtures.mjs';
-import { createConversation, fileURL, finish, runAgent, submit, waitCommandStart } from '../support/agent.mjs';
+import { createConversation, fileURL, finish, runAgent, submit, waitForRunningTurnFile } from '../support/agent.mjs';
 import { liveTransport } from '../support/kubernetes.mjs';
 
 test('nightly: Web restart recovers an active native turn without executing its command twice', async ({ environment: env }) => {
@@ -23,7 +23,7 @@ test('nightly: Web restart recovers an active native turn without executing its 
   env.report.restartCommand = { command, prompt, marker, folder };
   await env.persist();
   const { turnId } = await submit(env, session, prompt);
-  await waitCommandStart(env, session, turnId, `started-${marker}`);
+  await waitForRunningTurnFile(env, session, turnId, fileURL(ready, `${folder}/count.txt`), '1');
   const before = await env.json(`/api/sessions/${session.id}`);
   assert.equal(before.turns.find(turn => turn.id === turnId || turn.nativeTurnId === turnId)?.status, 'running');
   assert(before.threadId);

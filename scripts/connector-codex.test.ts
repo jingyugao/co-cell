@@ -55,7 +55,7 @@ class AppServer extends EventEmitter {
   async close() {}
 }
 
-test('Codex import and reads preserve native transcript and enforce cwd and writer lock', async () => {
+test('Codex import and reads preserve native transcript and enforce cwd while a writer is active', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'cocell-codex-test-'));
   const previous = process.env.CODEX_HOME;
   process.env.CODEX_HOME = directory;
@@ -68,7 +68,7 @@ test('Codex import and reads preserve native transcript and enforce cwd and writ
     assert.ok(client.requests.every(item => ['thread/read', 'thread/list', 'thread/turns/list'].includes(item.method)));
     await assert.rejects(codex.validateImport(cwd, otherId), { code: 'WORKSPACE_DENIED' });
     client.status = 'active';
-    await assert.rejects(codex.validateImport(cwd, nativeId), { code: 'SESSION_ACTIVE' });
+    assert.equal((await codex.validateImport(cwd, nativeId)).nativeId, nativeId);
     client.status = 'notLoaded';
     const locks = join(directory, 'thread-writer-locks');
     await mkdir(locks);
@@ -76,7 +76,7 @@ test('Codex import and reads preserve native transcript and enforce cwd and writ
     await lock.close();
     const held = spawn('flock', ['-x', join(locks, nativeId + '.lock'), 'sh', '-c', 'printf ready; cat'], { stdio: ['pipe', 'pipe', 'pipe'] });
     await once(held.stdout, 'data');
-    try { await assert.rejects(codex.validateImport(cwd, nativeId), { code: 'SESSION_ACTIVE' }); }
+    try { assert.equal((await codex.validateImport(cwd, nativeId)).nativeId, nativeId); }
     finally { held.stdin.end(); await once(held, 'exit'); }
     await codex.validateImport(cwd, nativeId);
   } finally {

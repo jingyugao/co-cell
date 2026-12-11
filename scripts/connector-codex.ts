@@ -1,9 +1,5 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AppServerRpcError, CodexAppServerClient, nativeModelList } from '../packages/agentcore/src/index.mjs';
@@ -20,12 +16,10 @@ export class ConnectorCodex {
   private readonly client: CodexAppServerClient;
   private readonly child: ChildProcess;
   private readonly questions = new Map<string, Question>();
-  private readonly lockDirectory: string;
 
   private constructor(client: CodexAppServerClient, child: ChildProcess) {
     this.client = client;
     this.child = child;
-    this.lockDirectory = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'thread-writer-locks');
     client.on('request', message => this.onRequest(message));
     client.on('notification', message => {
       if (message.method === 'serverRequest/resolved') {
@@ -99,26 +93,6 @@ export class ConnectorCodex {
     return thread;
   }
 
-  private async assertNoWriter(nativeId: string) {
-    const dir = await stat(this.lockDirectory).catch((cause: NodeJS.ErrnoException) => {
-      if (cause.code === 'ENOENT') return undefined;
-      throw error('ACTIVITY_UNKNOWN', '无法读取 Codex 写入锁目录');
-    });
-    if (!dir) return;
-    if (!dir.isDirectory()) throw error('ACTIVITY_UNKNOWN', 'Codex 写入锁目录无效');
-    const file = await open(join(this.lockDirectory, nativeId + '.lock'), constants.O_RDONLY | constants.O_NOFOLLOW).catch((cause: NodeJS.ErrnoException) => {
-      if (cause.code === 'ENOENT') return undefined;
-      throw error('ACTIVITY_UNKNOWN', '无法读取 Codex 写入锁');
-    });
-    if (!file) return;
-    try {
-      if (!(await file.stat()).isFile()) throw error('ACTIVITY_UNKNOWN', 'Codex 写入锁无效');
-      const result = spawnSync('flock', ['-n', '-x', '3'], { stdio: ['ignore', 'ignore', 'ignore', file.fd], timeout: 5000 });
-      if (result.status === 1) throw error('SESSION_ACTIVE', '原生会话正在使用');
-      if (result.status !== 0) throw error('ACTIVITY_UNKNOWN', '无法确认 Codex 写入锁');
-    } finally { await file.close(); }
-  }
-
   async discover(cwd: string, cursor?: string) {
     const page = await this.client.request('thread/list', { cwd, limit: 40, modelProviders: [],
       sourceKinds: ['cli', 'vscode', 'exec', 'appServer'], ...(cursor ? { cursor } : {}) });
@@ -133,9 +107,6 @@ export class ConnectorCodex {
 
   async validateImport(cwd: string, nativeId: string) {
     const thread = await this.thread(cwd, nativeId);
-    if (thread.status?.type === 'active') throw error('SESSION_ACTIVE', '原生会话正在运行');
-    if (!['idle', 'notLoaded'].includes(thread.status?.type)) throw error('ACTIVITY_UNKNOWN', '无法确认原生会话状态');
-    await this.assertNoWriter(nativeId);
     return { nativeId, title: String(thread.name || thread.preview || 'Codex 对话').slice(0, 100) };
   }
 

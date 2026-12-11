@@ -62,6 +62,8 @@ binary_name = "/usr/local/libexec/cellbox-runsc-launcher"
 log_path = "/var/lib/cellbox/logs/%ID%/shim.log"
 log_level = "info"
 [runsc_config]
+  # Cellbox observes Linux TCP listeners in the sandbox's Pod network namespace.
+  network = "host"
   restore-spec-validation = "enforce"
   platform = "systrap"
   overlay2 = "root:memory"

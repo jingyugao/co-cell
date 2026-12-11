@@ -13,12 +13,18 @@ const maxCredentialBytes = 1024 * 1024;
 const maxCredentialBundleBytes = 4 * maxCredentialBytes;
 const maxScriptInputBytes = 12 * 1024 * 1024;
 const maxScriptBytes = 16000;
+const maxCachedScripts = 64;
 const maxConcurrentWorkers = 4;
 const workerTimeoutMs = 2000;
+const workerStartupTimeoutMs = 10_000;
 const bashTimeoutMs = 30_000;
 const maxStderrBytes = 64 * 1024;
 const bashPath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 let activeWorkers = 0;
+const compiledScripts = new Map<string, string>();
+interface ScriptWorker { worker: Worker; ready: Promise<boolean>; busy: boolean }
+const scriptWorkers = new Set<ScriptWorker>();
+let workersClosed = false;
 
 export type CredentialEncoding = 'utf8' | 'base64' | 'parsed';
 export type CredentialScriptLanguage = 'typescript' | 'bash';
@@ -68,6 +74,12 @@ function withCredentialFiles<T extends object>(input: T, files: ScriptOptions['f
 }
 
 function compiledTypescript(source: string): string {
+  const cached = compiledScripts.get(source);
+  if (cached !== undefined) {
+    compiledScripts.delete(source);
+    compiledScripts.set(source, cached);
+    return cached;
+  }
   const wrapped = `const __run = (input: unknown, codec: any) => {\n"use strict";\n${source}\n};`;
   const result = ts.transpileModule(wrapped, {
     reportDiagnostics: true,
@@ -75,7 +87,49 @@ function compiledTypescript(source: string): string {
   });
   if (result.diagnostics?.some(diagnostic => diagnostic.category === ts.DiagnosticCategory.Error))
     throw new HttpError(400, '凭证脚本语法无效');
-  return result.outputText.replace(/;?\s*$/, '');
+  const compiled = result.outputText.replace(/;?\s*$/, '');
+  if (compiledScripts.size >= maxCachedScripts) compiledScripts.delete(compiledScripts.keys().next().value!);
+  compiledScripts.set(source, compiled);
+  return compiled;
+}
+
+function createScriptWorker(): ScriptWorker {
+  const worker = new Worker(new URL('./credential-worker.mjs', import.meta.url), {
+    execArgv: [], env: {}, stdout: true, stderr: true,
+    resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8, stackSizeMb: 1 },
+  });
+  worker.stdout?.destroy();
+  worker.stderr?.destroy();
+  const ready = new Promise<boolean>(resolveReady => {
+    const finish = (available: boolean) => {
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('error', onError);
+      worker.off('exit', onError);
+      resolveReady(available);
+    };
+    const onMessage = (value: unknown) => finish(value === 'ready');
+    const onError = () => finish(false);
+    const timer = setTimeout(() => { finish(false); void worker.terminate(); }, workerStartupTimeoutMs);
+    worker.once('message', onMessage);
+    worker.once('error', onError);
+    worker.once('exit', onError);
+  });
+  const entry = { worker, ready, busy: false };
+  scriptWorkers.add(entry);
+  const remove = () => { scriptWorkers.delete(entry); };
+  worker.once('error', remove);
+  worker.once('exit', remove);
+  worker.unref();
+  return entry;
+}
+
+export async function closeCredentialScriptWorkers(): Promise<void> {
+  workersClosed = true;
+  const workers = [...scriptWorkers];
+  scriptWorkers.clear();
+  await Promise.all(workers.map(entry => entry.worker.terminate()));
+  compiledScripts.clear();
 }
 
 export function validateCredentialScript(source?: string, language: CredentialScriptLanguage = 'typescript'): void {
@@ -99,38 +153,60 @@ export function validateCredentialScript(source?: string, language: CredentialSc
 
 async function runTypescriptCredentialScript(source: string, input: unknown, resultMode: 'credential' | 'credential-load' | 'credential-save' | 'general' = 'credential', timeoutMs = workerTimeoutMs): Promise<unknown> {
   const compiledSource = compiledTypescript(source);
-  if (activeWorkers >= maxConcurrentWorkers) throw new HttpError(503, '凭证脚本繁忙，请稍后重试');
+  if (workersClosed || activeWorkers >= maxConcurrentWorkers) throw new HttpError(503, '凭证脚本繁忙，请稍后重试');
   activeWorkers++;
-  let worker: Worker | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let entry: ScriptWorker | undefined;
+  let reusable = false;
   try {
     const inputJson = JSON.stringify(input);
     if (inputJson === undefined) throw new HttpError(400, '凭证脚本输入无效');
     if (Buffer.byteLength(inputJson) > maxScriptInputBytes) throw new HttpError(400, '凭证脚本输入过大');
+    entry = [...scriptWorkers].find(candidate => !candidate.busy) ?? createScriptWorker();
+    entry.busy = true;
+    const { worker, ready } = entry;
+    worker.ref();
     const outcome = await new Promise<{ response: unknown } | { failure: string }>(resolve => {
-      worker = new Worker(new URL('./credential-worker.mjs', import.meta.url), {
-        execArgv: [], env: {}, stdout: true, stderr: true,
-        resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8, stackSizeMb: 1 },
-        workerData: { source: compiledSource, inputJson, resultMode, timeoutMs },
+      let settled = false;
+      const finish = (value: { response: unknown } | { failure: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.off('message', onMessage);
+        worker.off('error', onError);
+        worker.off('exit', onExit);
+        resolve(value);
+      };
+      const onMessage = (value: unknown) => finish(value && typeof value === 'object' && 'error' in value && typeof value.error === 'string'
+        ? { failure: value.error } : { response: value });
+      const onError = (error: Error) => finish({ failure: error.message });
+      const onExit = (code: number) => finish({ failure: `脚本 worker 已退出（code ${code}）` });
+      const timer = setTimeout(() => finish({ failure: `脚本执行超时（${timeoutMs}ms）` }), timeoutMs);
+      worker.once('error', onError);
+      worker.once('exit', onExit);
+      void ready.then(available => {
+        if (settled) return;
+        if (!available) { finish({ failure: '凭证脚本执行器启动失败' }); return; }
+        worker.once('message', onMessage);
+        try { worker.postMessage({ source: compiledSource, inputJson, resultMode, timeoutMs }); }
+        catch (error) { finish({ failure: error instanceof Error ? error.message : String(error) }); }
       });
-      worker.stdout?.resume();
-      worker.stderr?.resume();
-      worker.once('message', value => resolve(value && typeof value === 'object' && typeof value.error === 'string'
-        ? { failure: value.error } : { response: value }));
-      worker.once('error', error => resolve({ failure: error.message }));
-      worker.once('exit', code => resolve({ failure: `脚本 worker 已退出（code ${code}）` }));
-      timer = setTimeout(() => resolve({ failure: `脚本执行超时（${timeoutMs}ms）` }), timeoutMs);
     });
     if ('failure' in outcome) throw new HttpError(400, outcome.failure);
     const { response } = outcome;
     const maxResponseBytes = resultMode === 'general' ? 4096 : resultMode === 'credential-save' ? Math.ceil(maxCredentialBytes / 3) * 4 + 16 : 8 * 1024 * 1024;
     if (typeof response !== 'string' || Buffer.byteLength(response) > maxResponseBytes) throw new HttpError(400, '脚本输出无效或超过大小限制');
-    try { return JSON.parse(response); }
+    try { const result: unknown = JSON.parse(response); reusable = true; return result; }
     catch (error) { throw new HttpError(400, (error as Error).message); }
   } finally {
-    clearTimeout(timer);
-    try { if (worker) await worker.terminate(); }
-    finally { activeWorkers--; }
+    try {
+      if (entry) {
+        if (reusable && scriptWorkers.has(entry)) { entry.busy = false; entry.worker.unref(); }
+        else {
+          scriptWorkers.delete(entry);
+          await entry.worker.terminate();
+        }
+      }
+    } finally { activeWorkers--; }
   }
 }
 

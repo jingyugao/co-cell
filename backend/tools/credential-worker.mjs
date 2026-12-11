@@ -1,8 +1,21 @@
-import { parentPort, workerData } from 'node:worker_threads';
+import { parentPort } from 'node:worker_threads';
 import { TextDecoder } from 'node:util';
+import vm from 'node:vm';
 import { parse as parseYaml } from 'yaml';
 
 const MAX_BYTES = 1024 * 1024;
+const MAX_CACHED_SCRIPTS = 64;
+const scripts = new Map();
+const runners = new Map();
+
+function compiledScript(source) {
+  let script = scripts.get(source);
+  if (script) scripts.delete(source);
+  else script = new vm.Script(source);
+  if (scripts.size >= MAX_CACHED_SCRIPTS) scripts.delete(scripts.keys().next().value);
+  scripts.set(source, script);
+  return script;
+}
 const validBase64 = value => {
   if (typeof value !== 'string' || value.length > Math.ceil(MAX_BYTES / 3) * 4) return undefined;
   try {
@@ -41,8 +54,24 @@ function codecCall(raw) {
   }
 }
 
-try {
-  const vm = await import('node:vm');
+const setup = new vm.Script(`(() => {
+  const bridge = globalThis.__hostBridge;
+  delete globalThis.__hostBridge;
+  const call = (op, value) => {
+    const raw = bridge(JSON.stringify({op, value}));
+    const response = JSON.parse(raw);
+    if (!response || response.ok !== true) throw new Error('credential codec failed');
+    return response.result;
+  };
+  const method = op => value => call(op, value);
+  return Object.freeze({
+    utf8: Object.freeze({decode: method('utf8.decode'), encode: method('utf8.encode')}),
+    base64: Object.freeze({decode: method('base64.decode'), encode: method('base64.encode')}),
+    yaml: Object.freeze({parse: method('yaml.parse')}),
+  });
+})()`);
+
+function runScript(request) {
   const context = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
     microtaskMode: 'afterEvaluate',
@@ -51,30 +80,16 @@ try {
   Object.setPrototypeOf(hostBridge, null);
   Object.freeze(hostBridge);
   context.__hostBridge = hostBridge;
-  const setup = new vm.Script(`(() => {
-    const bridge = globalThis.__hostBridge;
-    delete globalThis.__hostBridge;
-    const call = (op, value) => {
-      const raw = bridge(JSON.stringify({op, value}));
-      const response = JSON.parse(raw);
-      if (!response || response.ok !== true) throw new Error('credential codec failed');
-      return response.result;
-    };
-    const method = op => value => call(op, value);
-    return Object.freeze({
-      utf8: Object.freeze({decode: method('utf8.decode'), encode: method('utf8.encode')}),
-      base64: Object.freeze({decode: method('base64.decode'), encode: method('base64.encode')}),
-      yaml: Object.freeze({parse: method('yaml.parse')}),
-    });
-  })()`);
   const codec = setup.runInContext(context, { timeout: 50 });
   context.codec = codec;
-  context.__inputJson = workerData.inputJson;
-  const scriptTimeout = Math.max(1, Math.min(30_000, workerData.timeoutMs ?? 2000));
+  context.__inputJson = request.inputJson;
+  const scriptTimeout = Math.max(1, Math.min(30_000, request.timeoutMs ?? 2000));
   const saveOutputBytes = Math.ceil(MAX_BYTES / 3) * 4;
-  const maxOutputBytes = workerData.resultMode === 'general' ? 4096 : workerData.resultMode === 'credential-save' ? saveOutputBytes + 16 : 8 * 1024 * 1024;
-  new vm.Script(workerData.source).runInContext(context, { timeout: scriptTimeout });
-  const runner = new vm.Script(`(() => {
+  const maxOutputBytes = request.resultMode === 'general' ? 4096 : request.resultMode === 'credential-save' ? saveOutputBytes + 16 : 8 * 1024 * 1024;
+  compiledScript(request.source).runInContext(context, { timeout: scriptTimeout });
+  let runner = runners.get(request.resultMode);
+  if (!runner) {
+    runner = new vm.Script(`(() => {
     const input = JSON.parse(globalThis.__inputJson);
     delete globalThis.__inputJson;
     const value = __run(input, globalThis.codec);
@@ -90,26 +105,33 @@ try {
       }
       return bytes;
     };
-    const valid = ${workerData.resultMode === 'general'}
+    const valid = ${request.resultMode === 'general'}
       ? (typeof value === 'boolean' || (value !== null && typeof value === 'object' && !Array.isArray(value)))
       : typeof value === 'string'
-      ? byteLength(value) <= ${workerData.resultMode === 'credential-save' || workerData.resultMode === 'credential-load' ? Math.ceil(MAX_BYTES / 3) * 4 : MAX_BYTES}
+      ? byteLength(value) <= ${request.resultMode === 'credential-save' || request.resultMode === 'credential-load' ? Math.ceil(MAX_BYTES / 3) * 4 : MAX_BYTES}
       : value !== null && typeof value === 'object' && !Array.isArray(value) &&
         Object.keys(value).every(key => key === 'content' || key === 'encoding' || key === 'names') &&
         typeof value.content === 'string' &&
         (value.encoding === undefined || value.encoding === 'utf8' || value.encoding === 'base64' || value.encoding === 'parsed') &&
-        byteLength(value.content) <= (${workerData.resultMode === 'credential-load' ? `value.encoding === 'base64' ? ${Math.ceil(MAX_BYTES / 3) * 4} : ${MAX_BYTES}` : MAX_BYTES}) &&
+        byteLength(value.content) <= (${request.resultMode === 'credential-load' ? `value.encoding === 'base64' ? ${Math.ceil(MAX_BYTES / 3) * 4} : ${MAX_BYTES}` : MAX_BYTES}) &&
         (value.names === undefined || (Array.isArray(value.names) && value.names.length <= 1000 &&
           value.names.every(name => typeof name === 'string' && byteLength(name) <= 256)));
     if (!valid) throw new Error('invalid credential script output');
     return JSON.stringify(value);
   })()`);
+    runners.set(request.resultMode, runner);
+  }
   const result = runner.runInContext(context, { timeout: scriptTimeout });
   if (typeof result !== 'string') throw new Error('invalid credential script output');
   if (Buffer.byteLength(result) > maxOutputBytes) throw new Error('credential script output is too large');
-  parentPort.postMessage(result);
-} catch (error) {
-  let message;
-  try { message = typeof error?.message === 'string' ? error.message : String(error); } catch { message = 'unknown error'; }
-  parentPort.postMessage({ error: message });
+  return result;
 }
+parentPort.on('message', request => {
+  try { parentPort.postMessage(runScript(request)); }
+  catch (error) {
+    let message;
+    try { message = typeof error?.message === 'string' ? error.message : String(error); } catch { message = 'unknown error'; }
+    parentPort.postMessage({ error: message });
+  }
+});
+parentPort.postMessage('ready');

@@ -60,6 +60,7 @@ import { MySqlCoordinator } from './infra/storage/coordination.js';
 import { SecretCrypto } from './secrets/crypto.js';
 import { SecretService } from './secrets/service.js';
 import { DynamicTools } from './tools/service.js';
+import { closeCredentialScriptWorkers } from './tools/credential-script.js';
 import { SharedFiles } from './shared-files/service.js';
 import { publishSharedDirectory } from './shared-files/mount.js';
 import { requireHarnessRelease } from './shared-files/harness.js';
@@ -384,6 +385,7 @@ const archiveInterval = setInterval(() => { void manager.scheduledArchive().catc
 archiveInterval.unref();
 async function shutdown() { if (shuttingDown) return; shuttingDown = true; server.close(); await hostGateway.close(); await nativeRelay.close(); await previewProxy?.close(); await reports.close(); await knowledge.close(); await memory.close(); await manager.close(); await cellboxRuntime.close();
   clearInterval(archiveInterval);
+  await closeCredentialScriptWorkers();
   await agentBuilder.close();
   if (taskCoordinator !== coordinator) await taskCoordinator.close();
   await coordinator?.close();

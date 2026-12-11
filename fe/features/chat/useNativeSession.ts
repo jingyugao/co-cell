@@ -218,6 +218,7 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
     for (const [key, question] of nativeQuestions.current) if (question.sessionId !== selected) nativeQuestions.current.delete(key);
     const id = selected; threadRef.current = ''; threadBoundRef.current = false; connectionRef.current = null; liveTurnIds.current = new Set(); activeTurnId.current = null; pendingStart.current = null; terminalTurnIds.current.clear(); let alive = true; let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let retryDelay = 500; let generation = 0; let connectionInactive = false;
+    let needsPreparation = false;
     let client: NativeAppServerClient | undefined;
     let historyRetry: ReturnType<typeof setTimeout> | undefined;
     const readHistory = () => api<Session>(`/api/sessions/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(15_000) });
@@ -248,11 +249,13 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
       clearTimeout(historyRetry);
       const attempt = ++generation;
       let attemptClient: NativeAppServerClient | undefined;
+      if (refresh) needsPreparation = true;
       try {
-        if (refresh || !connectionRef.current) {
+        if (needsPreparation || !connectionRef.current) {
           const prepared = await api<Connection>(`/api/sessions/${encodeURIComponent(id)}/connection`, { method: 'POST' });
           if (!alive || attempt !== generation) return;
-          if (refresh && client) { client.close(); if (clientRef.current === client) clientRef.current = null; client = undefined; }
+          if (client) { client.close(); if (clientRef.current === client) clientRef.current = null; client = undefined; }
+          needsPreparation = false;
           connectionRef.current = prepared;
           threadRef.current = prepared.threadId ?? '';
           threadBoundRef.current = Boolean(prepared.threadId);
@@ -388,6 +391,10 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
       if (selectedRef.current !== current.id || sessionRef.current?.id !== current.id || clientRef.current !== client)
         throw new Error('会话连接已切换，请在当前会话重试。');
     };
+    if (current.settings.permissionMode !== connectionRef.current?.session.settings.permissionMode) {
+      void refreshConnectionRef.current?.().catch(() => {});
+      throw new Error('会话权限模式已更新，正在重新连接。');
+    }
     assertCurrentConnection();
     const input = [{ type: 'text', text: prompt, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))];
     let threadId = threadRef.current;

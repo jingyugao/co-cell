@@ -4,7 +4,7 @@ import { traced } from '@co-cell/sandbox';
 import { withNativeUserInput } from '../../util/user-input.js';
 import type { SandboxImageIdentity, SandboxState } from '../../protocol/sandbox-types.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
-import { AppServerEventAdapter, Codex, CodexAppServerClient, nativeModelList, nativeTurnOptions, type NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
+import { AppServerEventAdapter, Codex, CodexAppServerClient, managedCodexPermissions, nativeModelList, nativeTurnOptions, type NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
 import { isNativeCodexModel } from '../models/native-codex.js';
 import { readFile } from 'node:fs/promises';
 import { basename, extname, posix } from 'node:path';
@@ -354,8 +354,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       observer.signal.throwIfAborted();
       const options = { workingDirectory: session.settings.workingDirectory, ...(session.settings.model ? { model: session.settings.model } : {}), ...modelOptions,
         modelReasoningEffort: session.settings.modelReasoningEffort, collaborationMode: session.settings.collaborationMode,
-        fastMode: session.settings.fastMode, sandboxMode: 'danger-full-access' as const,
-        webSearchMode: session.settings.webSearchMode, networkAccessEnabled: true, approvalPolicy: 'never' as const, skipGitRepoCheck: true, onInputRequest };
+        fastMode: session.settings.fastMode, ...managedCodexPermissions(session.settings.permissionMode),
+        webSearchMode: session.settings.webSearchMode, skipGitRepoCheck: true, onInputRequest };
       const thread = session.threadId ? codex.resumeThread(session.threadId, options) : codex.startThread(options);
       const input = images.length ? [{ type: 'text' as const, text: turn.prompt }, ...images.map(path => ({ type: 'local_image' as const, path }))] : turn.prompt;
       const streamed = await thread.runStreamed(input, { signal });
@@ -388,12 +388,13 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       await this.refreshCodexSkills(session, entry, signal);
       const model = await this.options.resolveModel?.(session, entry.sandbox, signal);
       let effectiveModel = model?.model || session.settings.model;
-      const threadOptions = { cwd: session.settings.workingDirectory, approvalPolicy: 'never', sandbox: 'danger-full-access',
+      const permissions = managedCodexPermissions(session.settings.permissionMode);
+      const threadOptions = { cwd: session.settings.workingDirectory, approvalPolicy: permissions.approvalPolicy, sandbox: permissions.sandboxMode,
         serviceTier: session.settings.fastMode ? 'fast' : 'default',
         ...(session.settings.model ? { model: session.settings.model } : {}),
         ...(model?.model ? { model: model.model } : {}), ...(model?.modelProvider ? { modelProvider: model.modelProvider } : {}),
         config: { web_search: session.settings.webSearchMode, 'features.fast_mode': true,
-          'sandbox_workspace_write.network_access': true } };
+          'sandbox_workspace_write.network_access': permissions.networkAccessEnabled } };
       const threadId = await this.reader.read(entry.metadata.id, async client => {
         if (isNativeCodexModel(session.settings) && !(await nativeModelList(client)).some(option => option.model === effectiveModel))
           throw new HttpError(409, '当前 Sandbox 的 Codex 运行时不再提供所选模型，请重新选择');
@@ -416,7 +417,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
         }
         return response.thread.id as string;
       }, signal);
-      return { threadId, threadOptions, turnOptions: nativeTurnOptions(session.settings, effectiveModel) };
+      return { threadId, threadOptions, turnOptions: nativeTurnOptions({ ...session.settings, ...permissions }, effectiveModel) };
     } finally { await this.releaseEntry(entry, true); }
   }
 
@@ -448,8 +449,12 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     return this.reader.read(session.sandbox.id, async client => {
       if (!['thread/start', 'thread/read', 'thread/turns/list'].includes(method) && session.threadId) {
         const { thread } = await client.request('thread/read', { threadId: session.threadId, includeTurns: false });
-        if (thread.status?.type === 'notLoaded')
-          await client.threadResume({ threadId: session.threadId, excludeTurns: true });
+        if (thread.status?.type === 'notLoaded') {
+          const permissions = managedCodexPermissions(session.settings.permissionMode);
+          await client.threadResume({ threadId: session.threadId, excludeTurns: true,
+            ...(permissions.sandboxPolicy && { sandbox: permissions.sandboxMode, approvalPolicy: permissions.approvalPolicy,
+              config: { 'sandbox_workspace_write.network_access': permissions.networkAccessEnabled } }) });
+        }
       }
       await guard?.();
       return client.request(method, params);

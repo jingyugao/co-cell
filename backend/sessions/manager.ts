@@ -11,6 +11,7 @@ import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type 
 import { CLAUDE_HOST_PORT, sandboxClaudeDefault, type ClaudeBoxClient } from '../execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
 import type { AgentKind } from '../../protocol/types.js';
+import { normalizePermissionMode } from '../../protocol/permission-modes.js';
 import { mapAppServerTurn, type SandboxRuntime, type ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
@@ -86,8 +87,7 @@ function stopSubscriptionWatch(watch: SubscriptionWatch | undefined) {
 }
 
 function normalizeExecutionSettings(settings: Settings): Settings {
-  // Sandbox is the isolation boundary; Codex inside it uses guidance rather than
-  // another filesystem/network sandbox (toolchain caches live outside cwd).
+  // Keep the legacy Sandbox defaults. permissionMode selects the engine policy.
   return settings.executionMode === 'sandbox'
     ? { ...settings, sandboxMode: 'danger-full-access', networkAccessEnabled: true }
     : settings;
@@ -232,9 +232,9 @@ export class SessionManager {
     return this.registeredHost?.claudeDefaults(project.id, deadline);
   }
 
-  async sandboxClaudeModel(project: Project, signal: AbortSignal) {
+  async sandboxClaudeDefaults(project: Project, signal: AbortSignal) {
     if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
-    return this.claude?.defaultModel(project.sandbox.id, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
+    return this.claude?.modelDefaults(project.sandbox.id, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
   }
   async projectCodexModels(project: Project, signal: AbortSignal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
@@ -2516,6 +2516,8 @@ export class SessionManager {
       const proposed = { ...this.defaults, ...modelDefaults,
         ...(executionMode !== this.defaults.executionMode ? { networkAccessEnabled: executionMode === 'sandbox' } : {}), ...input.settings,
         ...(project ? { executionMode: project.executionMode, workingDirectory: project.workingDirectory } : {}), };
+      proposed.permissionMode = executionMode === 'sandbox'
+        ? normalizePermissionMode(input.settings?.permissionMode, input.agentKind ?? 'codex') : undefined;
       if (input.settings?.model !== undefined && !input.settings.modelEntryId) delete proposed.modelEntryId;
       const runtimeDefault = claude && Boolean(modelDefaults)
         && (input.settings?.model === undefined && input.settings?.modelEntryId === undefined || proposed.modelEntryId === sandboxClaudeDefault.modelEntryId);
@@ -2599,10 +2601,12 @@ export class SessionManager {
     if (input.settings?.executionMode && input.settings.executionMode !== (session.settings.executionMode || 'local')) throw new HttpError(400, '已有会话不能切换执行环境，请新建任务');
     if (session.projectId && input.settings?.workingDirectory && posix.normalize(input.settings.workingDirectory) !== session.settings.workingDirectory) throw new HttpError(400, '项目会话不能修改工作目录');
     const proposed = { ...session.settings, ...input.settings };
+    proposed.permissionMode = proposed.executionMode === 'sandbox'
+      ? normalizePermissionMode(proposed.permissionMode, session.agentKind ?? 'codex') : undefined;
     if (input.settings?.model !== undefined && !input.settings.modelEntryId && input.settings.model !== session.settings.model) delete proposed.modelEntryId;
     const changedModel = proposed.model !== session.settings.model || proposed.modelEntryId !== session.settings.modelEntryId;
     if (session.agentKind === 'claude-code' && input.settings && Object.keys(input.settings).some(key =>
-      !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort'].includes(key)))
+      !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort', 'permissionMode'].includes(key)))
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
     const runtimeDefault = session.agentKind === 'claude-code' && !registered && proposed.modelEntryId === sandboxClaudeDefault.modelEntryId;

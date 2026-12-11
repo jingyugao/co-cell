@@ -98,4 +98,15 @@ test('existing conversations can change model and inference settings', async ({ 
   await expect(dialog).toHaveCount(0);
   expect(sessionPatches).toHaveLength(3);
   await testInfo.attach('chat-model-picker', { body: await page.screenshot(), contentType: 'image/png' });
+
+  await ui.openConversationSettings();
+  const permission = page.getByRole('combobox', { name: '权限模式' });
+  await expect(permission).toHaveValue('default');
+  await permission.selectOption('read-only');
+  await expect(page.getByRole('textbox', { name: '命令网络访问' })).toHaveValue('已关闭');
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => sessionPatch.settings.permissionMode).toBe('read-only');
+  await expect(permission).toHaveCount(0);
+  await ui.openConversationSettings();
+  await expect(permission).toHaveValue('read-only');
 });

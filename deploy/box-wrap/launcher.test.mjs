@@ -451,7 +451,6 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       '  }',
       '  if(m.method==="_session/steering")return send({jsonrpc:"2.0",id:m.id,result:{outcome:"promptRequired",reason:"noRunningTurn"}});',
       '  if(m.method==="session/prompt"){',
-      '    if(permissionMode!=="bypassPermissions")return send({jsonrpc:"2.0",id:m.id,error:{code:-32603,message:"Expected bypassPermissions before prompt"}});',
       '    if(m.params.prompt[0].text==="BREAK"){closeSync(0); setInterval(()=>{}, 1000); return;}',
       '    if(m.params.prompt[0].text==="HOLD"){',
       '      held=m.id;',
@@ -462,7 +461,7 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       '    send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_thought_chunk",messageId:"shared",content:{type:"text",text:"thinking"}}}});',
       '    send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message_chunk",messageId:"shared",content:{type:"text",text:"visible "}}}});',
       '    send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message_chunk",messageId:"shared",content:{type:"text",text:"answer"}}}});',
-      '    appendFileSync(' + JSON.stringify(counter) + ', JSON.stringify({text:m.params.prompt[0].text,openAiEnv:!!process.env.OPENAI_API_KEY,channel:process.env.ANTHROPIC_BASE_URL,key:process.env.ANTHROPIC_API_KEY,token:process.env.ANTHROPIC_AUTH_TOKEN,model:selectedModel,effort:selectedEffort,haiku:process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL,sonnet:process.env.ANTHROPIC_DEFAULT_SONNET_MODEL,opus:process.env.ANTHROPIC_DEFAULT_OPUS_MODEL}) + "\\n");',
+      '    appendFileSync(' + JSON.stringify(counter) + ', JSON.stringify({text:m.params.prompt[0].text,permissionMode,openAiEnv:!!process.env.OPENAI_API_KEY,channel:process.env.ANTHROPIC_BASE_URL,key:process.env.ANTHROPIC_API_KEY,token:process.env.ANTHROPIC_AUTH_TOKEN,model:selectedModel,effort:selectedEffort,haiku:process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL,sonnet:process.env.ANTHROPIC_DEFAULT_SONNET_MODEL,opus:process.env.ANTHROPIC_DEFAULT_OPUS_MODEL}) + "\\n");',
       '    return send({jsonrpc:"2.0",id:m.id,result:{stopReason:"end_turn"}});',
       '  }',
       '  return send({jsonrpc:"2.0",id:m.id,result:{}});',
@@ -496,9 +495,10 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       assert.equal(sent.length, 1);
       assert.match(sent[0].text, /Answer: A/);
       assert.equal(sent[0].openAiEnv, false);
+      assert.equal(sent[0].permissionMode, 'bypassPermissions');
       const answerAfterSwitch = await fetch(base + path + '/answers', { method:'POST', headers:{'content-type':'application/json'},
         body:JSON.stringify({ ownerTurnId:turnId, requestId:'q-switch', answers:['new'], cwd:workspace,
-          model:'new-model', effort:'xhigh', env:{ ANTHROPIC_BASE_URL:'https://new.example', ANTHROPIC_API_KEY:'new-secret', ANTHROPIC_MODEL:'new-model',
+          model:'new-model', effort:'xhigh', permissionMode:'acceptEdits', env:{ ANTHROPIC_BASE_URL:'https://new.example', ANTHROPIC_API_KEY:'new-secret', ANTHROPIC_MODEL:'new-model',
             ANTHROPIC_DEFAULT_HAIKU_MODEL:'fast-model', ANTHROPIC_DEFAULT_SONNET_MODEL:'work-model', ANTHROPIC_DEFAULT_OPUS_MODEL:'deep-model' } }) });
       assert.equal(answerAfterSwitch.status, 200);
       for (let attempt = 0; attempt < 200; attempt++) {
@@ -517,6 +517,7 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       assert.equal(switched[1].key, 'new-secret');
       assert.equal(switched[1].model, 'new-model');
       assert.equal(switched[1].effort, 'xhigh');
+      assert.equal(switched[1].permissionMode, 'acceptEdits');
       assert.equal(switched[1].haiku, 'fast-model');
       assert.equal(switched[1].sonnet, 'work-model');
       assert.equal(switched[1].opus, 'deep-model');
@@ -536,6 +537,7 @@ test('Claude ACP host reconciles durable answers once and preserves unknown outc
       };
       const reset = await submitEffort('88dbdd89-f202-4b8d-bb1a-a54c74f18122');
       assert.equal(reset.status, 'completed');
+      assert.equal(JSON.parse((await readFile(counter, 'utf8')).trim().split('\n').at(-1)).permissionMode, 'bypassPermissions');
       assert.equal((await submitEffort('d8dd5b38-8027-400a-90ea-150c800748ca', 'low')).status, 'completed');
       assert.equal((await submitEffort('e8856989-e568-45a8-b6ab-201402d35a79', 'default')).status, 'completed');
       const rejected = await submitEffort('7e358647-a617-435c-b163-1c86ce168e17', 'max');

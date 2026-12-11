@@ -155,13 +155,13 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
     const [nativeCodex, nativeClaude] = await Promise.all([
       project && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
-      project && catalog.claudeDefaults ? manager.sandboxClaudeModel(project, signal).catch(() => undefined) : undefined,
+      project && catalog.claudeDefaults ? manager.sandboxClaudeDefaults(project, signal).catch(() => undefined) : undefined,
     ]);
     const modelOptions = nativeCodex?.length ? nativeCodexOptions(nativeCodex).map(option =>
       catalog.modelOptions.find(existing => existing.channelId === 'agent' && existing.model === option.model) ?? option) : catalog.modelOptions;
     const sandboxClaude = (!project || project.executionMode === 'sandbox') && catalog.claudeDefaults;
     const claudeModelOptions = sandboxClaude
-      ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
+      ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude?.model ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
     const defaults = modelOptions.find(option => option.id === catalog.defaults.modelEntryId)
       ?? modelOptions.find(option => option.model === (nativeCodex?.find(model => model.isDefault)?.model ?? catalog.defaults.model))
       ?? catalog.defaults;
@@ -170,7 +170,8 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       models: [...new Set(modelOptions.map(option => option.model))],
       defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
       capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
-        claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
+        claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length),
+        claudePermissionModes: nativeClaude?.supportsPermissionModes } });
   });
   app.post('/api/diagnostics/page-load', async c => {
     let payload: unknown;

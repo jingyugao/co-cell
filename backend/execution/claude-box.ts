@@ -5,6 +5,7 @@ import type { Session, SessionStatus, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
 import { claudeBackgroundLog, claudeBackgroundPath, claudeBackgroundTasks, type ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
+import { normalizePermissionMode } from '../../protocol/permission-modes.js';
 
 /** Reserved for the project-local ACP host. Browser previews must never route to this port. */
 export const CLAUDE_HOST_PORT = 4501;
@@ -25,7 +26,7 @@ const activitySchema = bindingSchema.extend({ turnId: z.string().optional(), act
   status: z.enum(['idle', 'running', 'completed', 'failed', 'cancelled', 'unknown']) });
 const snapshotFragment = bindingSchema.extend({ fragment: z.string().max(700_000).regex(/^[A-Za-z0-9+/]+={0,2}$/),
   nextFragment: z.string().max(4096).nullable() });
-export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional() });
+export const claudeModelDefaults = z.object({ model: z.string().min(1).max(200).optional(), supportsPermissionModes: z.boolean().default(false) });
 
 export function claudeModelRequest(selected: ModelSelection) {
   const env = { ANTHROPIC_BASE_URL: anthropicBaseUrl(selected.endpoint), ANTHROPIC_MODEL: selected.model,
@@ -66,7 +67,7 @@ export class ClaudeBoxClient {
     catch { throw new HttpError(503, '无法连接 Claude 会话宿主，请检查 Sandbox 镜像及运行状态'); }
   }
 
-  async health(box: string): Promise<{ active: boolean; supportsEffort?: boolean }> {
+  async health(box: string): Promise<{ active: boolean; supportsEffort?: boolean; supportsPermissionModes?: boolean }> {
     const data = await (await this.request(box, '/health')).json();
     if (data.protocol !== 'cocell-claude-acp-v1' || typeof data.active !== 'boolean')
       throw new HttpError(503, '当前 Sandbox 镜像不支持 Claude Code');
@@ -74,12 +75,16 @@ export class ClaudeBoxClient {
   }
 
   async defaultModel(box: string, signal: AbortSignal) {
+    return (await this.modelDefaults(box, signal)).model;
+  }
+
+  async modelDefaults(box: string, signal: AbortSignal) {
     try {
       const response = await this.request(box, '/model-defaults', { signal });
-      return claudeModelDefaults.parse(await response.json()).model;
+      return claudeModelDefaults.parse(await response.json());
     } catch (error) {
       if (!(error instanceof HttpError) || error.status !== 404 || !this.readLegacyDefaults) throw error;
-      return (await this.readLegacyDefaults(box, signal)).model;
+      return { model: (await this.readLegacyDefaults(box, signal)).model, supportsPermissionModes: false };
     }
   }
 
@@ -167,10 +172,18 @@ export class ClaudeBoxClient {
   private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile',
     selected: ModelSelection | undefined, input: Record<string, unknown>) {
     const effort = session.settings.claudeEffort;
-    if (effort && effort !== 'default' && (await this.health(box)).supportsEffort !== true)
+    const mode = normalizePermissionMode(session.settings.permissionMode, 'claude-code');
+    const permissionMode = mode === 'manual' ? 'default' : mode === 'default' ? undefined : mode;
+    const explicitEffort = Boolean(effort && effort !== 'default');
+    const capabilities = explicitEffort || permissionMode ? await this.health(box) : undefined;
+    if (explicitEffort && capabilities?.supportsEffort !== true)
       throw new HttpError(409, '当前 Sandbox 镜像不支持设置 Claude 推理强度，请选择默认或升级镜像');
+    if (permissionMode && permissionMode !== 'bypassPermissions' && capabilities?.supportsPermissionModes !== true)
+      throw new HttpError(409, '当前 Sandbox 运行时不支持选择 Claude 权限模式，请选择沿用默认或升级运行时');
+    const body = { ...input, cwd: session.settings.workingDirectory, effort,
+      permissionMode: capabilities?.supportsPermissionModes === true ? permissionMode : undefined };
     if (!selected) return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, {
-      method: 'POST', body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort }),
+      method: 'POST', body: JSON.stringify(body),
     });
     const useRuntimeDefault = session.settings.modelEntryId === sandboxClaudeDefault.modelEntryId;
     let options = selected.installedAgent ? { installedAgent: true } : claudeModelRequest(selected);
@@ -188,7 +201,7 @@ export class ClaudeBoxClient {
       }
     }
     return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, { method: 'POST',
-      body: JSON.stringify({ ...input, cwd: session.settings.workingDirectory, effort, ...(useRuntimeDefault && { useRuntimeDefault }), ...options }) }, selected.apiKey);
+      body: JSON.stringify({ ...body, ...(useRuntimeDefault && { useRuntimeDefault }), ...options }) }, selected.apiKey);
   }
 
   async submit(box: string, session: Session, selected: ModelSelection | undefined, id: string, prompt: string, images: string[]) {

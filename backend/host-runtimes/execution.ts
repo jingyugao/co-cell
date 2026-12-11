@@ -16,7 +16,7 @@ export const registeredHostModel = { model: 'WSL 默认', modelEntryId: 'host-co
 
 export function registeredHostSettings(settings: Settings, cwd: string): Settings {
   return { ...settings, ...registeredHostModel, executionMode: 'local', workingDirectory: cwd,
-    sandboxMode: 'workspace-write', networkAccessEnabled: false };
+    sandboxMode: 'workspace-write', networkAccessEnabled: false, permissionMode: undefined };
 }
 
 export function stableHostId(...parts: string[]) {

@@ -474,6 +474,58 @@ test('sending from a paused native session waits for its Codex handshake and reu
   expect(ui.count('POST', '/api/sessions')).toBe(0);
 });
 
+for (const status of ['idle', 'running']) test(`queued messages preserve draft and images and handle a turn starting first (${status})`, async ({ page, ui }) => {
+  ui.projects.get('paused').sandbox.status = 'ready';
+  if (status === 'running') ui.setRunning();
+  const session = ui.sessions.get('old-session');
+  const queue = [
+    { id: 'queued-edit', input: [{ type: 'text', text: '排队的消息' }, { type: 'localImage', path: '/tmp/queued.png' }] },
+    { id: 'queued-race', input: [{ type: 'text', text: '已经开始' }] },
+  ];
+  const rpc = [];
+  await page.route('**/api/config**', route => route.fulfill({ json: { defaults: session.settings,
+    sandbox: { enabled: true }, capabilities: { nativeWebSocket: true } } }));
+  await page.route('**/api/sessions/old-session/connection', route => route.fulfill({ json: {
+    session, threadId: session.threadId, websocketPath: '/native-queue-test', turnOptions: {}, threadOptions: {},
+  } }));
+  await page.routeWebSocket('**/native-queue-test', socket => socket.onMessage(raw => {
+    const request = JSON.parse(raw);
+    rpc.push(request);
+    if (request.id === undefined) return;
+    let result = {};
+    if (request.method === 'thread/queue/list') result = { data: queue };
+    if (request.method === 'thread/queue/delete') {
+      const index = queue.findIndex(item => item.id === request.params.queuedSubmissionId);
+      const deleted = index >= 0 && request.params.queuedSubmissionId !== 'queued-race';
+      if (deleted) queue.splice(index, 1);
+      result = { deleted };
+      setTimeout(() => socket.send(JSON.stringify({ id: request.id, result })), 300);
+      return;
+    }
+    if (request.method === 'turn/start') result = { turn: { id: 'edited-turn' } };
+    socket.send(JSON.stringify({ id: request.id, result }));
+  }));
+  await openSavedWorkspace(page, 'old-session');
+  const edit = page.getByRole('button', { name: '编辑待执行消息 1' });
+  await expect(edit).toBeEnabled();
+  await ui.editor.fill('已有草稿');
+  await page.getByRole('button', { name: '删除待执行消息 2' }).click();
+  await expect(page.getByText(/待执行消息已开始执行或不存在/)).toBeVisible();
+  await expect(ui.editor).toHaveValue('已有草稿');
+  await edit.click();
+  const send = page.getByRole('button', { name: status === 'running' ? '追加消息' : '发送任务', exact: true });
+  await expect(send).toBeDisabled();
+  await expect(ui.editor).toHaveValue('已有草稿\n\n排队的消息');
+  await expect(page.getByRole('button', { name: '移除 queued.png' })).toBeVisible();
+  const method = status === 'running' ? 'turn/steer' : 'turn/start';
+  await send.click();
+  await expect.poll(() => rpc.find(call => call.method === method)).toBeTruthy();
+  expect(rpc.find(call => call.method === method).params.input).toEqual([
+    { type: 'text', text: '已有草稿\n\n排队的消息', text_elements: [] },
+    { type: 'localImage', path: '/tmp/queued.png' },
+  ]);
+});
+
 test('choosing a project and switching sessions share its wake without sending the old draft', async ({ page, ui }) => {
   await page.goto('/#projects');
   const card = page.getByRole('article', { name: '暂停项目', exact: true });

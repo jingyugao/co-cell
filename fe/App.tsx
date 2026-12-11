@@ -11,6 +11,7 @@ import { useProjectEntry } from './features/projects/useProjectEntry';
 import './features/projects/ProjectEntry.css';
 import { useSessionStream } from './features/chat/useSessionStream';
 import { useNativeSession } from './features/chat/useNativeSession';
+import type { NativeQueuedSubmission } from '../protocol/native-app-server';
 import { useConversationActivity } from './features/chat/useConversationActivity';
 import { sessionActivity } from '../util/session-activity';
 import { usePromptDraft } from './features/chat/usePromptDraft';
@@ -58,6 +59,14 @@ const isArchived = (value: ArchivableSession) => Boolean(value.archivedAt);
 const archivedAt = (value: ArchivableSession) => value.archivedAt || '';
 const dateTime = (value: string) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '—';
 const turnPrompt = (session: Session | null) => session?.turns.at(-1)?.prompt || '继续';
+const queuedText = (item: NativeQueuedSubmission) => item.input.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n');
+const canEditQueuedSubmission = (item: NativeQueuedSubmission) => Boolean(queuedText(item).trim()) && item.input.every(part => {
+  if (part.type === 'localImage') return Boolean(part.path) && !(part as { detail?: unknown }).detail;
+  if (part.type !== 'text') return false;
+  const elements = (part as { text_elements?: unknown[]; textElements?: unknown[] }).text_elements
+    ?? (part as { textElements?: unknown[] }).textElements;
+  return !elements?.length;
+});
 
 const taskCoordinatorSuggestion = {
   icon: 'code' as const,
@@ -298,6 +307,9 @@ export default function App() {
   const [claudeDraftModel, setClaudeDraftModel] = useState<{ model: string; modelEntryId: string } | null>(null);
   const [claudeDraftEffort, setClaudeDraftEffort] = useState<Settings['claudeEffort']>('default');
   const [attachments, setAttachments] = useState<{ path: string; name: string }[]>([]);
+  const [pendingQueueAttachments, setPendingQueueAttachments] = useState<Record<string, { path: string; name: string }[]>>({});
+  const [queueAction, setQueueAction] = useState<string | null>(null);
+  const queueActionRef = useRef(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -441,7 +453,7 @@ export default function App() {
   const onUserInputAnswered = useCallback((updated: Session) => {
     setSession(current => current?.id === updated.id ? updated : current);
   }, [setSession]);
-  const { prompt, setPrompt, setSessionDraft, moveToSession } = usePromptDraft(
+  const { prompt, setPrompt, setSessionDraft, appendSessionDraft, moveToSession } = usePromptDraft(
     selected ? `session:${selected}` : `project:${selectedProject ?? ''}:new`,
   );
   const validCodexDraft = draftSettings && (!config?.modelOptions || config.modelOptions.some(option =>
@@ -499,6 +511,15 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [loading, selected, session?.id, loadingHistory, historyReady, nativeHistoryManaged, nativeConnectEnabled, native.connected, conversationTurns.length]);
   const archivedSession = Boolean((session ?? selectedSummary)?.archivedAt);
+  useEffect(() => {
+    if (!selected || !pendingQueueAttachments[selected]) return;
+    setAttachments(current => [...current, ...pendingQueueAttachments[selected]]);
+    setPendingQueueAttachments(current => {
+      const next = { ...current };
+      delete next[selected];
+      return next;
+    });
+  }, [selected, pendingQueueAttachments]);
   const claudeReattachUnavailable = archivedSession ? '会话已归档，请取消归档后再接回网页'
     : projectReadOnly ? '项目当前只读，暂时无法接回网页'
     : busy ? '正在处理会话操作，请稍候'
@@ -738,7 +759,7 @@ export default function App() {
     await refreshWorkspace(); return created;
   }
   async function send() {
-    if (!prompt.trim() || busy || claudeTerminalBlocked || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || (selected && !selectedSummary && !session)) return;
+    if (!prompt.trim() || busy || queueActionRef.current || claudeTerminalBlocked || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || (selected && !selectedSummary && !session)) return;
     const submittedPrompt = prompt.trim();
     const submittedImages = attachments.map(attachment => attachment.path);
     let target: Session | null = null;
@@ -782,6 +803,41 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function stop() { if (!session || (projectReadOnly && !projectDeleting)) return; setBusy(true); try { if (nativeEnabled && !projectDeleting) await native.stop(); else await api(`/api/sessions/${session.id}/stop`, { method: 'POST' }); } catch (err) { setError(message(err)); } finally { setBusy(false); } }
+  async function updateQueuedSubmission(item: NativeQueuedSubmission, edit: boolean) {
+    if (!session || busy || projectReadOnly || archivedSession || localReadOnly || queueActionRef.current) return;
+    const sessionId = session.id;
+    const images = item.input.filter(part => part.type === 'localImage' && part.path)
+      .map(part => ({ path: part.path!, name: basename(part.path!) }));
+    if (edit && (!canEditQueuedSubmission(item) || attachments.length + images.length > 5)) {
+      setError('无法编辑此消息，请确认附件格式和数量。');
+      return;
+    }
+    queueActionRef.current = true;
+    setQueueAction(item.id);
+    setError('');
+    const restoreDraft = () => {
+      appendSessionDraft(sessionId, queuedText(item));
+      if (selectionCurrent(sessionId)) {
+        setAttachments(current => [...current, ...images]);
+        textarea.current?.focus();
+      } else if (images.length) {
+        setPendingQueueAttachments(current => ({ ...current, [sessionId]: [...(current[sessionId] ?? []), ...images] }));
+      }
+    };
+    try {
+      await native.removeQueuedSubmission(item.id);
+      if (edit) restoreDraft();
+    } catch (err) {
+      const unknown = Boolean(err && typeof err === 'object' && 'unknownOutcome' in err && err.unknownOutcome);
+      if (edit && unknown) restoreDraft();
+      if (selectionCurrent(sessionId)) setError(edit && unknown
+        ? `编辑结果未知，已保存消息副本到草稿，请检查队列状态。${message(err)}`
+        : `${edit ? '编辑' : '删除'}待执行消息失败：${message(err)}`);
+    } finally {
+      queueActionRef.current = false;
+      setQueueAction(null);
+    }
+  }
   async function reattachClaude() {
     if (!session || !terminateExternal || claudeReattachUnavailable) return;
     if (!window.confirm('结束正在使用此会话的本机 Claude 进程，并在网页继续？')) return;
@@ -832,6 +888,7 @@ export default function App() {
     } finally { setBusy(false); }
   }
   async function upload(files: FileList | null) {
+    if (queueActionRef.current) return;
     if (!files?.length || archivedSession || projectReadOnly || hostProject) return;
     if (files.length + attachments.length > 5) { setError('每条消息最多添加 5 张图片。'); return; }
     if (Array.from(files).some(file => file.size === 0 || file.size > 10 * 1024 * 1024)) { setError('图片大小须在 1 字节到 10 MB 之间。'); return; }
@@ -953,9 +1010,13 @@ export default function App() {
           {(loadingHistory || (nativeHistoryManaged && !native.connected && !conversationTurns.length)) && (session?.threadId || nativeHistoryManaged) ? <div className="history-loading" role="status">正在加载历史消息…</div> : !conversationTurns.length ? <div className="welcome"><div className="welcome-eyebrow"><span className="connection-dot" />YOUR WORKSPACE, WITH AN AGENT</div><Mark /><h1>一起，把想法变成代码。</h1><p>{sandbox ? <>CoCell 在独立的 Sandbox 环境中阅读、编写和运行代码。<br />本项目的会话共享文件和已安装工具，可以继续已有工作或克隆仓库。</> : <>让 CoCell 阅读项目、编写代码、执行代码。<br />从一个任务开始，所有进展都在这里。</>}</p><div className="suggestions">{suggestions.map(item => <button key={item.title} onClick={() => { editPrompt(item.text); textarea.current?.focus(); }}><Icon name={item.icon} size={20} /><strong>{item.title}</strong><span>{"description" in item ? item.description : item.text}</span><span className="suggestion-arrow">↗</span></button>)}</div></div> : session && <ConversationHistory session={session} billingSelection={billingSelection} projectReadOnly={projectReadOnly} subagents={subagentHistory.agents} onUserInputAnswered={onUserInputAnswered} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} onOpenFile={openConversationFile} />}
         {nativeEnabled && native.queuedSubmissions.length > 0 && <section className="user-input-card" aria-label="待执行消息">
           <header><strong>待执行消息</strong><span>{native.queuedSubmissions.length}</span></header>
-          <ol>{native.queuedSubmissions.map(item => <li key={item.id}>
-            <p>{item.input.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n')}</p>
+          <ol>{native.queuedSubmissions.map((item, index) => <li key={item.id}>
+            <p>{queuedText(item)}</p>
             {item.input.filter(part => part.type === 'localImage' || part.type === 'image').map((part, index) => <span key={index}>附件 {part.path ? basename(part.path) : index + 1}</span>)}
+            <div className="queued-submission-actions">
+              <button type="button" aria-label={`编辑待执行消息 ${index + 1}`} title={!canEditQueuedSubmission(item) ? '此消息包含暂不支持编辑的内容' : undefined} disabled={!native.connected || busy || projectReadOnly || archivedSession || localReadOnly || Boolean(queueAction) || !canEditQueuedSubmission(item)} onClick={() => void updateQueuedSubmission(item, true)}>编辑</button>
+              <button type="button" aria-label={`删除待执行消息 ${index + 1}`} disabled={!native.connected || busy || projectReadOnly || archivedSession || localReadOnly || Boolean(queueAction)} onClick={() => void updateQueuedSubmission(item, false)}>删除</button>
+            </div>
           </li>)}</ol>
         </section>}
         </div>
@@ -967,7 +1028,7 @@ export default function App() {
         </div>}{sandboxNotReady && <div className={`project-entry-status${entry.error ? ' is-error' : ''}`} role="status" aria-live="polite">
           {environmentPending ? <><span className="spinner" aria-hidden="true" /><span>{project?.sandboxOperation?.kind === 'resume' || project?.sandbox?.status === 'paused' ? '正在恢复环境' : '正在准备环境'}，可以先输入任务…</span></>
             : <><span>{project && canAutoResumeProject(project) ? '环境已暂停，输入任务时会自动恢复。' : entry.error || '环境暂不可用，请重新读取状态。'}</span>{canResumeProject && <button disabled={entry.pending || Boolean(resumingProject)} onClick={() => void resumeCurrentProject()}>恢复运行</button>}<button onClick={entry.retry}>重新读取状态</button><button onClick={() => navigate('projects')}>项目管理</button></>}
-        </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}>{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => void upload(event.target.files)} /><button className="icon-button" aria-label="添加图片" title={hostProject ? "WSL 会话暂仅支持文字" : "添加图片"} disabled={hostProject || busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session)} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(claudeTerminalBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{sandbox ? 'Sandbox · 沙箱内完全访问' : hostProject ? 'WSL' : settings?.sandboxMode === 'read-only' ? '只读沙箱' : settings?.sandboxMode === 'workspace-write' ? '工作区可写' : '完全访问'}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
+        </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}>{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => void upload(event.target.files)} /><button className="icon-button" aria-label="添加图片" title={hostProject ? "WSL 会话暂仅支持文字" : "添加图片"} disabled={hostProject || busy || Boolean(queueAction) || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session)} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(queueAction) || Boolean(claudeTerminalBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{sandbox ? 'Sandbox · 沙箱内完全访问' : hostProject ? 'WSL' : settings?.sandboxMode === 'read-only' ? '只读沙箱' : settings?.sandboxMode === 'workspace-write' ? '工作区可写' : '完全访问'}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
       </section></div>
     </main>}
     {archiveDetail && <ArchiveViewer archiveKey={archiveDetail.key} versionId={archiveDetail.versionId} archiveMeta={archiveDetail.meta} onClose={() => setArchiveDetail(null)} />}

@@ -415,7 +415,7 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
       const pending = { turnId: expectedTurnId, text: prompt, accepted: false, observed: false };
       pendingSteers.current.push(pending);
       try {
-        await client.request('turn/steer', { threadId, expectedTurnId, input: [{ type: 'text', text: prompt, text_elements: [] }] });
+        await client.request('turn/steer', { threadId, expectedTurnId, input });
         assertCurrentConnection();
         pending.accepted = true;
         setSessionRef.current(value => value?.id === current.id ? { ...value, turns: value.turns.map(turn => turn.id === expectedTurnId || turn.nativeTurnId === expectedTurnId
@@ -489,6 +489,26 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
     if (selectedRef.current === current.id) setSessionRef.current(updated);
   }, [withNativeQuestions]);
 
+  const removeQueuedSubmission = useCallback(async (queuedSubmissionId: string) => {
+    const client = clientRef.current, threadId = threadRef.current;
+    if (!client || !connectedRef.current || !threadId) throw new Error('Codex App Server 尚未连接');
+    let result: { deleted?: boolean };
+    try {
+      result = await client.request('thread/queue/delete', { threadId, queuedSubmissionId });
+    } catch (error) {
+      if (client === clientRef.current && threadId === threadRef.current) await refreshQueue();
+      throw error;
+    }
+    if (result?.deleted !== true) {
+      if (client === clientRef.current && threadId === threadRef.current) await refreshQueue();
+      throw new Error('待执行消息已开始执行或不存在，请刷新后重试。');
+    }
+    if (client === clientRef.current && threadId === threadRef.current) {
+      queueRevision.current++;
+      setQueuedSubmissions(current => current.filter(item => item.id !== queuedSubmissionId));
+    }
+  }, [refreshQueue]);
+
   const refreshConnection = useCallback(async () => {
     const refresh = refreshConnectionRef.current;
     if (!refresh) throw new Error('会话连接尚未就绪');
@@ -505,5 +525,5 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
     }
   }, []);
 
-  return { connected, queuedSubmissions, waitUntilConnected, refreshConnection, renewLease, send, stop, answer };
+  return { connected, queuedSubmissions, waitUntilConnected, refreshConnection, renewLease, send, stop, answer, removeQueuedSubmission };
 }

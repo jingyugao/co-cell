@@ -43,10 +43,15 @@ export function usePromptDraft(key: string) {
     else delete next[draftKey];
     return next;
   });
+  const appendSessionDraft = (id: string, value: string) => updateDrafts(current => {
+    const draftKey = `session:${id}`;
+    const existing = current[draftKey] ?? '';
+    return { ...current, [draftKey]: existing.trim() ? `${existing}\n\n${value}` : value };
+  });
   const moveToSession = (id: string) => updateDrafts(current => {
     const next = { ...current, [`session:${id}`]: current[key] ?? '' };
     delete next[key];
     return next;
   });
-  return { prompt, setPrompt, setSessionDraft, moveToSession };
+  return { prompt, setPrompt, setSessionDraft, appendSessionDraft, moveToSession };
 }

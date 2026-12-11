@@ -152,7 +152,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     await this.pool.query(`CREATE TABLE IF NOT EXISTS sessions (
       id CHAR(36) PRIMARY KEY,project_id CHAR(36) NULL,thread_id VARCHAR(191) NULL,native_history_path TEXT NULL,title VARCHAR(255) NOT NULL,
       agent_kind VARCHAR(32) NOT NULL DEFAULT 'codex',execution_mode ENUM('sandbox','local') NOT NULL,working_directory TEXT NOT NULL,model VARCHAR(200) NOT NULL,model_entry_id VARCHAR(200) NULL,
-      model_reasoning_effort VARCHAR(20) NOT NULL,sandbox_mode VARCHAR(32) NOT NULL,web_search_mode VARCHAR(16) NOT NULL,
+      model_reasoning_effort VARCHAR(20) NOT NULL,permission_mode VARCHAR(32) NULL,sandbox_mode VARCHAR(32) NOT NULL,web_search_mode VARCHAR(16) NOT NULL,
       collaboration_mode VARCHAR(16) NOT NULL DEFAULT 'default',fast_mode BOOLEAN NOT NULL DEFAULT FALSE,
       network_access_enabled BOOLEAN NOT NULL,status ENUM('idle','running','completed','failed','cancelled') NOT NULL,
       turn_count BIGINT UNSIGNED NOT NULL DEFAULT 0,context_input_tokens BIGINT UNSIGNED NULL,context_cached_input_tokens BIGINT UNSIGNED NULL,
@@ -162,11 +162,12 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
       INDEX sessions_status(status),INDEX sessions_native_thread(thread_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
     const [modeColumns] = await this.pool.query<Array<RowDataPacket & { COLUMN_NAME: string }>>(
-      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sessions' AND COLUMN_NAME IN ('collaboration_mode','fast_mode','agent_kind')");
+      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sessions' AND COLUMN_NAME IN ('collaboration_mode','fast_mode','agent_kind','permission_mode')");
     for (const [column, definition] of [
       ['collaboration_mode', "VARCHAR(16) NOT NULL DEFAULT 'default'"],
       ['fast_mode', 'BOOLEAN NOT NULL DEFAULT FALSE'],
       ['agent_kind', "VARCHAR(32) NOT NULL DEFAULT 'codex'"],
+      ['permission_mode', 'VARCHAR(32) NULL'],
     ]) {
       if (modeColumns.some(row => row.COLUMN_NAME === column)) continue;
       try { await this.pool.query(`ALTER TABLE sessions ADD COLUMN ${column} ${definition}`); }

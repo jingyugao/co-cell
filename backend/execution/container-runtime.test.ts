@@ -7,6 +7,44 @@ import type { ProjectSandboxes } from '../sandboxes/project-sandboxes.js';
 import type { Session } from '../../protocol/types.js';
 import { AppServerReader } from './app-server-reader.js';
 import { CodexAppServerClient } from '../../packages/agentcore/src/index.mjs';
+import { permissionModes } from '../../protocol/permission-modes.js';
+
+test('managed Codex permissions reach thread setup and override an existing turn policy', async t => {
+  const resumed: Array<Record<string, unknown>> = [];
+  t.mock.method(CodexAppServerClient.prototype, 'connect', async () => {});
+  t.mock.method(CodexAppServerClient.prototype, 'request', async (method: string, params: Record<string, unknown>) => {
+    assert.equal(method, 'thread/resume');
+    resumed.push(params);
+    return { thread: { id: 'same-thread' } };
+  });
+  const reader = new AppServerReader(async () => ({ url: 'ws://test' }), error => assert.fail(String(error)));
+  const runtime = new ContainerCodexRuntime({ provider: {} as SandboxProvider,
+    sandboxes: { close: async () => {} } as unknown as ProjectSandboxes, apiKey: '', appServerReader: reader,
+    paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false });
+  t.mock.method(runtime as any, 'acquire', async () => ({ metadata: { id: 'box-one' } }));
+  t.mock.method(runtime as any, 'prepareEnvironment', async () => {});
+  const cases = [undefined, ...permissionModes.codex, 'unsupported' as const];
+  const readOnly = { type: 'readOnly', networkAccess: false };
+  const workspaceWrite = { type: 'workspaceWrite', writableRoots: [], networkAccess: false,
+    excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+  const fullAccess = { type: 'dangerFullAccess' };
+  const modes = ['danger-full-access', 'danger-full-access', 'read-only', 'workspace-write', 'danger-full-access', 'danger-full-access'];
+  const policies = [undefined, fullAccess, readOnly, workspaceWrite, fullAccess, fullAccess];
+  try {
+    for (const [i, permissionMode] of cases.entries()) {
+      const session = { threadId: 'same-thread', settings: { workingDirectory: '/workspace',
+        model: 'fixture', webSearchMode: 'disabled', permissionMode } } as Session;
+      const prepared = await runtime.prepareNativeSession(session, new AbortController().signal, async () => {});
+      assert.equal(prepared.threadId, 'same-thread');
+      assert.equal(prepared.threadOptions.sandbox, modes[i]);
+      assert.equal(prepared.threadOptions.approvalPolicy, 'never');
+      assert.equal(prepared.threadOptions.config['sandbox_workspace_write.network_access'], modes[i] === 'danger-full-access');
+      assert.deepEqual(resumed.at(-1), { ...prepared.threadOptions, threadId: 'same-thread', excludeTurns: true });
+      assert.deepEqual(prepared.turnOptions.sandboxPolicy, policies[i]);
+      assert.equal(prepared.turnOptions.approvalPolicy, policies[i] ? 'never' : undefined);
+    }
+  } finally { await runtime.close(); }
+});
 
 test('turns reuse the read transport and keep native success when remote usage cleanup fails', async t => {
   let connects = 0, releases = 0;

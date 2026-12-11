@@ -3,6 +3,7 @@ import type { SandboxImageIdentity, SandboxState } from './sandbox-types.js';
 import type { ThreadEvent, ThreadItem, Usage } from './agent-protocol.js';
 import type { UserInputRequest } from './user-input-types.js';
 import type { InputRequestType } from './input-request-types.js';
+import type { PermissionMode } from './permission-modes.js';
 
 /** A bound thread's execution status is unknown until read from Codex. */
 export type SessionStatus = 'unknown' | 'idle' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -67,6 +68,8 @@ export interface Settings {
   modelReasoningEffort: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
   /** Claude Code uses its own default when unset. */
   claudeEffort?: ClaudeEffort;
+  /** Per-session permission selection in a managed Sandbox. Omission preserves legacy behavior. */
+  permissionMode?: PermissionMode;
   collaborationMode?: 'default' | 'plan';
   fastMode?: boolean;
   sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access';
@@ -395,7 +398,8 @@ export interface AppConfig {
   codexVersion: string;
   auth: 'api-key' | 'local-codex';
   approvalPolicy: 'never';
-  capabilities: { interactiveApprovals: false; tokenDeltas: false; sandboxPreviews?: boolean; nativeWebSocket?: boolean; codex?: boolean; claudeCode?: boolean };
+  capabilities: { interactiveApprovals: false; tokenDeltas: false; sandboxPreviews?: boolean; nativeWebSocket?: boolean; codex?: boolean; claudeCode?: boolean;
+    claudePermissionModes?: boolean };
 }
 export type StreamMessage =
   | { type: 'snapshot'; session: Session }

@@ -6,6 +6,7 @@ import { claudeEffortLevels, SESSION_ACTIVITY_BATCH_LIMIT, type AppConfig, type 
 import type { SessionManager } from './manager.js';
 import { claudeReattach } from '../../protocol/runtime-connector.js';
 import { claudeBackgroundLogQuery, claudeBackgroundTaskId } from '../../protocol/claude-background-tasks.js';
+import { normalizePermissionMode } from '../../protocol/permission-modes.js';
 
 const settingsSchema = z.object({
   executionMode: z.enum(['local', 'sandbox']),
@@ -14,6 +15,7 @@ const settingsSchema = z.object({
   modelEntryId: z.string().trim().min(1).max(100),
   modelReasoningEffort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']),
   claudeEffort: z.enum(claudeEffortLevels),
+  permissionMode: z.unknown().transform(value => normalizePermissionMode(value)),
   collaborationMode: z.enum(['default', 'plan']),
   fastMode: z.boolean(),
   sandboxMode: z.enum(['read-only', 'workspace-write', 'danger-full-access']),

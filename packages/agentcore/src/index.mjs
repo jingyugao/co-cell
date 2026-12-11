@@ -19,9 +19,26 @@ const safeThreadRequest = (method, params) => {
   return { method, params: safeParams };
 };
 
+/** Map the modes exposed by CoCell's managed Codex runtime. */
+export function managedCodexPermissions(mode) {
+  const sandboxMode = mode === 'read-only' || mode === 'workspace-write' ? mode : 'danger-full-access';
+  const networkAccessEnabled = sandboxMode === 'danger-full-access';
+  // Old sessions inherit the turn sandbox already held by the native thread.
+  // An explicit default selection also resets prior, sticky turn overrides.
+  let sandboxPolicy;
+  if (mode !== undefined) {
+    if (sandboxMode === 'read-only') sandboxPolicy = { type: 'readOnly', networkAccess: false };
+    else if (sandboxMode === 'workspace-write') sandboxPolicy = { type: 'workspaceWrite', writableRoots: [],
+      networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    else sandboxPolicy = { type: 'dangerFullAccess' };
+  }
+  return { sandboxMode, approvalPolicy: 'never', networkAccessEnabled, ...(sandboxPolicy && { sandboxPolicy }) };
+}
+
 /** Use native mode instructions and explicitly reset sticky thread settings. */
 export function nativeTurnOptions(options, model = options.model) {
   return {
+    ...(options.sandboxPolicy && { sandboxPolicy: options.sandboxPolicy, approvalPolicy: options.approvalPolicy ?? 'never' }),
     ...(model ? { model } : {}),
     ...(options.modelReasoningEffort ? { effort: options.modelReasoningEffort } : {}),
     serviceTier: options.fastMode ? 'fast' : 'default',

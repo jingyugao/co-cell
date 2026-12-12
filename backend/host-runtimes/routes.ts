@@ -39,8 +39,8 @@ export function installHostRuntimeRoutes(app: Hono, gateway: HostGateway, manage
     const id = z.uuid().parse(c.req.param('id'));
     const { conversations } = nativeConversationImportBatch.parse(await c.req.json());
     const results: NativeConversationImportResult[] = [];
-    for (const { agentKind, sourceNativeId, requestId } of conversations) {
-      try { results.push({ requestId, session: await manager.importRegisteredConversation(id, agentKind, sourceNativeId, requestId) }); }
+    for (const { agentKind, sourceNativeId, requestId, title } of conversations) {
+      try { results.push({ requestId, ...await manager.importRegisteredConversation(id, agentKind, sourceNativeId, requestId, title) }); }
       catch (error) {
         results.push({ requestId, error: error instanceof HttpError ? error.message : '暂时无法完成导入，请用同一请求重试',
           ...(error instanceof ConnectorError && { code: error.code }) });

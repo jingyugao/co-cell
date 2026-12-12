@@ -238,7 +238,9 @@ test('registered Host imports selected conversations with stable per-row request
     if (requests.length === 1) return route.fulfill({ status: 503, json: { code: 'UNKNOWN_OUTCOME', error: '导入结果未知，请重试查询' } });
     const results = body.conversations.map(item => {
       if (requests.length === 2 && item.agentKind === 'claude-code') return { requestId: item.requestId, error: '暂时不可用' };
-      const session = { id: `session-${item.sourceNativeId}`, projectId: project.id, title: '导入会话', threadId: item.sourceNativeId,
+      const previous = ui.sessions.get(`session-${item.sourceNativeId}`);
+      if (previous) return { requestId: item.requestId, session: previous, existing: true };
+      const session = { id: `session-${item.sourceNativeId}`, projectId: project.id, title: item.title, threadId: item.sourceNativeId,
         agentKind: item.agentKind, status: 'idle', settings, turns: [], archivedAt: null, startedAt: '2026-01-01T00:00:00Z',
         createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
       ui.sessions.set(session.id, session);
@@ -269,6 +271,12 @@ test('registered Host imports selected conversations with stable per-row request
   await dialog.getByRole('button', { name: '导入 1 条对话' }).click();
   await expect(dialog).toHaveCount(0);
   expect(requests[2].conversations).toEqual([requests[1].conversations[2]]);
+  await expect(page.locator('.breadcrumbs strong')).toHaveText('已有对话 3');
+  await page.getByRole('button', { name: '导入对话', exact: true }).click();
+  await dialog.getByRole('checkbox', { name: /已有对话 1/ }).check();
+  await dialog.getByRole('button', { name: '导入 1 条对话' }).click();
+  await expect(page.getByText('已在项目 Connector 执行 的会话 已有对话 1 中打开')).toBeVisible();
+  await expect(page.locator('.breadcrumbs strong')).toHaveText('已有对话 1');
 });
 
 test('WSL Claude confirms terminal exit and clears a draft only after an accepted submission', async ({ page, ui }) => {

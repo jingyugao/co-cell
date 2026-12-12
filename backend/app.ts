@@ -1,3 +1,4 @@
+import { installProjectExec, type BoxExec } from './projects/exec.js';
 import { installProjectDefectRoutes, type ProjectDefects } from './projects/defects.js';
 import { sandboxClaudeDefault } from './execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings } from './host-runtimes/execution.js';
@@ -64,7 +65,7 @@ import { installAgentBuilderRoutes } from './agent-builder/routes.js';
 import { installSkillRoutes, skillZipUploadBodyLimit, skillZipUploadPath } from './skills/routes.js';
 
 export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader | undefined, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions & { hostGateway?: HostGateway }, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
-  agentRuntime?: Pick<AgentRuntime, 'installationFor'>, agentBuilder?: AgentBuilder) {
+  agentRuntime?: Pick<AgentRuntime, 'installationFor'>, agentBuilder?: AgentBuilder, boxExec?: BoxExec) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
   app.all('/internal/hindsight/*', c => c.body(null, 403));
@@ -201,6 +202,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installProjectsRoutes(app, manager, operatorAccess?.previewSubdomains
     ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents, agentRuntime, operatorAccess?.hostGateway?.store);
   if (projectDefects) installProjectDefectRoutes(app, projectDefects);
+  if (operatorAccess && boxExec) installProjectExec(app, operatorAccess.token, boxExec);
   if (operatorAccess) installTakeover(app, operatorAccess.token, (...args) => manager.takeover(...args));
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);

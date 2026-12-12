@@ -249,7 +249,8 @@ async function createCellbox() {
   const archivedReclaimAfterMs = Number(process.env.SANDBOX_ARCHIVED_RECLAIM_AFTER_MS ?? 24 * 60 * 60 * 1000);
   const lifecycleScanIntervalMs = process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS === undefined ? undefined : Number(process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS);
   if (!Number.isFinite(archivedReclaimAfterMs) || archivedReclaimAfterMs < 0) throw new Error('SANDBOX_ARCHIVED_RECLAIM_AFTER_MS must be non-negative');
-  return { secrets, tools, runtime, cellboxRuntime, inventory, imageCatalog, agentBuilder, agentRuntime, agents, agentModels, retainHooks,
+  return { boxExec: { shared: sharedDataRoot, client: cellboxProvider.client, project: (id: string) => webState.getProject(id) },
+    secrets, tools, runtime, cellboxRuntime, inventory, imageCatalog, agentBuilder, agentRuntime, agents, agentModels, retainHooks,
     sandbox: { provider: 'cellbox', kind: 'k8s-resumable', enabled: true, image: sandboxImage, workingDirectory: sandboxWorkingDirectory,
       imageIdentity: sandboxImageIdentity, archivedReclaimAfterMs } satisfies NonNullable<AppConfig['sandbox']>,
     lifecycle: { archivedReclaimAfterMs, autoCheckpointAfterMs, scanIntervalMs: lifecycleScanIntervalMs,
@@ -351,7 +352,7 @@ const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.
   { token: process.env.COCELL_ACCESS_TOKEN!, publicUrl, previewSubdomains, hostGateway,
     previewGrants: managed ? webState.previewGrants : undefined, refreshProjects: () => manager.refreshSharedState(), projects: () => manager.listProjects() },
   cellbox?.imageCatalog, cellbox?.secrets, models, services?.memory, webState.fileFavoriteRepository, knowledge, runtimeLog, services?.reports,
-  apiResources, cellbox?.agents, services?.projectDefects, cellbox?.agentModels, skills, skillImports, cellbox?.agentRuntime, cellbox?.agentBuilder);
+  apiResources, cellbox?.agents, services?.projectDefects, cellbox?.agentModels, skills, skillImports, cellbox?.agentRuntime, cellbox?.agentBuilder, cellbox?.boxExec);
 cellbox?.agentBuilder.start(error => { void runtimeLog.write({ event: 'agent.build_worker_error', error }); });
 let vite: import('vite').ViteDevServer | undefined;
 if (process.env.NODE_ENV === 'production') installProductionStatic(app);

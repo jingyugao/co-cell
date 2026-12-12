@@ -108,6 +108,25 @@ Cellbox 不管理业务任务、对话、Skill 或项目语义；CoCell 不重�
 
 可复用工作流、自动日报周报、项目复盘和完整项目计费属于目标范围，覆盖度与验收状态在[产品完善进展](docs/product-progress.md)单独跟进。现有会话 Token 与费用估算不等于完整项目账单，多人协作为后续方向。
 
+## 安装 Claude Code 的 co-cell skill
+
+在 Linux、WSL 或 macOS 上准备 Node.js 22.18+、curl 和 tar。运行以下命令安装或更新最新 Release，无需克隆仓库或安装 pnpm。
+
+```sh
+(set -e; d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; curl -fsSL https://github.com/jingyugao/co-cell/releases/latest/download/co-cell-skill.tar.gz -o "$d/pkg.tgz"; tar -xzf "$d/pkg.tgz" -C "$d"; sh "$d/skill/install.sh")
+```
+
+安装器将 skill 放到 `~/.claude/skills/co-cell/`（支持 `CLAUDE_CONFIG_DIR`），将 CLI 放到 `~/.local/bin/cocell`。在启动 Claude Code 的终端中，通过密钥管理工具注入操作员令牌 `COCELL_ACCESS_TOKEN`，再执行以下命令。
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+export COCELL_SERVER_URL=https://cocell.example.com
+cocell connect
+cocell --help
+```
+
+将示例地址换成实际服务地址。`connect` 只检查当前环境的访问权限，不保存凭据。启动 Claude Code 后使用 `/co-cell`，或直接按 [CLI 示例](skill/SKILL.md) 检查会话、接管和执行项目命令。
+
 ## 快速开始
 
 开发环境需要 Node.js 22.18+、pnpm 10、Docker，以及可用的模型认证和 API 入口。执行 Agent 任务还需准备包含 Node.js 和 Codex CLI 的 CellBox 镜像；使用 gVisor 时还需配置 runsc、CNI 和 helper。

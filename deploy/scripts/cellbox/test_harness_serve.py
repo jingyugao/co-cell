@@ -57,6 +57,8 @@ class PackagedServeTest(unittest.TestCase):
 
             for path in ('home', 'shared'):
                 (root / path).mkdir()
+            # OpenSSH resolves the current uid even for offline key validation.
+            (root / 'passwd').write_text(f'agent:x:{os.getuid()}:{os.getgid()}::/home/agent:/bin/sh\n')
             fixture = '/fixture/serve.test.mjs'
             for mode in ('codex', 'acp'):
                 release.script(root / mode, 'exec /release/bin/node ' + fixture + ' ' + mode + ' "$@"')
@@ -70,6 +72,7 @@ class PackagedServeTest(unittest.TestCase):
                 '--setenv', 'HOME', '/home/agent', '--setenv', 'COCELL_TEST_PACKED_SERVE', '1',
                 '--bind', str(root / 'home'), '/home/agent',
                 '--bind', str(root / 'shared'), '/var/lib/cellbox/shared',
+                '--ro-bind', str(root / 'passwd'), '/etc/passwd',
                 '--ro-bind', str(unpacked), '/release',
                 '--ro-bind', str(root / 'codex'), '/release/codex/bin/codex',
                 '--ro-bind', str(root / 'acp'), '/release/claude/claude-agent-acp',

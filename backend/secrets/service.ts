@@ -11,6 +11,11 @@ import { toolName, validateToolArgs } from './policy.js';
 import type { SecretRepository } from './repository.js';
 import { ToolRoles } from './roles.js';
 
+// ssh-keyscan -t ed25519, checked against GitHub Docs and the operator's trusted GitLab key.
+const knownHosts = Buffer.from(
+  'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n' +
+  'lab.yuebai.site ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPWn80rG8sNKGHmSmONVaNMnYMEexBq5FJI4NNV5+scm\n');
+
 /** Tool authorization owns metadata; native credential files are authoritative. */
 export class SecretService {
   homes?: MountedToolHomes;
@@ -85,7 +90,9 @@ export class SecretService {
     const homes = this.homes;
     if (!homes) throw new HttpError(503, '原生凭据存储不可用');
     const files = await Promise.all(toolCredentialBootstrap.files.filter(name => requested.includes(name)).map(async name => {
-      const bytes = await homes.read(name, toolCredentialBootstrap.maxFileBytes);
+      // Never export the debug user's default SSH identity.
+      const source = name === '.ssh/id_ed25519' ? '.ssh/cocell-box-deploy_ed25519' : name;
+      const bytes = name === '.ssh/known_hosts' ? knownHosts : await homes.read(source, toolCredentialBootstrap.maxFileBytes);
       return bytes?.length ? [[name, bytes.toString('base64')]] : [];
     }));
     return Object.fromEntries(files.flat());

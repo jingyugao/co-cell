@@ -6,6 +6,17 @@ export class AppServerRpcError extends Error {
   constructor(rpc, method) { super(`${method}: ${rpc.message}`); this.name = 'AppServerRpcError'; this.rpc = rpc; }
 }
 
+export class CodexThreadProviderMismatchError extends Error {
+  constructor(threadId, expectedProvider, actualProvider) {
+    super(`Codex thread ${JSON.stringify(threadId)} has a provider mismatch (expected ${JSON.stringify(expectedProvider)}, actual ${JSON.stringify(actualProvider)}). Select the original provider to continue this thread, or start a new thread.`);
+    this.name = 'CodexThreadProviderMismatchError';
+    this.code = 'CODEX_THREAD_PROVIDER_MISMATCH';
+    this.threadId = threadId;
+    this.expectedProvider = expectedProvider;
+    this.actualProvider = actualProvider;
+  }
+}
+
 const safeThreadRequest = (method, params) => {
   const safeParams = {};
   for (const key of ['threadId', 'model', 'modelProvider', 'cwd', 'approvalPolicy', 'sandbox', 'serviceTier']) {
@@ -19,9 +30,26 @@ const safeThreadRequest = (method, params) => {
   return { method, params: safeParams };
 };
 
+/** Map the modes exposed by CoCell's managed Codex runtime. */
+export function managedCodexPermissions(mode) {
+  const sandboxMode = mode === 'read-only' || mode === 'workspace-write' ? mode : 'danger-full-access';
+  const networkAccessEnabled = sandboxMode === 'danger-full-access';
+  // Old sessions inherit the turn sandbox already held by the native thread.
+  // An explicit default selection also resets prior, sticky turn overrides.
+  let sandboxPolicy;
+  if (mode !== undefined) {
+    if (sandboxMode === 'read-only') sandboxPolicy = { type: 'readOnly', networkAccess: false };
+    else if (sandboxMode === 'workspace-write') sandboxPolicy = { type: 'workspaceWrite', writableRoots: [],
+      networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    else sandboxPolicy = { type: 'dangerFullAccess' };
+  }
+  return { sandboxMode, approvalPolicy: 'never', networkAccessEnabled, ...(sandboxPolicy && { sandboxPolicy }) };
+}
+
 /** Use native mode instructions and explicitly reset sticky thread settings. */
 export function nativeTurnOptions(options, model = options.model) {
   return {
+    ...(options.sandboxPolicy && { sandboxPolicy: options.sandboxPolicy, approvalPolicy: options.approvalPolicy ?? 'never' }),
     ...(model ? { model } : {}),
     ...(options.modelReasoningEffort ? { effort: options.modelReasoningEffort } : {}),
     serviceTier: options.fastMode ? 'fast' : 'default',
@@ -365,16 +393,15 @@ export class Thread {
       const params = { ...(opts.model ? { model: opts.model } : {}), ...(opts.modelProvider ? { modelProvider: opts.modelProvider } : {}), cwd: opts.workingDirectory,
         approvalPolicy: opts.approvalPolicy ?? 'never', sandbox: opts.sandboxMode ?? 'workspace-write',
         serviceTier: opts.fastMode ? 'fast' : 'default', config: threadConfig };
-      let threadRequest = safeThreadRequest(this.id ? 'thread/resume' : 'thread/start', { ...params, ...(this.id ? { threadId: this.id } : {}) });
-      let response = await client.request(this.id ? 'thread/resume' : 'thread/start', { ...params, ...(this.id ? { threadId: this.id } : {}) });
-      // Loaded App Server threads retain their original provider on resume.
-      // Adopt a changed channel configuration by forking the full native history.
-      // Unchanged providers keep their thread across subsequent turns.
-      if (this.id && opts.modelProvider && response.modelProvider && response.modelProvider !== opts.modelProvider) {
-        const forkParams = { ...params, threadId: this.id };
-        threadRequest = safeThreadRequest('thread/fork', forkParams);
-        response = await client.request('thread/fork', forkParams);
-      }
+      const threadId = this.id;
+      const method = threadId ? 'thread/resume' : 'thread/start';
+      const threadParams = threadId ? { ...params, threadId } : params;
+      const threadRequest = safeThreadRequest(method, threadParams);
+      const response = await client.request(method, threadParams);
+      if (threadId && opts.modelProvider && response.modelProvider && response.modelProvider !== opts.modelProvider)
+        throw new CodexThreadProviderMismatchError(threadId, opts.modelProvider, response.modelProvider);
+      if (threadId && response.thread.id !== threadId)
+        throw new Error(`Codex resumed an unexpected thread (requested ${threadId}, returned ${response.thread.id})`);
       this.id = response.thread.id;
       this.lastThreadRequest = threadRequest;
       yield { type: 'thread.started', thread_id: this.id };

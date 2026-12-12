@@ -281,6 +281,7 @@ export class ConnectorExecution {
         return { nativeId: sourceNativeId, title: result.title };
       }
       const { claudeConfig, ...receipt } = { claudeConfig: undefined, ...operation };
+      const permissionMode = 'claudePermissionMode' in operation ? operation.claudePermissionMode : undefined;
       return await this.operation(directory, operation.requestId, receipt, signal, async beforeDispatch => {
         signal.throwIfAborted();
         if (kind === 'codex') {
@@ -301,11 +302,11 @@ export class ConnectorExecution {
         }
         if (operation.action === 'submit') {
           return this.claudeCall(workspace, path + '/turns', signal, { cwd: workspace.path, id: operation.requestId,
-            prompt: operation.prompt, ...claudeConfig }, beforeDispatch);
+            prompt: operation.prompt, ...claudeConfig, permissionMode }, beforeDispatch);
         }
         if (operation.action === 'stop') return this.claudeCall(workspace, path + '/stop', signal, {}, beforeDispatch);
         return this.claudeCall(workspace, path + '/answers', signal, { cwd: workspace.path,
-          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig }, beforeDispatch);
+          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig, permissionMode }, beforeDispatch);
       });
     } finally { this.writing.delete(key); }
   }

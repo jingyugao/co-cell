@@ -40,7 +40,8 @@ test('session engine survives relational round trips and legacy rows default to 
   const session: Session = {
     id: 'session', agentKind: 'claude-code', threadId: null, title: 'task',
     settings: { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'claude',
-      modelReasoningEffort: 'medium', claudeEffort: 'xhigh', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true },
+      modelReasoningEffort: 'medium', claudeEffort: 'xhigh', permissionMode: 'acceptEdits',
+      sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true },
     status: 'idle', startedAt: now, createdAt: now, updatedAt: now, archivedAt: null, turns: [],
   };
   const columns = SESSION_COLUMNS.split(',').map(column => column.trim());
@@ -51,6 +52,12 @@ test('session engine survives relational round trips and legacy rows default to 
   assert.equal(row.model_reasoning_effort, 'medium:xhigh');
   assert.equal(sessionFromRow(row).settings.modelReasoningEffort, 'medium');
   assert.equal(sessionFromRow(row).settings.claudeEffort, 'xhigh');
+  assert.equal(row.permission_mode, 'acceptEdits');
+  assert.equal(sessionFromRow(row).settings.permissionMode, 'acceptEdits');
+  assert.equal(sessionFromRow({ ...row, permission_mode: null }).settings.permissionMode, undefined);
+  assert.equal(sessionFromRow({ ...row, permission_mode: 'invalid' }).settings.permissionMode, 'default');
+  assert.equal(sessionFromRow({ ...row, agent_kind: 'codex' }).settings.permissionMode, 'default');
+  assert.equal(sessionFromRow({ ...row, execution_mode: 'local' }).settings.permissionMode, undefined);
   assert.equal(sessionFromRow({ ...row, model_reasoning_effort: 'medium:default' }).settings.claudeEffort, 'default');
   const legacy = sessionFromRow({ ...row, model_reasoning_effort: 'medium' });
   assert.equal(legacy.settings.modelReasoningEffort, 'medium');

@@ -3,6 +3,7 @@ import type { SandboxImageIdentity, SandboxState } from './sandbox-types.js';
 import type { ThreadEvent, ThreadItem, Usage } from './agent-protocol.js';
 import type { UserInputRequest } from './user-input-types.js';
 import type { InputRequestType } from './input-request-types.js';
+import type { PermissionMode } from './permission-modes.js';
 
 /** A bound thread's execution status is unknown until read from Codex. */
 export type SessionStatus = 'unknown' | 'idle' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -60,6 +61,7 @@ export const claudeEffortLevels = ['default', 'low', 'medium', 'high', 'xhigh', 
 export type ClaudeEffort = typeof claudeEffortLevels[number];
 export interface Settings {
   executionMode?: 'local' | 'sandbox';
+  /** The registered workspace path for a WSL Connector session. */
   workingDirectory: string;
   model: string;
   /** Stable channel-model identity; absent on legacy sessions. */
@@ -67,6 +69,8 @@ export interface Settings {
   modelReasoningEffort: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
   /** Claude Code uses its own default when unset. */
   claudeEffort?: ClaudeEffort;
+  /** Per-session permission selection in a managed Sandbox. Omission preserves legacy behavior. */
+  permissionMode?: PermissionMode;
   collaborationMode?: 'default' | 'plan';
   fastMode?: boolean;
   sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access';
@@ -293,6 +297,7 @@ export interface Session {
   id: string;
   /** Legacy sessions without this field use Codex. */
   agentKind?: AgentKind;
+  /** Native conversation ID, or null until bound. For WSL Claude this is the UUID accepted by `claude --resume`. */
   threadId: string | null;
   /** Verified relative location of the Codex rollout, refreshed when it moves. */
   nativeHistoryPath?: string;
@@ -395,7 +400,8 @@ export interface AppConfig {
   codexVersion: string;
   auth: 'api-key' | 'local-codex';
   approvalPolicy: 'never';
-  capabilities: { interactiveApprovals: false; tokenDeltas: false; sandboxPreviews?: boolean; nativeWebSocket?: boolean; codex?: boolean; claudeCode?: boolean };
+  capabilities: { interactiveApprovals: false; tokenDeltas: false; sandboxPreviews?: boolean; nativeWebSocket?: boolean; codex?: boolean; claudeCode?: boolean;
+    claudePermissionModes?: boolean };
 }
 export type StreamMessage =
   | { type: 'snapshot'; session: Session }

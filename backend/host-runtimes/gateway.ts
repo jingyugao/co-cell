@@ -14,7 +14,7 @@ export function runtimeBearer(header?: string) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header ?? '')?.[1] ?? '';
 }
 type PendingRequest = { resolve(value: unknown): void; reject(error: Error): void; disconnected(): void };
-type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; backgroundTasks: boolean;
+type Connection = { runtimeId: string; generation: number; ws: WebSocket; models: boolean; backgroundTasks: boolean; permissionModes: boolean;
   engines?: HostRuntimeSummary['engines']; pending: Map<string, PendingRequest>; historyReads: Map<string, Promise<unknown>>;
   box?: BoxTransport };
 type Audit = (event: string, metadata: { runtimeId?: string; generation?: number; projectId?: string; code?: string; requestId?: string; action?: string }) => void;
@@ -68,7 +68,9 @@ export class HostGateway {
         const execution = request.headers[v1.executionHeader] === '1';
         const models = execution && request.headers[v1.modelsHeader] === '1';
         const backgroundTasks = execution && request.headers[v1.backgroundTasksHeader] === '1';
-        const connection = this.accept(ws, token, execution, models, backgroundTasks, box).catch(() => { ws.terminate(); this.audit('runtime.connection_failed', {}); });
+        const permissionModes = execution && request.headers[v1.permissionModesHeader] === '1';
+        const connection = this.accept(ws, token, box, { execution, models, backgroundTasks, permissionModes })
+          .catch(() => { ws.terminate(); this.audit('runtime.connection_failed', {}); });
         this.connections.add(connection);
         void connection.finally(() => this.connections.delete(connection));
       });
@@ -76,7 +78,8 @@ export class HostGateway {
     finally { clearTimeout(deadline); }
   }
 
-  private async accept(ws: WebSocket, token: string, execution: boolean, models: boolean, backgroundTasks: boolean, box: boolean) {
+  private async accept(ws: WebSocket, token: string, box: boolean,
+    { execution, ...capabilities }: Pick<Connection, 'models' | 'backgroundTasks' | 'permissionModes'> & { execution: boolean }) {
     let binding: Connection | undefined;
     let pending = false;
     const deadline = setTimeout(() => ws.close(connectorClose.HEARTBEAT_TIMEOUT, 'HEARTBEAT_TIMEOUT'), v1.timeoutMs);
@@ -126,7 +129,7 @@ export class HostGateway {
     });
     try {
       const identity = await this.store.connect(token, box);
-      binding = { ...identity, ws, models, backgroundTasks, pending: new Map(), historyReads: new Map(),
+      binding = { ...identity, ws, ...capabilities, pending: new Map(), historyReads: new Map(),
         ...(box && { box: new BoxTransport(ws, identity.generation) }) };
       if (ws.readyState === WebSocket.OPEN) {
         const previous = this.current.get(identity.runtimeId);
@@ -180,6 +183,8 @@ export class HostGateway {
     if (!binding.engines?.includes(operation.agentKind)) throw new ConnectorError(409, 'ENGINE_UNAVAILABLE', '当前 Connector 未提供此执行引擎');
     if (readsClaudeBackground(operation.action) && !binding.backgroundTasks)
       throw new ConnectorError(409, 'BACKGROUND_TASKS_UNSUPPORTED', '请升级 Host Connector 后查看后台任务');
+    if ('claudePermissionMode' in operation && operation.claudePermissionMode && !binding.permissionModes)
+      throw new ConnectorError(409, 'PERMISSION_MODES_UNSUPPORTED', '请升级 Host Connector 后选择 Claude 权限模式');
     if (!binding.models && (operation.action === 'claude-defaults' || operation.action === 'codex-models'
       || 'claudeConfig' in operation && operation.claudeConfig || 'codexModel' in operation && operation.codexModel))
       throw new ConnectorError(409, 'MODELS_UNSUPPORTED', '请升级 Host Connector 后选择模型');
@@ -196,7 +201,10 @@ export class HostGateway {
       }
       return abortable(read, signal);
     }
-    return this.sendOperation(binding, workspace, operation, write, connectorExecution.timeoutMs, signal);
+    const result = await this.sendOperation(binding, workspace, operation, write, connectorExecution.timeoutMs, signal);
+    if (operation.action === 'claude-defaults' && !binding.permissionModes && result && typeof result === 'object')
+      return { ...result, supportsPermissionModes: false };
+    return result;
   }
 
   private async sendOperation(binding: Connection, workspace: WorkspaceScope, operation: HostExecutionOperation,

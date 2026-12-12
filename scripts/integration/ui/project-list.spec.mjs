@@ -250,14 +250,14 @@ test('registered Host imports selected conversations with stable per-row request
   await expect(ui.editor).toBeEditable();
   await page.getByRole('button', { name: '导入对话', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '导入原生对话' });
-  await expect(dialog).toContainText('网页与命令行会写入同一对话');
+  await expect(dialog).toContainText('导入后可在网页查看原对话');
+  await expect(dialog).toContainText('请退出后再从网页继续');
   await dialog.getByRole('checkbox', { name: /已有对话 1/ }).check();
   await dialog.getByRole('button', { name: '加载更多' }).click();
   await dialog.getByRole('checkbox', { name: /已有对话 2/ }).check();
   await dialog.getByRole('combobox', { name: '导入的执行引擎' }).selectOption('claude-code');
   await dialog.getByRole('checkbox', { name: /已有对话 3/ }).check();
   await expect(dialog).toContainText('已选择 3 / 12 条对话');
-  await dialog.getByRole('checkbox', { name: /我已确认/ }).check();
   await dialog.getByRole('button', { name: '导入 3 条对话' }).click();
   await expect(dialog.getByRole('alert')).toContainText('导入结果未知');
   await dialog.getByRole('button', { name: '导入 3 条对话' }).click();
@@ -296,6 +296,8 @@ test('WSL Claude confirms terminal exit and clears a draft only after an accepte
     return route.fulfill({ json: { claudeTerminal: session.claudeTerminal } });
   });
   await page.goto('/sessions/old-session');
+  const copyResume = button(page, '复制终端恢复命令');
+  await expect(copyResume).toBeEnabled();
   await ui.editor.fill('保留草稿');
   const blocked = page.waitForResponse(response => response.url().endsWith('/old-session/turns') && response.status() === 409);
   await button(page, '发送任务').click();
@@ -305,6 +307,7 @@ test('WSL Claude confirms terminal exit and clears a draft only after an accepte
   session.claudeTerminal = { status: 'occupied', terminateExternal };
   await page.reload();
   await expect(page.getByText('本机终端正在使用这个会话', { exact: true })).toBeVisible();
+  await expect(copyResume).toBeEnabled();
   await expect(button(page, '发送任务')).toBeDisabled();
   await expect(ui.editor).toHaveValue('保留草稿');
   expect(requests).toEqual([]);

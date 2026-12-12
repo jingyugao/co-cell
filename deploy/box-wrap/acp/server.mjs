@@ -19,6 +19,7 @@ const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 const envNames = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL']);
 const effortLevels = new Set(['default', 'low', 'medium', 'high', 'xhigh', 'max']);
+const permissionModes = new Set(['default', 'acceptEdits', 'plan', 'bypassPermissions']);
 const timestamp = () => new Date().toISOString();
 const latestForegroundTurn = turns => turns.findLast(turn => turn.turnOrigin !== 'task_notification');
 const inputText = value => [{ type: 'text', text: value }];
@@ -414,14 +415,17 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (!worker.exited) { terminateWorker(worker, 'SIGKILL'); await worker.done; }
     if (workers.get(state.id) === worker) workers.delete(state.id);
   }
-  async function configureWorker(worker, model, effort) {
+  async function configureWorker(worker, { model, effort, permissionMode }) {
     if (model) await worker.rpc('session/set_config_option', { sessionId: worker.sessionId, configId: 'model', value: model });
+    await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: permissionMode ?? 'bypassPermissions' });
+    worker.permissionMode = permissionMode;
     if (effort && (effort !== 'default' || worker.effort)) {
       await worker.rpc('session/set_config_option', { sessionId: worker.sessionId, configId: 'effort', value: effort });
       worker.effort = effort === 'default' ? undefined : effort;
     }
   }
-  async function ensureWorker(state, env, model, effort) {
+  async function ensureWorker(state, config) {
+    const { env } = config;
     if (shuttingDown) throw new Error('Claude 运行时正在关闭');
     if (local && await realpath(workspace) !== workspace) throw new Error('Claude 工作目录已变化');
     let worker = workers.get(state.id);
@@ -433,7 +437,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     }
     if (worker && !worker.exited) {
       await worker.ready;
-      try { await configureWorker(worker, model, effort); }
+      try { await configureWorker(worker, config); }
       catch (error) {
         const message = worker.onError(error);
         await retireWorker(state, worker);
@@ -464,8 +468,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           try { await save(state); } catch (error) { state.threadId = null; throw error; }
         });
       }
-      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: 'bypassPermissions' });
-      await configureWorker(worker, model, effort);
+      await configureWorker(worker, config);
       worker.initialized = true;
       return worker;
     } catch (error) {
@@ -500,12 +503,12 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     }, delay);
     worker.idleTimer.unref();
   }
-  async function startPrompt(state, turn, env, model, effort) {
+  async function startPrompt(state, turn, config) {
     let worker;
     let promptDispatched = false;
     let beforeHead;
     try {
-      worker = await ensureWorker(state, env, model, effort);
+      worker = await ensureWorker(state, config);
       worker.active = true;
       if (turn.cancelRequested) {
         await locked(state.id, () => cancelUnsentPrompt(state, turn));
@@ -561,7 +564,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     } catch (error) {
       await locked(state.id, async () => {
         if (!promptDispatched && turn.cancelRequested) return cancelUnsentPrompt(state, turn);
-        turn.status = 'failed'; turn.error = worker ? worker.onError(error) : redactWorkerError(error, env);
+        turn.status = 'failed'; turn.error = worker ? worker.onError(error) : redactWorkerError(error, config.env);
         if (promptDispatched) turn.error += '，执行结果未知，请检查工作区后重试';
         turn.completedAt = timestamp();
         if (turn.answerRequestId) findRequest(state, turn.answerRequestId).request.deliveryStatus = 'unknown';
@@ -576,8 +579,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       if (!shuttingDown) void dispatchAnswer(state).catch(() => {});
     }
   }
-  function launchPrompt(state, turn, env, model, effort) {
-    const task = startPrompt(state, turn, env, model, effort);
+  function launchPrompt(state, turn, config) {
+    const task = startPrompt(state, turn, config);
     tasks.add(task);
     void task.finally(() => tasks.delete(task)).catch(() => {});
   }
@@ -597,7 +600,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       state.turns.push(turn);
       try { await save(state); } catch (error) { state.turns.pop(); source.deliveryStatus = 'queued'; throw error; }
       answerConfigs.delete(source);
-      launchPrompt(state, turn, config?.env, config?.model, config?.effort);
+      launchPrompt(state, turn, config ?? { permissionMode: worker?.permissionMode });
     });
   }
   function ensureId(value) { if (!sessionIdPattern.test(value ?? '')) throw failure(400, '会话 ID 无效'); }
@@ -637,10 +640,10 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       const supplied = Buffer.from(req.headers.authorization ?? '');
       if (supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) throw failure(403, '无权限');
     }
-    if (req.method === 'GET' && url.pathname === '/health') return { protocol: 'cocell-claude-acp-v1', supportsEffort: true, active: [...sessions.values()].some(state => state.steers?.some(item => item.status === 'sending') || state.turns.some(turn => turn.status === 'running' || turn.userInputRequests?.some(request => request.status === 'queued' && ['queued', 'sending'].includes(request.deliveryStatus)))) };
+    if (req.method === 'GET' && url.pathname === '/health') return { protocol: 'cocell-claude-acp-v1', supportsEffort: true, supportsPermissionModes: true, active: [...sessions.values()].some(state => state.steers?.some(item => item.status === 'sending') || state.turns.some(turn => turn.status === 'running' || turn.userInputRequests?.some(request => request.status === 'queued' && ['queued', 'sending'].includes(request.deliveryStatus)))) };
     if (req.method === 'GET' && url.pathname === '/model-defaults') {
       const { model } = await readClaudeModelSettings(configDirectory);
-      return { model };
+      return { model, supportsPermissionModes: true };
     }
     if (local && req.method === 'POST' && url.pathname === '/conversations/list') {
       const body = await requestBody(req);
@@ -835,6 +838,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     }
     if (action === 'import') throw failure(404, '未找到');
     if (group === 'sessions' && body.effort !== undefined && !effortLevels.has(body.effort)) throw failure(400, '推理强度无效');
+    if (group === 'sessions' && body.permissionMode !== undefined && !permissionModes.has(body.permissionMode)) throw failure(400, '权限模式无效');
     if (group === 'internal/questions') {
       const worker = workers.get(id);
       const token = String(req.headers.authorization ?? '');
@@ -866,6 +870,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         body.env = { ...body.env, ...env, ...(body.model ? { ANTHROPIC_MODEL: body.model } : {}) };
       }
     }
+    const promptConfig = { env: body.env, model: body.model, effort: body.effort ?? 'default', permissionMode: body.permissionMode };
+    const answerConfig = body.env !== undefined || body.model !== undefined || body.effort !== undefined
+      || body.permissionMode !== undefined ? promptConfig : undefined;
     const operation = await locked(id, async () => {
       let state = sessions.get(id);
       if (action === 'turns') {
@@ -912,7 +919,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         const turn = { id: body.id, prompt: body.prompt, images: body.images ?? [], status: 'running', items: [], startedAt: timestamp() };
         state.turns.push(turn);
         try { await save(state); } catch (error) { state.turns.pop(); throw error; }
-        launchPrompt(state, turn, body.env, body.model, body.effort ?? 'default');
+        launchPrompt(state, turn, promptConfig);
         return { turnId: turn.id };
       }
       if (!state) throw failure(404, '会话不存在');
@@ -921,10 +928,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         workerEnv(body.env);
         const pending = state.turns.flatMap(turn => turn.userInputRequests ?? [])
           .filter(request => request.status === 'queued' && request.deliveryStatus === 'queued');
-        const configured = body.env !== undefined || body.model !== undefined || body.effort !== undefined;
-        for (const request of pending) if (configured && !answerConfigs.has(request)) {
-          answerConfigs.set(request, { env: body.env, model: body.model, effort: body.effort ?? 'default' });
-        }
+        for (const request of pending) if (answerConfig && !answerConfigs.has(request)) answerConfigs.set(request, answerConfig);
         if (!pending.length || state.turns.some(turn => turn.status === 'running') || state.steers?.some(item => item.status === 'sending')) return { ok: true };
         return { reconcile: { state } };
       }
@@ -954,7 +958,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         if (request.status !== 'pending') {
           if (JSON.stringify(request.answers) === JSON.stringify(body.answers) && request.deliveryStatus !== 'unknown') {
             if (request.deliveryStatus === 'queued') {
-              if (body.env !== undefined && !answerConfigs.has(request)) answerConfigs.set(request, { env: body.env, model: body.model, effort: body.effort ?? 'default' });
+              if (answerConfig && !answerConfigs.has(request)) answerConfigs.set(request, answerConfig);
               setImmediate(() => { void dispatchAnswer(state).catch(() => {}); });
             }
             return { ok: true, request };
@@ -990,7 +994,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           }
         }
         if (!request.blocking) {
-          if (body.env !== undefined) answerConfigs.set(request, { env: body.env, model: body.model, effort: body.effort ?? 'default' });
+          if (answerConfig) answerConfigs.set(request, answerConfig);
           setImmediate(() => { void dispatchAnswer(state).catch(() => {}); });
         }
         return { ok: true, request };

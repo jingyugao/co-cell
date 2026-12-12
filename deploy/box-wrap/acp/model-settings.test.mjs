@@ -62,7 +62,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       const id = randomUUID();
       const configured = await fetch(url + '/model-defaults', { headers });
       assert.equal(configured.status, 200);
-      assert.deepEqual(await configured.json(), { model: 'sonnet' });
+      assert.deepEqual(await configured.json(), { model: 'sonnet', supportsPermissionModes: true });
       const use = async options => {
         const res = await fetch(`${url}/sessions/${id}/turns`, { method: 'POST', headers,
           body: JSON.stringify({ id: randomUUID(), cwd, prompt: 'fixture only', ...options }) });
@@ -84,7 +84,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       ]);
       assert.equal(await readFile(settings, 'utf8'), raw);
       await rm(settings);
-      assert.deepEqual(await (await fetch(url + '/model-defaults', { headers })).json(), {});
+      assert.deepEqual(await (await fetch(url + '/model-defaults', { headers })).json(), { supportsPermissionModes: true });
     } finally {
       await host.close();
       if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;

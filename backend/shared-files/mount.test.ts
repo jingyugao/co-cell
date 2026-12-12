@@ -132,14 +132,16 @@ test('saved Agent revisions hash and publish a generated, credential-free deploy
   const initial = await profiles.get('default');
   const files = await assetFiles(profiles.assets(initial.revision));
   const saved = await readFile(join(profiles.assets(initial.revision), 'agent.yaml'));
+  const manifest = parseYaml(saved.toString());
   const hook = { name: 'cocell-exec-link', handler: 'hooks/codex-exec-link.mjs', timeoutSeconds: 5 };
-  assert.deepEqual(parseYaml(saved.toString()), {
-    apiVersion: 'agents.cellbox.io/v1alpha1', kind: 'AgentConfiguration', metadata: { name: 'cocell-default' },
-    spec: { agents: { codex: { hooks: {
-      sessionStart: [hook], stop: [hook], sessionEnd: [{ ...hook, timeoutSeconds: 3 }],
-    } } } },
+  assert.deepEqual(manifest, {
+    apiVersion: 'agents.cellbox.io/v1alpha2', kind: 'AgentConfiguration', metadata: { name: 'cocell-default' },
+    spec: { cmd: ['co-cell', 'serve'], agents: {
+      codex: { port: 4500, hooks: { sessionStart: [hook], stop: [hook], sessionEnd: [{ ...hook, timeoutSeconds: 3 }] } },
+      claudeCode: { port: 4501 },
+    } },
   });
-  assert.deepEqual(saved, await readFile(new URL('../../deploy/box-wrap/agent.yaml', import.meta.url)));
+  assert.deepEqual(manifest, parseYaml(await readFile(new URL('../../deploy/box-wrap/agent.yaml', import.meta.url), 'utf8')));
   assert.deepEqual(published.get(initial.revision), saved);
   const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
   assert.equal(initial.revision, sha256(JSON.stringify(files.map(file => [file.path, file.executable, sha256(file.bytes)]))));

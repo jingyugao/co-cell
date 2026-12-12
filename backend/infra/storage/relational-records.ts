@@ -2,6 +2,7 @@ import type { Project, Session, Turn } from '../../../protocol/types.js';
 import type { InputRequestRecord } from '../../../protocol/input-request-types.js';
 import type { SandboxMount, SandboxState } from '../../../protocol/sandbox-types.js';
 import type { RowDataPacket } from 'mysql2/promise';
+import { normalizePermissionMode } from '../../../protocol/permission-modes.js';
 
 export type DbRow = RowDataPacket & Record<string, unknown>;
 export const json = (value: unknown): string | null => value === undefined ? null : JSON.stringify(value);
@@ -112,7 +113,7 @@ export function projectFromRow(row: Record<string, unknown>): Project {
 }
 
 export const SESSION_COLUMNS = `id,project_id,thread_id,native_history_path,title,agent_kind,execution_mode,working_directory,model,model_entry_id,
- model_reasoning_effort,collaboration_mode,fast_mode,sandbox_mode,web_search_mode,network_access_enabled,status,turn_count,context_input_tokens,
+ model_reasoning_effort,permission_mode,collaboration_mode,fast_mode,sandbox_mode,web_search_mode,network_access_enabled,status,turn_count,context_input_tokens,
  context_cached_input_tokens,context_output_tokens,context_model,context_observed_at,context_source,archived_at,started_at,created_at,updated_at`;
 export function sessionValues(session: Session): unknown[] {
   const usage = session.contextUsage;
@@ -123,7 +124,7 @@ export function sessionValues(session: Session): unknown[] {
     : session.settings.modelReasoningEffort;
   return [session.id, session.projectId ?? null, session.threadId, session.nativeHistoryPath ?? null, session.title, session.agentKind ?? 'codex',
     session.settings.executionMode ?? 'local', session.settings.workingDirectory, session.settings.model,
-    session.settings.modelEntryId ?? null, effort,
+    session.settings.modelEntryId ?? null, effort, session.settings.permissionMode ?? null,
     session.settings.collaborationMode ?? 'default', session.settings.fastMode ? 1 : 0, session.settings.sandboxMode,
     session.settings.webSearchMode, session.settings.networkAccessEnabled ? 1 : 0, session.status,
     session.turnCount ?? session.turns.filter(t => t.codexAccepted || t.nativeTurnId).length,
@@ -133,16 +134,20 @@ export function sessionValues(session: Session): unknown[] {
 }
 export function sessionFromRow(row: Record<string, unknown>): Session {
   const executionMode = String(row.execution_mode) as NonNullable<Session['settings']['executionMode']>;
+  const agentKind = row.agent_kind === 'claude-code' ? 'claude-code' : 'codex';
+  const permissionMode = executionMode === 'sandbox' || agentKind === 'claude-code' && row.project_id != null
+    ? normalizePermissionMode(row.permission_mode ?? undefined, agentKind) : undefined;
   const storedEffort = String(row.model_reasoning_effort);
   const [modelReasoningEffort, claudeEffort] = row.agent_kind === 'claude-code' ? storedEffort.split(':', 2) : [storedEffort];
   const session: Session = {
     id: String(row.id), projectId: row.project_id == null ? undefined : String(row.project_id),
-    agentKind: row.agent_kind === 'claude-code' ? 'claude-code' : 'codex',
+    agentKind,
     threadId: row.thread_id == null ? null : String(row.thread_id),
     ...(row.native_history_path ? { nativeHistoryPath: String(row.native_history_path) } : {}), title: String(row.title),
     settings: { executionMode, workingDirectory: String(row.working_directory), model: String(row.model),
       ...(row.model_entry_id ? { modelEntryId: String(row.model_entry_id) } : {}),
       modelReasoningEffort: modelReasoningEffort as Session['settings']['modelReasoningEffort'],
+      ...(permissionMode !== undefined && { permissionMode }),
       ...(claudeEffort ? { claudeEffort: claudeEffort as Session['settings']['claudeEffort'] } : {}),
       collaborationMode: row.collaboration_mode === 'plan' ? 'plan' : 'default', fastMode: Boolean(row.fast_mode),
       sandboxMode: String(row.sandbox_mode) as Session['settings']['sandboxMode'],

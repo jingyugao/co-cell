@@ -28,6 +28,8 @@ import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { AppConfig } from '../protocol/types.js';
 import type { ModelOption } from '../protocol/model-types.js';
+import type { NativeThreadProviderMismatchResponse } from '../protocol/native-app-server.js';
+import { CodexThreadProviderMismatchError } from '../packages/agentcore/src/index.mjs';
 import { SessionManager } from './sessions/manager.js';
 import { HttpError, providerError } from '../util/errors.js';
 import type { SandboxInventoryReader } from './sandboxes/inventory.js';
@@ -116,6 +118,9 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     return regularBodyLimit(c, next);
   });
   app.onError((error, c) => {
+    if (error instanceof CodexThreadProviderMismatchError) return c.json({ error: error.message, code: error.code,
+      threadId: error.threadId, expectedProvider: error.expectedProvider, actualProvider: error.actualProvider,
+    } satisfies NativeThreadProviderMismatchResponse, 409);
     if (error instanceof ConnectorError) return c.json({ code: error.code, error: error.message }, error.status as 400);
     const detail = providerError(error);
     if (detail) return c.json({ error: detail.message, code: detail.code, ...(detail.upstreamStatus ? { upstreamStatus: detail.upstreamStatus } : {}) }, detail.status as 400);
@@ -146,7 +151,8 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       return c.json({ ...config, models: modelOptions.map(option => option.model), modelOptions, claudeModelOptions,
         defaults: registeredHostSettings(config.defaults, project.workingDirectory),
         claudeDefaults: registeredHostModel, capabilities: { ...config.capabilities, codex: engines.includes('codex'),
-          claudeCode: engines.includes('claude-code'), nativeWebSocket: false, sandboxPreviews: false } });
+          claudeCode: engines.includes('claude-code'), claudePermissionModes: nativeClaude?.supportsPermissionModes,
+          nativeWebSocket: false, sandboxPreviews: false } });
     }
     if (project?.hostExecution === 'unavailable') return c.json({ ...config, models: [], modelOptions: [], claudeModelOptions: [],
       capabilities: { ...config.capabilities, codex: false, claudeCode: false, nativeWebSocket: false, sandboxPreviews: false } });
@@ -155,13 +161,13 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
     const [nativeCodex, nativeClaude] = await Promise.all([
       project && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
-      project && catalog.claudeDefaults ? manager.sandboxClaudeModel(project, signal).catch(() => undefined) : undefined,
+      project && catalog.claudeDefaults ? manager.sandboxClaudeDefaults(project, signal).catch(() => undefined) : undefined,
     ]);
     const modelOptions = nativeCodex?.length ? nativeCodexOptions(nativeCodex).map(option =>
       catalog.modelOptions.find(existing => existing.channelId === 'agent' && existing.model === option.model) ?? option) : catalog.modelOptions;
     const sandboxClaude = (!project || project.executionMode === 'sandbox') && catalog.claudeDefaults;
     const claudeModelOptions = sandboxClaude
-      ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
+      ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude?.model ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
     const defaults = modelOptions.find(option => option.id === catalog.defaults.modelEntryId)
       ?? modelOptions.find(option => option.model === (nativeCodex?.find(model => model.isDefault)?.model ?? catalog.defaults.model))
       ?? catalog.defaults;
@@ -170,7 +176,8 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       models: [...new Set(modelOptions.map(option => option.model))],
       defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
       capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
-        claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length) } });
+        claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length),
+        claudePermissionModes: nativeClaude?.supportsPermissionModes } });
   });
   app.post('/api/diagnostics/page-load', async c => {
     let payload: unknown;

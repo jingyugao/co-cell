@@ -6,15 +6,23 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Codex, CodexAppServerClient, type Thread } from '../../packages/agentcore/src/index.mjs';
 import { DirectModelProvider } from './direct-provider.js';
+import packageConfig from '../../package.json' with { type: 'json' };
 import type { ModelService } from './service.js';
 import type { Session } from '../../protocol/types.js';
 
-// Exercise the pinned App Server's real resume/fork behavior. Only the remote
+// Exercise the pinned App Server's real resume behavior. Only the remote
 // model is replaced with a loopback Responses peer using synthetic credentials.
-test('native threads use channels directly and preserve history across endpoint and key changes', { timeout: 30_000 }, async () => {
+test('native threads keep their provider and require an explicit new thread for channel changes', { timeout: 30_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'cocell-direct-native-'));
   const requests: Array<{ path: string; key?: string; input: string }> = [];
+  const modelRequests: Array<{ path: string; key?: string }> = [];
   const upstream = createServer(async (req, res) => {
+    if (req.method === 'GET' && /^\/(?:a|b)\/v1\/models\?/.test(req.url ?? '')) {
+      modelRequests.push({ path: req.url!, key: req.headers.authorization });
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Model listing is unavailable' }));
+      return;
+    }
     let input = ''; for await (const chunk of req) input += chunk;
     requests.push({ path: req.url!, key: req.headers.authorization, input });
     const text = req.url?.startsWith('/b/') ? 'channel B answer' : 'channel A answer';
@@ -51,39 +59,64 @@ test('native threads use channels directly and preserve history across endpoint 
       assert.equal(events.at(-1)?.type, 'turn.completed', JSON.stringify(events.at(-1)));
       return thread.id!;
     };
-    const legacy = await collect(codex.startThread({ ...common, model: 'gpt-6-sol', modelProvider: 'legacy', providerConfig: {
+    const legacyOptions = { ...common, model: 'gpt-6-sol', modelProvider: 'legacy', providerConfig: {
       'model_providers.legacy': { name: 'legacy', base_url: `${upstreamUrl}/a/v1`, wire_api: 'responses', experimental_bearer_token: 'key-a', supports_websockets: false },
-    } }), 'Remember the first message.');
+    } };
+    const legacy = await collect(codex.startThread(legacyOptions), 'Remember the legacy message.');
     const session = { id: '11111111-1111-4111-8111-111111111111', settings: { model: 'gpt-6-sol' } } as Session;
     const options = () => provider.threadOptions(session, undefined, async (id, credential) => {
       const path = join(home, id);
       await writeFile(path, credential + '\n', { mode: 0o600 });
       return path;
     });
-    const direct = await collect(codex.resumeThread(legacy, { ...common, ...await options() }), 'Second message.');
-    assert.notEqual(direct, legacy, 'the loaded legacy thread must adopt the direct provider');
-    const unchanged = await collect(codex.resumeThread(direct, { ...common, ...await options() }), 'Third message.');
-    assert.equal(unchanged, direct, 'an unchanged channel must retain the native thread');
+    const conflict = async (threadId: string, actualProvider: string, selected: Awaited<ReturnType<typeof options>>) => {
+      const thread = codex!.resumeThread(threadId, { ...common, ...selected });
+      const before = requests.length;
+      await assert.rejects(collect(thread, 'Blocked message.'), { code: 'CODEX_THREAD_PROVIDER_MISMATCH',
+        threadId, expectedProvider: selected.modelProvider!, actualProvider });
+      assert.equal(thread.id, threadId);
+      assert.equal(requests.length, before);
+    };
+    const providerA = await options();
+    await conflict(legacy, 'legacy', providerA);
+    assert.equal(await collect(codex.resumeThread(legacy, legacyOptions), 'Continue the legacy thread.'), legacy);
+    const direct = await collect(codex.startThread({ ...common, ...providerA }), 'First message on A.');
+    assert.notEqual(direct, legacy);
+    assert.equal(await collect(codex.resumeThread(direct, { ...common, ...providerA }), 'Continue on A.'), direct);
     channel = 'b';
     key = 'key-b';
-    const changed = await collect(codex.resumeThread(direct, { ...common, ...await options() }), 'Fourth message.');
-    assert.notEqual(changed, direct, 'a changed endpoint must adopt the new direct provider');
+    const providerB = await options();
+    await conflict(direct, providerA.modelProvider!, providerB);
+    const changed = await collect(codex.startThread({ ...common, ...providerB }), 'First message on B.');
+    assert.notEqual(changed, direct);
     key = 'rotated-key-b';
-    const rotated = await collect(codex.resumeThread(changed, { ...common, ...await options() }), 'Fifth message.');
-    assert.notEqual(rotated, changed, 'a changed key must be adopted by the loaded thread');
+    const rotatedProvider = await options();
+    await conflict(changed, providerB.modelProvider!, rotatedProvider);
+    const rotated = await collect(codex.startThread({ ...common, ...rotatedProvider }), 'First message after key rotation.');
+    assert.notEqual(rotated, changed);
     await codex.close(); await client.close();
     client = await CodexAppServerClient.spawn({ command: resolve('node_modules/.bin/codex'), args: ['app-server'], cwd: home,
       env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NO_PROXY: '127.0.0.1,localhost' } });
     codex = new Codex({ appServerClient: client });
-    const restored = await collect(codex.resumeThread(rotated, { ...common, ...await options() }), 'After restart.');
+    const restored = await collect(codex.resumeThread(rotated, { ...common, ...rotatedProvider }), 'After restart.');
     assert.equal(restored, rotated, 'a restored direct thread must retain its conversation');
     assert.deepEqual(requests.map(request => [request.path, request.key]), [
       ['/a/v1/responses', 'Bearer key-a'], ['/a/v1/responses', 'Bearer key-a'], ['/a/v1/responses', 'Bearer key-a'],
-      ['/b/v1/responses', 'Bearer key-b'], ['/b/v1/responses', 'Bearer rotated-key-b'], ['/b/v1/responses', 'Bearer rotated-key-b'],
+      ['/a/v1/responses', 'Bearer key-a'], ['/b/v1/responses', 'Bearer key-b'],
+      ['/b/v1/responses', 'Bearer rotated-key-b'], ['/b/v1/responses', 'Bearer rotated-key-b'],
     ]);
-    for (const message of ['Remember the first message', 'Second message', 'Third message', 'Fourth message', 'Fifth message', 'After restart']) {
-      assert.match(requests[5].input, new RegExp(message));
+    assert.ok(modelRequests.length > 0);
+    for (const request of modelRequests) {
+      const url = new URL(request.path, upstreamUrl);
+      assert.match(url.pathname, /^\/(?:a|b)\/v1\/models$/);
+      assert.equal(url.searchParams.get('client_version'), packageConfig.dependencies['@openai/codex']);
+      assert.ok(request.path.startsWith('/a/') ? request.key === 'Bearer key-a'
+        : request.key === 'Bearer key-b' || request.key === 'Bearer rotated-key-b');
     }
+    assert.match(requests[1].input, /Remember the legacy message/);
+    assert.match(requests[3].input, /First message on A/);
+    assert.match(requests[6].input, /First message after key rotation/);
+    assert.doesNotMatch(requests[6].input, /Remember the legacy message|First message on [AB]/);
   } finally {
     await codex?.close(); await client?.close();
     await new Promise<void>(done => { upstream.closeAllConnections(); upstream.close(() => done()); });

@@ -217,6 +217,13 @@ export const test = base.extend({
       failDelete(id, message) { deleteFailures.set(id, message); },
       editor: page.getByRole('textbox', { name: '任务描述', exact: true }),
       send: page.getByRole('button', { name: '发送任务', exact: true }),
+      async openConversationSettings() {
+        const details = page.getByRole('button', { name: '对话详情', exact: true });
+        if (await details.isVisible()) {
+          if (await details.getAttribute('aria-expanded') !== 'true') await details.click();
+          await page.getByRole('button', { name: '对话设置', exact: true }).click();
+        } else await page.locator('.composer-meta button').click();
+      },
       setRunning() { session.status = 'running'; session.turns = [{ id: 'native-turn', nativeTurnId: 'native-turn', prompt: '原始任务', additionalUserInputs: ['相同补充', '相同补充'], images: [], items: [], status: 'running', codexAccepted: true, startedAt: now }]; },
       count: (method, path) => calls.filter(call => call.path === path && call.method === method).length,
       async complete(id) {

@@ -1,16 +1,76 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Hono } from 'hono';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionManager } from './manager.js';
+import { installSessionsRoutes } from './routes.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { ModelService, type ModelSelection } from '../models/service.js';
 import { SecretCrypto } from '../secrets/crypto.js';
 import type { StoredModelCatalog } from '../models/repository.js';
 import { ClaudeBoxClient } from '../execution/claude-box.js';
 import type { SandboxRuntime } from '../execution/container-runtime.js';
-import type { Settings, Session } from '../../protocol/types.js';
+import type { AppConfig, Settings, Session } from '../../protocol/types.js';
+
+test('session APIs preserve omitted modes and reset invalid or wrong-engine modes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-session-permissions-'));
+  const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'fixture',
+    modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
+  const store = new MemoryWebStateStore();
+  const at = new Date().toISOString();
+  const projectId = '00000000-0000-4000-8000-000000000001';
+  await store.saveProject({ id: projectId, name: 'Project', type: 1, requirementUrl: null,
+    executionMode: 'sandbox', workingDirectory: defaults.workingDirectory, status: 'active', createdAt: at, updatedAt: at });
+  const manager = new SessionManager(directory, defaults, store, { async close() {} } as SandboxRuntime);
+  const app = new Hono();
+  installSessionsRoutes(app, manager, { defaults } as AppConfig);
+  const write = async (path: string, method: string, body: unknown): Promise<Session> => {
+    const result = await app.request(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    assert.ok(result.ok, `HTTP ${result.status}`);
+    return result.json();
+  };
+  try {
+    await manager.init();
+    const legacy = await write('/api/sessions', 'POST', { projectId, settings: { fastMode: false } });
+    assert.equal(legacy.settings.permissionMode, undefined);
+    const chosen = await write('/api/sessions', 'POST', { projectId, settings: { permissionMode: 'workspace-write' } });
+    assert.equal(chosen.settings.permissionMode, 'workspace-write');
+    const path = '/api/sessions/' + chosen.id;
+    const unrelated = await write(path, 'PATCH', { settings: { fastMode: true } });
+    assert.equal(unrelated.settings.permissionMode, 'workspace-write');
+    assert.equal((await write(path, 'PATCH', { settings: { permissionMode: 'acceptEdits' } })).settings.permissionMode, 'default');
+    assert.equal((await write(path, 'PATCH', { settings: { permissionMode: { type: 'read-only' } } })).settings.permissionMode, 'default');
+    assert.equal((await store.getSession(chosen.id))?.settings.permissionMode, 'default');
+  } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('Claude sends supported ACP modes and keeps legacy defaults on older hosts', async () => {
+  const bodies: Array<{ permissionMode?: string }> = [];
+  let supportsPermissionModes = true;
+  const client = new ClaudeBoxClient(async () => assert.fail('unexpected service access'), undefined, undefined,
+    async (_box, path, request) => {
+      if (path === '/health') return Response.json({ protocol: 'cocell-claude-acp-v1', active: false, supportsPermissionModes });
+      bodies.push(JSON.parse(String(request.body)));
+      return Response.json({ turnId: 'turn' });
+    });
+  for (const [mode, expected] of [
+    [undefined, undefined], ['default', undefined], ['read-only', undefined],
+    ['manual', 'default'], ['acceptEdits', 'acceptEdits'], ['plan', 'plan'], ['bypassPermissions', 'bypassPermissions'],
+  ] as const) {
+    await client.submit('box', { id: 'session', settings: { workingDirectory: '/workspace', permissionMode: mode } } as Session,
+      undefined, 'turn', 'hello', []);
+    assert.equal(bodies.at(-1)?.permissionMode, expected);
+  }
+  supportsPermissionModes = false;
+  const session = { id: 'session', settings: { workingDirectory: '/workspace', permissionMode: 'acceptEdits' } } as Session;
+  await assert.rejects(client.submit('box', session, undefined, 'turn', 'hello', []), /不支持选择 Claude 权限模式/);
+  assert.equal(bodies.length, 7);
+  session.settings.permissionMode = 'bypassPermissions';
+  await client.submit('box', session, undefined, 'turn', 'hello', []);
+  assert.equal(bodies.at(-1)?.permissionMode, undefined);
+});
 
 async function modelService() {
   let catalog: StoredModelCatalog | null = null;

@@ -172,13 +172,18 @@ test('Claude Code selection persists on creation and uses the session HTTP path'
   await dialog.getByLabel('模型').selectOption('claude-b');
   await dialog.getByRole('button', { name: '完成' }).click();
   await expect(picker).toHaveAccessibleName('配置模型，当前 claude-fixture，渠道 B，Extra High');
-  const settingsButton = page.locator('.composer-meta button');
-  if (await settingsButton.isVisible()) {
-    await settingsButton.click();
-    await page.getByRole('button', { name: '保存设置' }).click();
-  }
+  const permission = page.getByRole('combobox', { name: '权限模式' });
+  await ui.openConversationSettings();
+  await expect(permission).toHaveValue('default');
+  await expect(permission.locator('option')).toHaveText(['沿用默认', '手动审批', '自动接受文件编辑', '计划模式', '跳过权限审批']);
+  await permission.selectOption('acceptEdits');
+  await page.getByRole('button', { name: '保存设置' }).click();
   await agent.selectOption('codex');
   await expect(page.getByRole('button', { name: /^配置模型/ })).toHaveAccessibleName(/当前 codex-model/);
+  await ui.openConversationSettings();
+  await expect(permission).toHaveValue('default');
+  await expect(permission.locator('option')).toHaveText(['沿用默认', '只读', '工作区可写', '沙箱内完全访问']);
+  await page.getByRole('button', { name: '取消', exact: true }).click();
   await agent.selectOption('claude-code');
   await expect(picker).toHaveAccessibleName('配置模型，当前 claude-fixture，渠道 B，Extra High');
   await ui.editor.fill('检查项目结构');
@@ -187,6 +192,7 @@ test('Claude Code selection persists on creation and uses the session HTTP path'
   expect(createdInput.settings.model).toBe('claude-fixture');
   expect(createdInput.settings.modelEntryId).toBe('claude-b');
   expect(createdInput.settings.claudeEffort).toBe('xhigh');
+  expect(createdInput.settings.permissionMode).toBe('acceptEdits');
   await expect.poll(() => ui.submissions.length).toBe(1);
   expect(ui.submissions[0]).toMatchObject({ prompt: '检查项目结构', images: [] });
   expect(ui.submissions[0].clientRequestId).toMatch(/^[0-9a-f-]{36}$/);
@@ -232,6 +238,7 @@ test('an idle Claude session can change its selected channel', async ({ page, ui
   session.settings.model = 'claude-sonnet';
   session.settings.modelEntryId = 'claude-a';
   let patch;
+  let claudePermissionModes = true;
   await page.route('**/api/config**', route => route.fulfill({ json: {
     defaults: session.settings,
     sandbox: { provider: 'cellbox', enabled: true, image: 'default', workingDirectory: session.settings.workingDirectory },
@@ -240,7 +247,7 @@ test('an idle Claude session can change its selected channel', async ({ page, ui
       { id: 'claude-a', model: 'claude-sonnet', channelId: 'a', channelName: '渠道 A', label: 'claude-sonnet（渠道 A）' },
       { id: 'claude-b', model: 'claude-sonnet', channelId: 'b', channelName: '渠道 B', label: 'claude-sonnet（渠道 B）' },
     ], approvalPolicy: 'never', auth: 'api-key',
-    capabilities: { interactiveApprovals: false, tokenDeltas: false, nativeWebSocket: true, claudeCode: true },
+    capabilities: { interactiveApprovals: false, tokenDeltas: false, nativeWebSocket: true, claudeCode: true, claudePermissionModes },
   } }));
   await page.route('**/api/sessions/old-session', async route => {
     if (route.request().method() !== 'PATCH') return route.fallback();
@@ -265,6 +272,23 @@ test('an idle Claude session can change its selected channel', async ({ page, ui
   await dialog.getByRole('button', { name: '恢复默认' }).click();
   await dialog.getByRole('button', { name: '完成' }).click();
   await expect.poll(() => patch?.settings).toEqual({ model: 'claude-sonnet', modelEntryId: 'claude-a', claudeEffort: 'default' });
+
+  const permission = page.getByRole('combobox', { name: '权限模式' });
+  await ui.openConversationSettings();
+  await permission.selectOption('manual');
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => patch?.settings).toEqual({ permissionMode: 'manual' });
+  await expect(permission).toHaveCount(0);
+
+  claudePermissionModes = false;
+  await page.reload();
+  await expect(page.getByRole('button', { name: /^配置模型/ })).toBeEnabled();
+  await ui.openConversationSettings();
+  await expect(permission).toHaveValue('manual');
+  await expect(permission.locator('option[value="manual"]')).toHaveJSProperty('disabled', true);
+  await permission.selectOption('default');
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => patch?.settings).toEqual({ permissionMode: 'default' });
 });
 
 test('Claude Code session requests Codex subagent history and shows a zero count for an empty result', async ({ page, ui }) => {

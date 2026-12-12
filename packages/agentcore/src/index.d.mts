@@ -16,6 +16,13 @@ export interface AppServerSocket {
 export interface AppServerClientOptions { command?: string; args?: string[]; cwd?: string; env?: NodeJS.ProcessEnv; url?: string; headers?: Record<string, string>;
   openSocket?: () => Promise<AppServerSocket>; requestTimeoutMs?: number }
 export class AppServerRpcError extends Error { readonly rpc: RpcError; constructor(rpc: RpcError, method: string); }
+export class CodexThreadProviderMismatchError extends Error {
+  readonly code: 'CODEX_THREAD_PROVIDER_MISMATCH';
+  readonly threadId: string;
+  readonly expectedProvider: string;
+  readonly actualProvider: string;
+  constructor(threadId: string, expectedProvider: string, actualProvider: string);
+}
 export class CodexAppServerClient extends EventEmitter {
   constructor(options?: AppServerClientOptions);
   static spawn(options?: AppServerClientOptions): Promise<CodexAppServerClient>;
@@ -37,20 +44,27 @@ export class AppServerEventAdapter { seed(items: Array<{ id: string }>): void; c
 export type UserInput = { type: 'text'; text: string } | { type: 'local_image'; path: string };
 export type Input = string | UserInput[];
 export interface CodexOptions { appServerClient?: CodexAppServerClient; codexPathOverride?: string; config?: Record<string, unknown>; configOverrides?: string[]; apiKey?: string; baseUrl?: string; env?: Record<string, string>; appServerUrl?: string; appServerHeaders?: Record<string, string> }
+export type NativeSandboxPolicy = { type: 'dangerFullAccess' } | { type: 'readOnly'; networkAccess: boolean }
+  | { type: 'workspaceWrite'; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
 export interface ThreadOptions {
  model?: string; modelProvider?: string; providerConfig?: Record<string, unknown>; workingDirectory?: string; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
  modelReasoningEffort?: string; webSearchMode?: 'disabled' | 'cached' | 'live'; networkAccessEnabled?: boolean;
  collaborationMode?: 'default' | 'plan'; fastMode?: boolean;
  approvalPolicy?: 'never' | 'on-request' | 'on-failure' | 'untrusted'; additionalDirectories?: string[]; skipGitRepoCheck?: boolean;
+ sandboxPolicy?: NativeSandboxPolicy;
  onInputRequest?: InputRequestHook;
 }
 export interface NativeTurnOptions {
+ sandboxPolicy?: NativeSandboxPolicy;
+ approvalPolicy?: ThreadOptions['approvalPolicy'];
  model?: string;
  effort?: string;
  serviceTier?: 'fast' | 'default';
  collaborationMode?: { mode: 'default' | 'plan'; settings: { model: string; reasoning_effort: string | null; developer_instructions: null } };
 }
-export function nativeTurnOptions(options: Pick<ThreadOptions, 'model' | 'modelReasoningEffort' | 'collaborationMode' | 'fastMode'>, model?: string): NativeTurnOptions;
+export function managedCodexPermissions(mode: unknown): { sandboxMode: NonNullable<ThreadOptions['sandboxMode']>;
+ approvalPolicy: 'never'; networkAccessEnabled: boolean; sandboxPolicy?: NativeSandboxPolicy };
+export function nativeTurnOptions(options: Pick<ThreadOptions, 'model' | 'modelReasoningEffort' | 'collaborationMode' | 'fastMode' | 'sandboxPolicy' | 'approvalPolicy'>, model?: string): NativeTurnOptions;
 export interface NativeCodexModel { model: string; isDefault: boolean }
 export function nativeModelList(client: CodexAppServerClient): Promise<NativeCodexModel[]>;
 export class Codex { constructor(options?: CodexOptions); startThread(options?: ThreadOptions): Thread; resumeThread(id: string, options?: ThreadOptions): Thread; close(): Promise<void>; }

@@ -11,6 +11,7 @@ import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type 
 import { CLAUDE_HOST_PORT, sandboxClaudeDefault, type ClaudeBoxClient } from '../execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
 import type { AgentKind } from '../../protocol/types.js';
+import { normalizePermissionMode } from '../../protocol/permission-modes.js';
 import { mapAppServerTurn, type SandboxRuntime, type ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
@@ -86,8 +87,7 @@ function stopSubscriptionWatch(watch: SubscriptionWatch | undefined) {
 }
 
 function normalizeExecutionSettings(settings: Settings): Settings {
-  // Sandbox is the isolation boundary; Codex inside it uses guidance rather than
-  // another filesystem/network sandbox (toolchain caches live outside cwd).
+  // Keep the legacy Sandbox defaults. permissionMode selects the engine policy.
   return settings.executionMode === 'sandbox'
     ? { ...settings, sandboxMode: 'danger-full-access', networkAccessEnabled: true }
     : settings;
@@ -232,9 +232,15 @@ export class SessionManager {
     return this.registeredHost?.claudeDefaults(project.id, deadline);
   }
 
-  async sandboxClaudeModel(project: Project, signal: AbortSignal) {
+  private async requireHostClaudePermissionMode(projectId: string, mode: Settings['permissionMode']) {
+    if (mode && mode !== 'default' && !(await this.requireRegisteredHost()
+      .claudeDefaults(projectId, AbortSignal.timeout(2500))).supportsPermissionModes)
+      throw new HttpError(409, '请升级 Host Connector 后选择 Claude 权限模式');
+  }
+
+  async sandboxClaudeDefaults(project: Project, signal: AbortSignal) {
     if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
-    return this.claude?.defaultModel(project.sandbox.id, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
+    return this.claude?.modelDefaults(project.sandbox.id, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
   }
   async projectCodexModels(project: Project, signal: AbortSignal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
@@ -552,8 +558,8 @@ export class SessionManager {
       session = this.lookup(id);
       const prepared = await this.sandbox!.prepareNativeSession!(structuredClone(session), signal,
         value => this.updateSandbox(session.projectId, id, value));
-      session.threadId = prepared.threadId;
-      await this.save(session);
+      // An explicit migration must record the source and target IDs, reason, and timestamp.
+      if (prepared.threadId !== (session.threadId ?? null)) throw new HttpError(502, 'Codex 返回的线程 ID 与会话绑定不符');
       return { session: await this.readMetadata(id), threadId: prepared.threadId, threadOptions: prepared.threadOptions, turnOptions: prepared.turnOptions,
         websocketPath: `/api/sessions/${encodeURIComponent(id)}/app-server` };
     });
@@ -1246,7 +1252,7 @@ export class SessionManager {
   }
 
   private async hostModelSettings(session: Pick<Session, 'agentKind' | 'projectId'>, settings: Settings) {
-    const fixed = registeredHostSettings(settings, settings.workingDirectory);
+    const fixed = registeredHostSettings(settings, settings.workingDirectory, session.agentKind);
     if (session.agentKind !== 'claude-code') {
       if (!isNativeCodexModel(settings)) {
         if (settings.modelEntryId && settings.modelEntryId !== fixed.modelEntryId)
@@ -2499,6 +2505,7 @@ export class SessionManager {
           ...session.settings, ...input.settings,
           ...(input.settings.model !== undefined ? { modelEntryId: input.settings.modelEntryId } : {}),
         });
+        if (kind === 'claude-code') await this.requireHostClaudePermissionMode(project.id, session.settings.permissionMode);
         await this.save(session);
         this.sessions.set(id, session);
         return session;
@@ -2516,6 +2523,8 @@ export class SessionManager {
       const proposed = { ...this.defaults, ...modelDefaults,
         ...(executionMode !== this.defaults.executionMode ? { networkAccessEnabled: executionMode === 'sandbox' } : {}), ...input.settings,
         ...(project ? { executionMode: project.executionMode, workingDirectory: project.workingDirectory } : {}), };
+      proposed.permissionMode = executionMode === 'sandbox'
+        ? normalizePermissionMode(input.settings?.permissionMode, input.agentKind ?? 'codex') : undefined;
       if (input.settings?.model !== undefined && !input.settings.modelEntryId) delete proposed.modelEntryId;
       const runtimeDefault = claude && Boolean(modelDefaults)
         && (input.settings?.model === undefined && input.settings?.modelEntryId === undefined || proposed.modelEntryId === sandboxClaudeDefault.modelEntryId);
@@ -2599,10 +2608,14 @@ export class SessionManager {
     if (input.settings?.executionMode && input.settings.executionMode !== (session.settings.executionMode || 'local')) throw new HttpError(400, '已有会话不能切换执行环境，请新建任务');
     if (session.projectId && input.settings?.workingDirectory && posix.normalize(input.settings.workingDirectory) !== session.settings.workingDirectory) throw new HttpError(400, '项目会话不能修改工作目录');
     const proposed = { ...session.settings, ...input.settings };
+    proposed.permissionMode = proposed.executionMode === 'sandbox' || registered && session.agentKind === 'claude-code'
+      ? normalizePermissionMode(proposed.permissionMode, session.agentKind ?? 'codex') : undefined;
+    if (registered && projectId && proposed.permissionMode !== session.settings.permissionMode)
+      await this.requireHostClaudePermissionMode(projectId, proposed.permissionMode);
     if (input.settings?.model !== undefined && !input.settings.modelEntryId && input.settings.model !== session.settings.model) delete proposed.modelEntryId;
     const changedModel = proposed.model !== session.settings.model || proposed.modelEntryId !== session.settings.modelEntryId;
     if (session.agentKind === 'claude-code' && input.settings && Object.keys(input.settings).some(key =>
-      !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort'].includes(key)))
+      !['workingDirectory', 'executionMode', 'model', 'modelEntryId', 'claudeEffort', 'permissionMode'].includes(key)))
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
     const runtimeDefault = session.agentKind === 'claude-code' && !registered && proposed.modelEntryId === sandboxClaudeDefault.modelEntryId;
@@ -2615,7 +2628,7 @@ export class SessionManager {
     if (registered) {
       const fixed = { ...proposed, workingDirectory: session.settings.workingDirectory };
       settings = changedModel ? await this.hostModelSettings(session, fixed) : {
-        ...registeredHostSettings(fixed, fixed.workingDirectory),
+        ...registeredHostSettings(fixed, fixed.workingDirectory, session.agentKind),
         model: session.settings.model, modelEntryId: session.settings.modelEntryId,
       };
     } else if (input.settings) {

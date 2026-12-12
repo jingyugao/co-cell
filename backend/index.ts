@@ -15,6 +15,7 @@ import { createResourceProxy } from './resource-proxy/proxy.js';
 import { sandboxProjectHandler } from './projects/coordination-routes.js';
 import { ModelService } from './models/service.js';
 import { AgentModels } from './models/agent-models.js';
+import packageConfig from '../package.json' with { type: 'json' };
 import { AgentHarnessCredentials } from './shared-files/agent-harnesses.js';
 import { MemoryService } from './memory/service.js';
 import { ConversationMaterialsService } from './conversation-materials/service.js';
@@ -307,7 +308,7 @@ await imageCatalog.init();
 manager.setImageCatalog(imageCatalog);
 const config: AppConfig = { models: availableModels, sandbox: { provider:'cellbox',kind:'k8s-resumable',enabled: true, image: sandboxImage, workingDirectory: sandboxWorkingDirectory,
   ...(sandboxImageIdentity ? { imageIdentity: sandboxImageIdentity } : {}),
-  archivedReclaimAfterMs }, defaults, codexVersion: '0.153.4', auth: apiKey ? 'api-key' : 'local-codex',
+  archivedReclaimAfterMs }, defaults, codexVersion: packageConfig.dependencies['@openai/codex'], auth: apiKey ? 'api-key' : 'local-codex',
   localWorkingDirectory, approvalPolicy: 'never', capabilities: { interactiveApprovals: false, tokenDeltas: false, sandboxPreviews: true, nativeWebSocket: true, claudeCode: true } };
 const publicUrl=cocellPublicUrl;
 const previewSubdomains=process.env.COCELL_PREVIEW_SUBDOMAINS==='1';

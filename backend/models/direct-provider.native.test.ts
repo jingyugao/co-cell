@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Codex, CodexAppServerClient, type Thread } from '../../packages/agentcore/src/index.mjs';
 import { DirectModelProvider } from './direct-provider.js';
+import packageConfig from '../../package.json' with { type: 'json' };
 import type { ModelService } from './service.js';
 import type { Session } from '../../protocol/types.js';
 
@@ -14,7 +15,14 @@ import type { Session } from '../../protocol/types.js';
 test('native threads keep their provider and require an explicit new thread for channel changes', { timeout: 30_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'cocell-direct-native-'));
   const requests: Array<{ path: string; key?: string; input: string }> = [];
+  const modelRequests: Array<{ path: string; key?: string }> = [];
   const upstream = createServer(async (req, res) => {
+    if (req.method === 'GET' && /^\/(?:a|b)\/v1\/models\?/.test(req.url ?? '')) {
+      modelRequests.push({ path: req.url!, key: req.headers.authorization });
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Model listing is unavailable' }));
+      return;
+    }
     let input = ''; for await (const chunk of req) input += chunk;
     requests.push({ path: req.url!, key: req.headers.authorization, input });
     const text = req.url?.startsWith('/b/') ? 'channel B answer' : 'channel A answer';
@@ -97,6 +105,14 @@ test('native threads keep their provider and require an explicit new thread for 
       ['/a/v1/responses', 'Bearer key-a'], ['/b/v1/responses', 'Bearer key-b'],
       ['/b/v1/responses', 'Bearer rotated-key-b'], ['/b/v1/responses', 'Bearer rotated-key-b'],
     ]);
+    assert.ok(modelRequests.length > 0);
+    for (const request of modelRequests) {
+      const url = new URL(request.path, upstreamUrl);
+      assert.match(url.pathname, /^\/(?:a|b)\/v1\/models$/);
+      assert.equal(url.searchParams.get('client_version'), packageConfig.dependencies['@openai/codex']);
+      assert.ok(request.path.startsWith('/a/') ? request.key === 'Bearer key-a'
+        : request.key === 'Bearer key-b' || request.key === 'Bearer rotated-key-b');
+    }
     assert.match(requests[1].input, /Remember the legacy message/);
     assert.match(requests[3].input, /First message on A/);
     assert.match(requests[6].input, /First message after key rotation/);

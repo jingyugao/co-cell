@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,10 +51,10 @@ test('installs native credentials, retries only incomplete HOME setup, and prese
     identity: async () => ({ boxId: 'test-box', url: 'http://127.0.0.1:' + server.address().port, token }) };
 
   await bootstrapToolCredentials(config);
-  assert.deepEqual(logs, ['Git/MySQL credential bootstrap unavailable']);
+  assert.deepEqual(logs, ['Tool credential bootstrap unavailable']);
   responseFiles = { '.git-credentials': Buffer.from(gitCredentials).toString('base64') };
   await bootstrapToolCredentials(config);
-  assert.equal(logs.at(-1), 'Credential bootstrap: git ready, mysql missing');
+  assert.equal(logs.at(-1), 'Credential bootstrap: git ready, mysql missing, ssh missing, known_hosts missing');
   assert.equal((await stat(join(home, '.git-credentials'))).mode & 0o777, 0o600);
   const git = await new Promise((resolve, reject) => {
     const command = execFile('git', ['credential', 'fill'], { env }, (error, stdout) => error ? reject(error) : resolve(stdout));
@@ -84,7 +84,7 @@ test('installs native credentials, retries only incomplete HOME setup, and prese
     'cache\nstore --file "$HOME/.git-credentials"\n');
   assert.deepEqual(requests.map(r => r.slice(0, 3)), Array(3).fill(['POST', wire.path, 'Bearer ' + token]));
   assert.deepEqual(requests.map(r => r[3]), [{ boxId: 'test-box' }, { boxId: 'test-box' },
-    { boxId: 'test-box', files: ['.mylogin.cnf'] }]);
+    { boxId: 'test-box', files: ['.mylogin.cnf', '.ssh/id_ed25519', '.ssh/known_hosts'] }]);
 });
 
 test('missing Git leaves local authentication intact and does not re-fetch MySQL on restart', async t => {
@@ -113,7 +113,7 @@ test('missing Git leaves local authentication intact and does not re-fetch MySQL
   await bootstrapToolCredentials(config);
   assert.equal(process.env.PATH, path);
   assert.deepEqual(requests, [{ boxId: 'test-box' }]);
-  assert.deepEqual(logs, ['Credential bootstrap: git missing, mysql ready']);
+  assert.deepEqual(logs, ['Credential bootstrap: git missing, mysql ready, ssh missing, known_hosts missing']);
   assert.deepEqual(await readFile(join(home, '.gitconfig')), before);
   assert.equal(await readFile(join(home, '.mylogin.cnf'), 'utf8'), 'fixture');
   const marker = join(home, '.cocell-tool-credentials-v1');
@@ -125,5 +125,92 @@ test('missing Git leaves local authentication intact and does not re-fetch MySQL
   assert.match(git, /username=fixture-user\npassword=fixture-token/);
   await writeFile(marker, '1\n');
   await bootstrapToolCredentials(config);
-  assert.equal(requests.length, 1);
+  assert.deepEqual(requests.at(-1).files, ['.ssh/id_ed25519', '.ssh/known_hosts']);
+});
+
+test('upgrades a partial marker, preserves user SSH keys and configures both Git rewrites once', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'cocell-ssh-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config') };
+  const marker = join(home, '.cocell-tool-credentials-v1');
+  const ssh = join(home, '.ssh');
+  const key = join(ssh, 'id_ed25519');
+  const hosts = join(ssh, 'known_hosts');
+  const fixture = join(home, 'fixture');
+  await exec('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', fixture]);
+  const privateKey = await readFile(fixture, 'base64');
+  const publicKey = await readFile(fixture + '.pub', 'utf8');
+  const domains = ['github.com', 'lab.yuebai.site'];
+  const known = domains.map(host => host + ' ' + publicKey).join('');
+  const previous = { '.git-credentials': 'ready', '.mylogin.cnf': 'missing', retryAt: Date.now() + 3600000 };
+  await writeFile(marker, JSON.stringify(previous), { mode: 0o600 });
+  const requests = [], logs = [];
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    requests.push(JSON.parse(Buffer.concat(parts).toString()).files);
+    res.end(JSON.stringify({ '.ssh/id_ed25519': requests.length === 3 ? Buffer.from('invalid').toString('base64') : privateKey,
+      '.ssh/known_hosts': requests.length === 1 ? 'invalid!' : Buffer.from(known).toString('base64') }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const config = { home, signal: new AbortController().signal, log: message => logs.push(message),
+    identity: () => ({ boxId: 'test-box', url: 'http://127.0.0.1:' + server.address().port, token: 'a'.repeat(64) }) };
+  await bootstrapToolCredentials(config);
+  assert.deepEqual(requests[0], ['.ssh/id_ed25519', '.ssh/known_hosts']);
+  assert.equal((await stat(ssh)).mode & 0o777, 0o700);
+  assert.equal((await stat(key)).mode & 0o777, 0o600);
+  assert.ok(await readFile(key, 'base64') === privateKey);
+  await assert.rejects(stat(join(home, '.gitconfig')), { code: 'ENOENT' });
+  await bootstrapToolCredentials(config);
+  assert.deepEqual(requests[1], ['.ssh/known_hosts']);
+  assert.equal((await stat(hosts)).mode & 0o777, 0o644);
+  assert.equal(await readFile(hosts, 'utf8'), known);
+  await rm(key);
+  await exec('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
+  const userKey = await readFile(key);
+  await writeFile(marker, JSON.stringify(previous));
+  await bootstrapToolCredentials(config);
+  assert.ok(userKey.equals(await readFile(key)));
+  assert.equal(requests.length, 2);
+  for (const domain of domains) {
+    const url = 'https://' + domain + '/group/repo.git';
+    assert.equal((await exec('git', ['ls-remote', '--get-url', url], { env })).stdout, 'git@' + domain + ':group/repo.git\n');
+    assert.equal((await exec('git', ['config', '--global', '--get-all', 'url.git@' + domain + ':.insteadOf'], { env })).stdout,
+      'https://' + domain + '/\n');
+  }
+  await rm(key);
+  await writeFile(hosts, 'other.example ' + publicKey);
+  await writeFile(marker, JSON.stringify(previous));
+  await bootstrapToolCredentials(config);
+  await assert.rejects(stat(key), { code: 'ENOENT' });
+  assert.equal(await readFile(hosts, 'utf8'), 'other.example ' + publicKey + known);
+  await bootstrapToolCredentials(config);
+  assert.deepEqual(requests[3], ['.ssh/id_ed25519']);
+  assert.ok(await readFile(key, 'base64') === privateKey);
+  assert.ok(!logs.join('').includes(privateKey));
+});
+
+test('an unsafe SSH directory cannot redirect installation or delay MySQL', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'cocell-unsafe-ssh-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await symlink(home, join(home, '.ssh'));
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    requests.push(JSON.parse(Buffer.concat(parts).toString()).files);
+    res.end(JSON.stringify({ '.mylogin.cnf': Buffer.from('fixture').toString('base64') }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await bootstrapToolCredentials({ home, signal: new AbortController().signal, log: () => {},
+    identity: () => ({ boxId: 'test-box', url: 'http://127.0.0.1:' + server.address().port, token: 'a'.repeat(64) }) });
+  assert.deepEqual(requests, [['.git-credentials', '.mylogin.cnf']]);
+  const state = JSON.parse(await readFile(join(home, '.cocell-tool-credentials-v1'), 'utf8'));
+  assert.equal(state['.ssh/id_ed25519'], 'failed');
+  assert.equal(state['.ssh/known_hosts'], 'failed');
+  assert.equal(state['.mylogin.cnf'], 'ready');
 });

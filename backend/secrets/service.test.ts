@@ -14,6 +14,7 @@ import type { ToolScript, ToolScriptInput } from '../../protocol/tool-script-typ
 import { MemoryRoleRepository } from './role-repository.js';
 import { SecretService } from './service.js';
 import type { SecretRepository } from './repository.js';
+import { installToolRoutes } from '../tools/routes.js';
 import { DynamicTools } from '../tools/service.js';
 import type { ToolRepository } from '../tools/repository.js';
 import type { ToolScriptRepository } from '../tools/script-repository.js';
@@ -163,11 +164,14 @@ test('named credentials are discovered by Load hooks and checked against project
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('bootstrap accepts only the bound Box identity and returns only native Git/MySQL files without role grants', async t => {
+test('bootstrap accepts only the bound Box identity and delivers only allowlisted files including the named SSH key', async t => {
   const { service, repository, projectId, toolRoot } = fixture([]);
   t.after(() => rm(toolRoot, { recursive: true, force: true }));
   await service.mountHomes(toolRoot);
   const home = join(toolRoot, 'runtime', 'debug-homes');
+  const keyPath = '.ssh/cocell-box-deploy_ed25519';
+  await mkdir(join(home, '.ssh'));
+  await writeFile(join(home, '.ssh/id_ed25519'), 'unrelated debug identity');
   const git = Buffer.from('https://test:fixture@git.example.test\n');
   const mysql = Buffer.from([0, 0, 0, 0, 1, 2, 255]);
   await Promise.all([
@@ -183,6 +187,7 @@ test('bootstrap accepts only the bound Box identity and returns only native Git/
   app.onError((error, c) => error instanceof HttpError ? c.json({ error: error.message }, error.status as 403) : c.text('Unexpected error', 500));
   installOperatorAccess(app, { publicUrl: 'https://web.example.test', token: 'x'.repeat(32), projects: () => [] });
   installSecretRoutes(app, service, () => true);
+  installToolRoutes(app, service.tools, service);
   const request = (credential: string, files?: string[]) => app.request('http://broker.example.test' + toolCredentialBootstrap.path, {
     method: 'POST', headers: { authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
     body: JSON.stringify({ boxId: box, files }),
@@ -192,7 +197,25 @@ test('bootstrap accepts only the bound Box identity and returns only native Git/
   const response = await request(token);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
-  assert.deepEqual(await response.json(), { '.git-credentials': git.toString('base64'), '.mylogin.cnf': mysql.toString('base64') });
+  const { '.ssh/known_hosts': hosts, ...other } = await response.json();
+  assert.deepEqual(other, { '.git-credentials': git.toString('base64'), '.mylogin.cnf': mysql.toString('base64') });
+  const known = Buffer.from(hosts, 'base64').toString();
+  assert.match(known, /^github\.com ssh-ed25519 /m);
+  assert.match(known, /^lab\.yuebai\.site ssh-ed25519 /m);
+  const operator = (path: string, data?: unknown) => app.request('https://web.example.test/api/' + path, {
+    method: data ? 'POST' : 'GET', headers: { authorization: 'Bearer ' + 'x'.repeat(32), 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  assert.equal((await operator('tool-definitions', { name: 'box-deploy', enabled: false, executable: '/usr/bin/ssh',
+    credentialPath: keyPath })).status, 201);
+  const path = 'tools/box-deploy/credentials';
+  const { version } = await (await operator(path)).json();
+  const key = Buffer.from('dedicated fixture').toString('base64');
+  const initialized = await operator(path + '/initialize', { version, directories: [],
+    files: [{ path: keyPath, encoding: 'base64', content: key }] });
+  assert.equal(initialized.status, 200);
+  assert.ok(!(await initialized.text()).includes(key));
+  assert.deepEqual(await (await request(token, ['.ssh/id_ed25519'])).json(), { '.ssh/id_ed25519': key });
   assert.deepEqual(await (await request(token, ['.git-credentials'])).json(), { '.git-credentials': git.toString('base64') });
   await repository.forgetRuntime(box);
   assert.equal((await request(token)).status, 403);

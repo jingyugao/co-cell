@@ -100,6 +100,11 @@ if (modes === 'codex') {
     await writeConfig('ignore-term');
     const bootstrapToken = 'a'.repeat(64);
     const gitCredentials = 'https://agent:fixture-token@git.example.test\n';
+    const fixture = home + '/fixture-key';
+    assert.equal(spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', fixture]).status, 0);
+    const key = await readFile(fixture, 'base64');
+    const pub = await readFile(fixture + '.pub', 'utf8');
+    const hosts = 'github.com ' + pub + 'lab.yuebai.site ' + pub;
     let bootstraps = 0;
     const broker = createServer(async (req, res) => {
       const parts = [];
@@ -111,6 +116,8 @@ if (modes === 'codex') {
       bootstraps++;
       res.end(JSON.stringify({
         ...(bootstraps > 1 && { '.git-credentials': Buffer.from(gitCredentials).toString('base64') }),
+        '.ssh/id_ed25519': key,
+        '.ssh/known_hosts': Buffer.from(hosts).toString('base64'),
         '.mylogin.cnf': Buffer.from('mysql fixture').toString('base64'),
       }));
     });
@@ -173,9 +180,16 @@ if (modes === 'codex') {
     await until(() => existsSync(appStartup), 'fake App Server listening');
     assert.equal(bootstraps, 1);
     assert.ok(!existsSync(home + '/.git-credentials'));
-    assert.ok(!existsSync(home + '/.gitconfig'));
+    assert.ok(await readFile(home + '/.ssh/id_ed25519', 'base64') === key);
+    assert.equal(await readFile(home + '/.ssh/known_hosts', 'utf8'), hosts);
+    for (const host of ['github.com', 'lab.yuebai.site']) {
+      const result = spawnSync('git', ['ls-remote', '--get-url', 'https://' + host + '/group/repo'], { encoding: 'utf8' });
+      assert.equal(result.stdout, 'git@' + host + ':group/repo\n');
+    }
     const marker = home + '/.cocell-tool-credentials-v1';
     const state = JSON.parse(await readFile(marker, 'utf8'));
+    assert.equal(state['.ssh/id_ed25519'], 'ready');
+    assert.equal(state['.ssh/known_hosts'], 'ready');
     assert.equal(state['.mylogin.cnf'], 'ready');
     assert.equal(state['.git-credentials'], 'missing');
     assert.equal(await readFile(home + '/.mylogin.cnf', 'utf8'), 'mysql fixture');
@@ -225,6 +239,7 @@ if (modes === 'codex') {
     const stopped = await instance.exit;
     assert.equal(stopped.code, 0, stopped.logs);
     assert.doesNotMatch(stopped.logs, new RegExp([token, bootstrapToken, 'fixture-token', 'fake-native-credential'].join('|')));
+    assert.ok(!stopped.logs.includes(key) && !stopped.logs.includes('PRIVATE KEY'));
     assert.match(stopped.logs, /Credential bootstrap: git missing, mysql ready/);
     assert.doesNotMatch(stopped.logs, /bootstrap incomplete|bootstrap unavailable/);
     assertStopped(engine);

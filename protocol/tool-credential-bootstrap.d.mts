@@ -5,6 +5,6 @@ export type ToolCredentialBootstrapRequest = {
 };
 export const toolCredentialBootstrap: Readonly<{
   path: '/api/tool-runtime/bootstrap';
-  files: readonly ['.git-credentials', '.mylogin.cnf'];
+  files: readonly ['.git-credentials', '.mylogin.cnf', '.ssh/id_ed25519', '.ssh/known_hosts'];
   maxFileBytes: number;
 }>;

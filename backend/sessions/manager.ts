@@ -9,6 +9,7 @@ import { join, resolve, sep, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PROJECT_OPERATION_WAIT_MS, type ProjectReadOptions, type Project, type ProjectSummary, type Session, type SessionSummary, type SessionTurnPage, type Settings, type StreamMessage, type SubagentConversation, type Turn } from '../../protocol/types.js';
 import { CLAUDE_HOST_PORT, sandboxClaudeDefault, type ClaudeBoxClient } from '../execution/claude-box.js';
+import { ConnectorError } from '../host-runtimes/store.js';
 import { registeredHostModel, registeredHostSettings, stableHostId, type RegisteredHostExecution } from '../host-runtimes/execution.js';
 import type { AgentKind } from '../../protocol/types.js';
 import { normalizePermissionMode } from '../../protocol/permission-modes.js';
@@ -1422,7 +1423,12 @@ export class SessionManager {
   }
 
   async discoverRegisteredConversations(projectId: string, agentKind: AgentKind, cursor?: string, signal?: AbortSignal) {
-    return this.requireRegisteredHost().discover(projectId, agentKind, cursor, signal);
+    const runtime = this.requireRegisteredHost();
+    const page = await runtime.discover(projectId, agentKind, cursor, signal);
+    const titles = await runtime.store.boundTitles(projectId, agentKind, page.conversations.map(item => item.nativeId));
+    for (const item of page.conversations)
+      item.title = titles.get(item.nativeId) ?? (item.title.trim().slice(0, 100).trimEnd() || '原生会话');
+    return page;
   }
 
   async reattachClaude(id: string, terminateExternal: string) {
@@ -1432,27 +1438,39 @@ export class SessionManager {
     return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().reattachClaude(current, terminateExternal));
   }
 
-  async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
+  async importRegisteredConversation(projectId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string, title?: string) {
     const runtime = this.requireRegisteredHost();
     let session!: Session;
+    let existing = false;
     await this.withProjectOperation(projectId, async () => {
       await this.projects.refreshOne(projectId);
       const project = this.projects.get(projectId);
       if (!project.workspaceId || project.status !== 'active') throw new HttpError(409, '项目工作区当前不可导入');
-      const prior = await runtime.store.importedSession(projectId, requestId, agentKind, sourceNativeId);
-      if (prior) { session = prior; return; }
+      const lookup = () => runtime.store.importedSession(projectId, requestId, agentKind, sourceNativeId);
+      const prior = await lookup();
+      if (prior) { session = prior; existing = true; return; }
       const id = stableHostId('direct-import', projectId, requestId);
-      const imported = await runtime.import(projectId, id, agentKind, sourceNativeId, requestId);
-      if (imported.nativeId !== sourceNativeId) throw new HttpError(502, '原生会话 ID 与导入请求不符');
-      session = this.newRegisteredHostSession(project, agentKind, id, imported.title?.trim().slice(0, 100) || '原生会话');
-      session.threadId = imported.nativeId;
-      await runtime.store.bindConversation(session, imported.nativeId, requestId);
+      try {
+        const imported = await runtime.import(projectId, id, agentKind, sourceNativeId, requestId);
+        if (imported.nativeId !== sourceNativeId) throw new HttpError(502, '原生会话 ID 与导入请求不符');
+        // Discovery and import can read different native metadata. Keep the selected label on first import only.
+        session = this.newRegisteredHostSession(project, agentKind, id, title?.trim() || imported.title?.trim().slice(0, 100) || '原生会话');
+        session.threadId = imported.nativeId;
+        await runtime.store.bindConversation(session, imported.nativeId, requestId);
+      } catch (error) {
+        if (!(error instanceof ConnectorError && error.code === 'BINDING_CONFLICT')) throw error;
+        const winner = await lookup();
+        if (!winner) throw error;
+        session = winner;
+        existing = true;
+        return;
+      }
       this.sessions.set(id, session);
       this.savedSessions.set(id, structuredClone(session));
       void this.logger?.write({ event: 'session.native_conversation_imported', runtimeId: project.runtimeId,
         projectId, sessionId: id, requestId, agentKind });
     });
-    return sessionMetadata(session);
+    return { session: sessionMetadata(session), existing };
   }
 
   private newRegisteredHostSession(project: Project, agentKind: AgentKind, id: string, title: string): Session {

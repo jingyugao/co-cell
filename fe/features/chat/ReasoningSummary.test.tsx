@@ -1,3 +1,4 @@
+import { LongText } from './Disclosure';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -44,4 +45,15 @@ test('grouping never crosses tools, replies, compaction or child-work boundaries
   assert.deepEqual(groups.map(group => group.type === 'item' ? [group.item.id] : group.items.map(item => item.id)),
     [['a', 'b'], ['c'], ['tool'], ['d'], ['e'], ['reply'], ['f']]);
   assert.deepEqual(groups.map(group => group.startIndex), [0, 2, 3, 4, 5, 6, 7]);
+});
+
+test('long text folds strictly beyond code point, line and fenced code limits', () => {
+  const render = (text: string) => renderToStaticMarkup(<LongText idKey="sample" text={text}><strong>full</strong></LongText>);
+  const code = (n: number) => ['~~~ts', ...Array(n).fill('x'), '~~~'].join('\n');
+  for (const short of ['😀'.repeat(1200), Array(24).fill('x').join('\n'), code(16)])
+    assert.equal(render(short), '<strong>full</strong>');
+  for (const long of ['😀'.repeat(1201), Array(25).fill('x').join('\n'), code(17), code(17).slice(0, -3)]) {
+    assert.match(render(long), /aria-expanded="false"/);
+    assert.doesNotMatch(render(long), /<strong>|�/);
+  }
 });

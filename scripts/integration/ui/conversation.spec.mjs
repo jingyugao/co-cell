@@ -373,7 +373,10 @@ test('a Claude question renders at its saved position instead of after later wor
     userInputRequests: [request] }];
   await page.goto('/sessions/old-session');
   await expect(page.locator('.turn-items .agent-message, .turn-items .user-input-card'))
-    .toHaveText([/问题之前/, /已回答Yes/, /问题之后/]);
+    .toHaveText([/问题之前/, /已回答Run this command\?Yes/, /问题之后/]);
+  await expect(page.locator('.user-input-answer')).toBeHidden();
+  await page.getByText('Run this command?', { exact: true }).click();
+  await expect(page.locator('.user-input-answer')).toHaveText('Yes');
 });
 
 test('a queued Claude answer stays visible while delivery status changes', async ({ page, ui }) => {
@@ -394,4 +397,83 @@ test('a queued Claude answer stays visible while delivery status changes', async
   await expect(card).toContainText('答案接收状态待确认');
   await expect(card).toContainText('Redis');
   await expect(card.getByRole('button', { name: '发送回答' })).toHaveCount(0);
+});
+
+test('Claude tail opens at latest, pages only on top, and keeps reading position and folds', async ({ page, ui }) => {
+  await ui.complete('paused');
+  const session = ui.sessions.get('old-session');
+  const turns = Array.from({ length: 53 }, (_, i) => ({ id: String(i), prompt: '问题 ' + i,
+    startedAt: session.createdAt, images: [], status: 'completed', items: [] }));
+  const latest = turns.at(-1);
+  latest.status = 'running';
+  latest.items = [
+    { id: 'native-history-incomplete', type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' },
+    { id: 'file', type: 'file_change', status: 'completed', changes: [{ kind: 'add', path: 'test.ts' }] },
+    { id: 'text', type: 'agent_message', text: '😀'.repeat(1201) },
+  ];
+  turns[51].turnOrigin = 'terminal';
+  Object.assign(session, { agentKind: 'claude-code', turns: turns.slice(-20), hasMore: true,
+    historyNextCursor: 'before:33', extraRunningTurns: [{ ...turns[0], status: 'running' }] });
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor() { window.pushStateFrame = session => this.onmessage({ data: JSON.stringify({ type: 'state', session }) }); }
+      close() {}
+    };
+  });
+  const cursors = [];
+  await page.route('**/api/sessions/old-session/turns?cursor=*', route => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    cursors.push(cursor);
+    if (cursors.length === 1) return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
+    const end = Number(cursor.slice(7)), start = Math.max(0, end - 20);
+    return route.fulfill({ json: { turns: turns.slice(start, end), nextCursor: start ? 'before:' + start : null } });
+  });
+  await page.goto('/sessions/old-session');
+  const area = page.locator('.conversation-scroll');
+  const gap = () => area.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  const top = () => area.evaluate(el => { el.scrollTop = 0; });
+  const ids = () => page.locator('.turn').evaluateAll(nodes => nodes.map(el => el.id.slice(5)));
+  await expect(page.locator('.turn')).toHaveCount(20);
+  await expect.poll(gap).toBeLessThanOrEqual(1);
+  expect(cursors).toEqual([]);
+  await expect(page.getByText('完成状态未知')).toBeVisible();
+  const note = page.getByText('Claude 历史显示说明');
+  await expect(note).toHaveCount(1);
+  await expect(page.locator('.agent-message')).toHaveCount(1);
+  await expect(page.locator('.tool-card')).not.toHaveAttribute('open');
+  await page.locator('.tool-card > summary').click();
+  await buttonByName('展开全文').click();
+  function buttonByName(name) { return page.getByRole('button', { name, exact: true }); }
+  latest.items.shift();
+  latest.status = 'completed';
+  await page.evaluate(value => window.pushStateFrame(value), session);
+  await expect(note).toHaveCount(1);
+  await expect(page.locator('.tool-card')).toHaveAttribute('open', '');
+  await expect(buttonByName('收起')).toBeVisible();
+  await expect.poll(gap).toBeLessThanOrEqual(1);
+  // Pause follow while reading, including while content below the viewport grows.
+  await area.evaluate(el => { el.scrollTop = 350; });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  latest.items.push({ id: 'more', type: 'agent_message', text: '后续内容' });
+  await page.evaluate(value => window.pushStateFrame(value), session);
+  await expect(page.getByText('后续内容', { exact: true })).toBeVisible();
+  await expect.poll(() => area.evaluate(el => el.scrollTop)).toBe(350);
+  await top();
+  const retry = buttonByName('加载失败，重试');
+  await expect(retry).toBeVisible();
+  const offset = () => page.locator('#turn-33').evaluate(el => el.getBoundingClientRect().top - el.closest('.conversation-scroll').getBoundingClientRect().top);
+  const before = await offset();
+  await retry.click();
+  await expect(page.locator('.turn')).toHaveCount(40);
+  await expect.poll(async () => Math.abs(await offset() - before)).toBeLessThanOrEqual(2);
+  expect(cursors).toEqual(['before:33', 'before:33']);
+  await top();
+  await expect.poll(ids).toEqual(turns.map(turn => turn.id));
+  expect(cursors).toEqual(['before:33', 'before:33', 'before:13']);
+  await expect(page.locator('.history-pager')).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.turn')).toHaveCount(20);
+  await expect.poll(gap).toBeLessThanOrEqual(1);
+  await expect(page.locator('.tool-card')).toHaveAttribute('open', '');
+  await expect(buttonByName('收起')).toBeVisible();
 });

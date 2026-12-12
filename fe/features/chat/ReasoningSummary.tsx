@@ -1,3 +1,4 @@
+import { Disclosure } from './Disclosure';
 import type { ThreadItem } from '../../../protocol/agent-protocol';
 import Markdown, { type MarkdownResources } from './Markdown';
 import { Icon } from '../../components/Icon';
@@ -24,15 +25,15 @@ export default function ReasoningSummary({ entries, pending = false, ...resource
     <div className="reasoning-summary-heading">{pending ? <span className="spinner" /> : <span className="tiny-orbit" />}<span>{pending ? '正在思考…' : '思考过程'}</span>{entries.length > 1 && <span className="reasoning-count">{entries.length} 段</span>}{time(latest.timestamp)}</div>
     <p className="reasoning-unavailable-note">{pending ? '模型尚未提供可显示的摘要' : '模型未提供可显示的摘要'}</p>
   </div>;
-  return <details className={className}>
+  return <Disclosure idKey={`reasoning:${entries[0].item.id}`} className={className}>
     <summary>
       {anchors}
       <span className="reasoning-summary-heading">{pending ? <span className="spinner" /> : <span className="tiny-orbit" />}<span>{pending ? '正在思考…' : '思考摘要'}</span>{visible.length > 1 && <span className="reasoning-count">{visible.length} 段</span>}<Icon name="chevron" size={12} />{time(latest.timestamp)}</span>
-      <span className="reasoning-preview">{preview}</span>
+      <span className="reasoning-preview">{preview.slice(0, 240)}</span>
     </summary>
     <div className="reasoning-summary-content">{visible.map((entry, index) => <section key={entry.item.id} className={entry.highlighted ? 'billing-item-selected' : undefined}>
       {visible.length > 1 && <div className="reasoning-entry-heading"><span>第 {index + 1} 段</span>{time(entry.timestamp)}</div>}
       <Markdown text={entry.item.text} {...resources} />
     </section>)}{visible.length < entries.length && <p className="reasoning-unavailable-note">另有 {entries.length - visible.length} 段未提供可显示的摘要</p>}</div>
-  </details>;
+  </Disclosure>;
 }

@@ -1,9 +1,10 @@
+import { useConversationScroll } from './features/chat/useConversationScroll';
 import { ProjectDefects } from './features/projects/ProjectDefects';
 import { projectDefectsPath, type DefectReference } from '../protocol/defect-types';
 import ImagesPage from './features/images/ImagesPage';
 import HarnessPage from './features/harness/HarnessPage';
 import BillingRail from './features/chat/LazyBillingRail';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
 import type { AgentProfile } from '../protocol/agent-profile-types';
 import type { AgentKind, AppConfig, ProjectSummary, Session, SessionSummary, Settings } from '../protocol/types';
 import { useProjects } from './features/projects/useProjects';
@@ -333,9 +334,6 @@ export default function App() {
   }, [openFile]);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const scrollArea = useRef<HTMLDivElement>(null);
-  const olderScrollPosition = useRef<{ height: number; top: number } | null>(null);
-  const followOutput = useRef(true);
   const activeId = useRef(selected); activeId.current = selected;
   const activeProjectId = useRef(selectedProject); activeProjectId.current = selectedProject;
   const refreshSessions = useCallback(async () => {
@@ -649,31 +647,9 @@ export default function App() {
     scopedBootstrap.current = false;
     void refreshProjects().catch(() => {});
   }, [loading, entry.pending, refreshProjects]);
-  useEffect(() => { if (!loading) followOutput.current = true; }, [selected, loading]);
-  useLayoutEffect(() => {
-    const previous = olderScrollPosition.current;
-    const area = scrollArea.current;
-    if (!previous || !area) return;
-    area.scrollTop = area.scrollHeight - previous.height + previous.top;
-    olderScrollPosition.current = null;
-  }, [session]);
-  useEffect(() => { if (followOutput.current && scrollArea.current) scrollArea.current.scrollTop = scrollArea.current.scrollHeight; }, [session]);
-  useEffect(() => {
-    const area = scrollArea.current;
-    if (!area) return;
-    const observer = new ResizeObserver(() => {
-      if (followOutput.current) area.scrollTop = area.scrollHeight;
-    });
-    observer.observe(area);
-    return () => observer.disconnect();
-  }, [page]);
-  async function loadOlderTurns() {
-    followOutput.current = false;
-    if (!await loadOlder(() => {
-      const area = scrollArea.current;
-      if (area) olderScrollPosition.current = { height: area.scrollHeight, top: area.scrollTop };
-    })) olderScrollPosition.current = null;
-  }
+  const canPage = Boolean(session?.historyNextCursor && session.hasMore !== false);
+  const { scrollArea, followOutput, onScroll, loadOlderTurns, failed: olderFailed } =
+    useConversationScroll(`${page}/${selected}`, !!session?.turns.length && session.id === selected, canPage && !loadingOlder, loadOlder);
   useEffect(() => { if (!loading && page === 'chat' && !window.matchMedia('(pointer: coarse)').matches) textarea.current?.focus(); }, [loading, page, selectedProject, selected]);
   useEffect(() => { if (textarea.current) { textarea.current.style.height = 'auto'; textarea.current.style.height = `${Math.min(textarea.current.scrollHeight, 180)}px`; } }, [prompt]);
   function wakeOnActivity(target: ProjectSummary | undefined) {
@@ -769,7 +745,7 @@ export default function App() {
       } else if (target.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(target.id, submittedPrompt, submittedImages, target.agentKind ?? 'codex');
       else await api(`/api/sessions/${target.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt: submittedPrompt, images: submittedImages }) });
       setSessionDraft(target.id, '');
-      if (selectionCurrent(target.id)) { setAttachments([]); followOutput.current = true; }
+      if (selectionCurrent(target.id)) { setAttachments([]); }
       await refreshWorkspace();
     } catch (err) {
       if (!selectionCurrent(target?.id ?? selected)) return;
@@ -792,7 +768,6 @@ export default function App() {
             status: 'failed', items: [], error: reason, startedAt: failedAt, completedAt: failedAt,
           }] };
         });
-        followOutput.current = true;
       }
       setError(reason);
     } finally { setBusy(false); }
@@ -981,10 +956,19 @@ export default function App() {
       {project?.hostExecution === 'connector' && project.hostRuntime?.status !== 'online' && <div className="project-run-note" role="status">Connector {project.hostRuntime?.status === 'revoked' ? '已撤销' : '离线'}，原生历史与执行暂不可用。</div>}
       {localReadOnly && <div className="project-run-note" role="status">本机会话仅供查看历史。请在 Sandbox 项目中创建会话继续工作。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
       {needsProject && <div className="project-run-note">先创建或选择项目，再开始新的会话。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
-      <div className="content-layout">{session && showBilling && <button className="billing-backdrop mobile-only" aria-label="关闭费用估算" onClick={() => setShowBilling(false)} />}{session && showBilling && <BillingRail sessionId={session.id} turns={conversationTurns} selectedBlockId={billingSelection?.blockId} onSelectBlock={(blockId, turnId, itemIds) => { const targetId = blockId.endsWith(':input') ? itemIds?.at(-1) : itemIds?.[0]; setBillingSelection({ blockId, turnId, itemIds: targetId ? [targetId] : [] }); followOutput.current = false; document.getElementById(`turn-${turnId}-item-${targetId}`)?.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); }} />}<section className="conversation">
-        <div className="conversation-scroll" ref={scrollArea} onScroll={() => { const el = scrollArea.current; if (el) followOutput.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100; }}>
-          {session?.historyNextCursor && <div className="history-pager"><button disabled={loadingOlder} onClick={() => void loadOlderTurns()}>{loadingOlder ? '加载中…' : '加载更早消息'}</button></div>}
-          {(loadingHistory || (nativeHistoryManaged && !native.connected && !conversationTurns.length)) && (session?.threadId || nativeHistoryManaged) ? <div className="history-loading" role="status">正在加载历史消息…</div> : !conversationTurns.length ? <div className="welcome"><div className="welcome-eyebrow"><span className="connection-dot" />YOUR WORKSPACE, WITH AN AGENT</div><Mark /><h1>一起，把想法变成代码。</h1><p>{sandbox ? <>CoCell 在独立的 Sandbox 环境中阅读、编写和运行代码。<br />本项目的会话共享文件和已安装工具，可以继续已有工作或克隆仓库。</> : <>让 CoCell 阅读项目、编写代码、执行代码。<br />从一个任务开始，所有进展都在这里。</>}</p><div className="suggestions">{suggestions.map(item => <button key={item.title} onClick={() => { editPrompt(item.text); textarea.current?.focus(); }}><Icon name={item.icon} size={20} /><strong>{item.title}</strong><span>{"description" in item ? item.description : item.text}</span><span className="suggestion-arrow">↗</span></button>)}</div></div> : session && <ConversationHistory session={session} billingSelection={billingSelection} projectReadOnly={projectReadOnly} subagents={subagentHistory.agents} onUserInputAnswered={onUserInputAnswered} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} onOpenFile={openConversationFile} />}
+      <div className="content-layout">{session && showBilling && <button className="billing-backdrop mobile-only" aria-label="关闭费用估算" onClick={() => setShowBilling(false)} />}{session && showBilling && <BillingRail sessionId={session.id} turns={conversationTurns} selectedBlockId={billingSelection?.blockId} onSelectBlock={(blockId, turnId, itemIds) => {
+        const targetId = blockId.endsWith(':input') ? itemIds?.at(-1) : itemIds?.[0];
+        setBillingSelection({ blockId, turnId, itemIds: targetId ? [targetId] : [] });
+        followOutput.current = false;
+        const target = document.getElementById(`turn-${turnId}-item-${targetId}`);
+        const card = target?.querySelector<HTMLDetailsElement>('details.tool-card') ?? target?.closest('details');
+        if (card) card.open = true;
+        target?.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      }} />}<section className="conversation">
+        <div className="conversation-scroll" ref={scrollArea} onScroll={onScroll} style={{ overflowAnchor: 'none' }}>
+          <div className="conversation-content">
+          {canPage && <div className="history-pager"><button disabled={loadingOlder} onClick={() => void loadOlderTurns()}>{loadingOlder ? '加载中…' : olderFailed ? '加载失败，重试' : '加载更早消息'}</button></div>}
+          {(!conversationTurns.length && loadingHistory || (nativeHistoryManaged && !native.connected && !conversationTurns.length)) && (session?.threadId || nativeHistoryManaged) ? <div className="history-loading" role="status">正在加载历史消息…</div> : !conversationTurns.length ? <div className="welcome"><div className="welcome-eyebrow"><span className="connection-dot" />YOUR WORKSPACE, WITH AN AGENT</div><Mark /><h1>一起，把想法变成代码。</h1><p>{sandbox ? <>CoCell 在独立的 Sandbox 环境中阅读、编写和运行代码。<br />本项目的会话共享文件和已安装工具，可以继续已有工作或克隆仓库。</> : <>让 CoCell 阅读项目、编写代码、执行代码。<br />从一个任务开始，所有进展都在这里。</>}</p><div className="suggestions">{suggestions.map(item => <button key={item.title} onClick={() => { editPrompt(item.text); textarea.current?.focus(); }}><Icon name={item.icon} size={20} /><strong>{item.title}</strong><span>{"description" in item ? item.description : item.text}</span><span className="suggestion-arrow">↗</span></button>)}</div></div> : session && <ConversationHistory session={session} billingSelection={billingSelection} projectReadOnly={projectReadOnly} subagents={subagentHistory.agents} onUserInputAnswered={onUserInputAnswered} onNativeAnswer={nativeEnabled && !projectReadOnly ? answerNativeInput : undefined} onOpenFile={openConversationFile} />}
         {nativeEnabled && native.queuedSubmissions.length > 0 && <section className="user-input-card" aria-label="待执行消息">
           <header><strong>待执行消息</strong><span>{native.queuedSubmissions.length}</span></header>
           <ol>{native.queuedSubmissions.map(item => <li key={item.id}>
@@ -992,6 +976,7 @@ export default function App() {
             {item.input.filter(part => part.type === 'localImage' || part.type === 'image').map((part, index) => <span key={index}>附件 {part.path ? basename(part.path) : index + 1}</span>)}
           </li>)}</ol>
         </section>}
+        </div>
         </div>
         <div className="composer-area">{claudeTerminalBlocked && <div className="project-entry-status" role="status">
           <strong>{session?.historyError ? 'Claude 原生历史暂不可用'

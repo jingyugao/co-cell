@@ -20,6 +20,7 @@ test('chat renders TeX formulas while preserving code and ordinary brackets', as
   session.turns = [{ id: 'math-turn', prompt: 'Show formulas', images: [], status: 'completed', startedAt: session.createdAt,
     items: [{ id: 'math-answer', type: 'agent_message', text }] }];
   await page.goto('/sessions/old-session');
+  await page.getByRole("button", { name: "展开全文" }).click();
   const markdown = page.locator('.markdown').filter({ has: page.locator('.katex') });
   await expect(markdown.locator('.katex')).toHaveCount(7);
   await expect(markdown.locator('.katex-display')).toHaveCount(4);

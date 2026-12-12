@@ -311,6 +311,12 @@ export default function App() {
   const bootstrapProject = useRef<ProjectSummary | null>(null);
   const [sidebar, setSidebar] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [importNotice, setImportNotice] = useState('');
+  useEffect(() => {
+    if (!importNotice) return;
+    const timer = window.setTimeout(() => setImportNotice(''), 5000);
+    return () => window.clearTimeout(timer);
+  }, [importNotice]);
   const [nativeImportOpen, setNativeImportOpen] = useState(false);
   const [openFile, setOpenFile] = useState<ProjectFileSelection | null>(null);
   const [sessionMenuOpen, setSessionMenuOpen] = useState<string | null>(null);
@@ -524,6 +530,7 @@ export default function App() {
   const localReadOnly = Boolean(settings && !hostProject && (!managed || !sandbox) && (project || selected));
   function applySelection(target: Selection) {
     if (target.sessionId !== activeId.current || target.projectId !== activeProjectId.current) {
+      setImportNotice('');
       setSession(null); setDraftSettings(null); setClaudeDraftModel(null); setClaudeDraftEffort('default'); setAttachments([]); setOpenFile(null);
     }
     activeId.current = target.sessionId; activeProjectId.current = target.projectId;
@@ -954,6 +961,7 @@ export default function App() {
       <div className="mobile-conversation-settings mobile-only"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="settings" size={16} />对话设置</button><span>{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens` : '上下文将在首次模型响应后显示'}</span></div>
       </div>
       {projectDeleting && <div className="session-archive-notice" role="status">项目正在删除，当前项目已锁定为只读。</div>}
+      {importNotice && <div className="project-run-note" role="status">{importNotice}</div>}
       {archivedSession && <div className="session-archive-notice" role="status">此会话已归档。如需继续工作，请先取消归档。</div>}
       {project?.hostExecution === 'connector' && project.hostRuntime?.status !== 'online' && <div className="project-run-note" role="status">Connector {project.hostRuntime?.status === 'revoked' ? '已撤销' : '离线'}，原生历史与执行暂不可用。</div>}
       {localReadOnly && <div className="project-run-note" role="status">当前会话只读。请在已登记的 Host 工作区{managed && '或 Sandbox 项目'}中创建会话。<button onClick={() => navigate('projects')}>打开项目管理 ↗</button></div>}
@@ -993,7 +1001,14 @@ export default function App() {
     </main>}
     {archiveDetail && <ArchiveViewer archiveKey={archiveDetail.key} versionId={archiveDetail.versionId} archiveMeta={archiveDetail.meta} onClose={() => setArchiveDetail(null)} />}
     {openFile && <WorkspaceFileView file={openFile} onOpenFile={setOpenFile} onClose={() => setOpenFile(null)} />}
-    {nativeImportOpen && project?.hostExecution === 'connector' && <NativeConversationImport key={project.id} project={project} engines={[...(codexAvailable ? ['codex' as const] : []), ...(claudeAvailable ? ['claude-code' as const] : [])]} onClose={() => setNativeImportOpen(false)} onImported={async (imported, complete) => { await refreshWorkspace(); if (complete && activeProjectId.current === project.id) { navigate('chat', { projectId: project.id, sessionId: imported[0].id }); setSession(imported[0]); setNativeImportOpen(false); } }} />}
+    {nativeImportOpen && project?.hostExecution === 'connector' && <NativeConversationImport key={project.id} project={project} engines={[...(codexAvailable ? ['codex' as const] : []), ...(claudeAvailable ? ['claude-code' as const] : [])]} onClose={() => setNativeImportOpen(false)} onImported={async (first, complete, existing) => {
+      await refreshWorkspace();
+      if (!complete || activeProjectId.current !== project.id) return;
+      if (!navigate('chat', { projectId: project.id, sessionId: first.id })) return;
+      if (existing) setImportNotice(`已在项目 ${projectDisplayName(project)} 的会话 ${first.title} 中打开`);
+      else setSession(first);
+      setNativeImportOpen(false);
+    }} />}
     {settingsOpen && settings && !projectDeleting && <SettingsModal agentKind={agentKind} project={project} readOnly={projectReadOnly || archivedSession || Boolean(selected && !session)} settings={settings} session={session} config={config} onClose={() => setSettingsOpen(false)} onSave={saveSettings} onDelete={deleteSession} />}
   </div>;
 }

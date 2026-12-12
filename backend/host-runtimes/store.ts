@@ -226,14 +226,31 @@ export class HostRuntimeStore {
       workspace: { projectId, workspaceId: row.workspace_id as string, path: row.working_directory as string } };
   }
 
+  async boundTitles(projectId: string, kind: Session['agentKind'], nativeIds: string[]) {
+    if (!nativeIds.length) return new Map<string, string>();
+    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT b.native_id,s.title FROM host_conversation_bindings b
+      JOIN sessions s ON s.id=b.session_id AND s.project_id=b.project_id AND s.thread_id=b.native_id AND s.agent_kind=b.agent_kind
+      WHERE b.project_id=? AND b.agent_kind=? AND b.native_id IN (${nativeIds.map(() => '?').join(',')})`,
+    [projectId, kind, ...nativeIds]);
+    return new Map<string, string>(rows.map(row => [row.native_id, row.title]));
+  }
+
   async importedSession(projectId: string, requestId: string, kind: Session['agentKind'], nativeId: string) {
-    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT session_id,agent_kind,native_id FROM host_conversation_bindings
+    // A reused request key must fail even when the requested thread also has a binding.
+    const [requests] = await this.pool.query<RowDataPacket[]>(`SELECT agent_kind,native_id FROM host_conversation_bindings
       WHERE project_id=? AND import_request_id=?`, [projectId, requestId]);
-    if (!rows[0]) return;
-    if (rows[0].agent_kind !== kind || rows[0].native_id !== nativeId)
+    if (requests[0] && (requests[0].agent_kind !== kind || requests[0].native_id !== nativeId))
       throw new ConnectorError(409, 'REQUEST_CONFLICT', '导入请求标识已用于另一条原生会话');
-    const [sessions] = await this.pool.query<RowDataPacket[]>(`SELECT ${SESSION_COLUMNS} FROM sessions WHERE id=? AND project_id=?`, [rows[0].session_id, projectId]);
-    if (!sessions[0]) throw new ConnectorError(409, 'BINDING_REMOVED', '此前导入的网页会话已删除');
+    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT b.session_id,b.project_id,b.workspace_id,p.workspace_id AS current_workspace
+      FROM projects p JOIN host_conversation_bindings b ON b.runtime_id=p.runtime_id
+      WHERE p.id=? AND b.agent_kind=? AND b.native_id=?`, [projectId, kind, nativeId]);
+    const binding = rows[0];
+    if (!binding) return;
+    if (binding.project_id !== projectId || binding.workspace_id !== binding.current_workspace)
+      throw new ConnectorError(409, 'BINDING_CONFLICT', '此原生会话已绑定其他项目，请在原项目中打开');
+    const [sessions] = await this.pool.query<RowDataPacket[]>(`SELECT ${SESSION_COLUMNS} FROM sessions
+      WHERE id=? AND project_id=? AND agent_kind=? AND thread_id=?`, [binding.session_id, projectId, kind, nativeId]);
+    if (!sessions[0]) throw new ConnectorError(409, 'BINDING_REMOVED', '原绑定会话已删除或失效，无法重新导入');
     return sessionFromRow(sessions[0]);
   }
 

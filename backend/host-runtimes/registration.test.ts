@@ -477,7 +477,7 @@ test('concurrent first-page reads share one Connector request with independent c
   assert.equal(frames.length, 2, 'a later read observes fresh history');
 });
 
-test('confirmed batch direct import binds both engines, deduplicates requests and rejects rebinding', async t => {
+test('confirmed batch direct import binds both engines, reopens native bindings and preserves session titles', async t => {
   const f = await fixture();
   t.after(() => f.close());
   const { credential } = await (await f.pair(await f.code())).json();
@@ -498,7 +498,7 @@ test('confirmed batch direct import binds both engines, deduplicates requests an
     const operation = frame.operation;
     actions.push(operation.action);
     const envelope = { type: 'executionResult', generation, id: frame.id };
-    const result = operation.action === 'discover' ? { conversations: [{ nativeId, title: 'Existing', updatedAt: '2026-12-09' }] }
+    const result = operation.action === 'discover' ? { conversations: [{ nativeId, title: '  ' + '标题'.repeat(65), updatedAt: '2026-12-09' }] }
       : operation.action === 'import' ? { nativeId: operation.sourceNativeId, title: 'Existing' }
       : operation.action === 'submit' ? { nativeId, turnId }
       : { nativeId: operation.agentKind === 'claude-code' ? other : nativeId, turns: [], nextCursor: null, status: 'notLoaded' };
@@ -509,8 +509,10 @@ test('confirmed batch direct import binds both engines, deduplicates requests an
   const path = `/api/projects/${workspace.projectId}/native-conversations`;
   const page = await f.request(path + '?agentKind=codex', 'GET', operator);
   assert.equal(page.status, 200);
-  assert.deepEqual((await page.json()).conversations.map((value: { nativeId: string }) => value.nativeId), [nativeId]);
-  const body = { agentKind: 'codex', sourceNativeId: nativeId, requestId: '11c0c25b-f391-4e2b-81fa-047540ac8a23' };
+  const [candidate] = (await page.json()).conversations;
+  assert.equal(candidate.nativeId, nativeId);
+  assert.equal(candidate.title, '标题'.repeat(50));
+  const body = { agentKind: 'codex', sourceNativeId: nativeId, title: candidate.title, requestId: '11c0c25b-f391-4e2b-81fa-047540ac8a23' };
   const claude = { agentKind: 'claude-code', sourceNativeId: other, requestId: '22c0c25b-f391-4e2b-81fa-047540ac8a23' };
   const submit = (conversations: object[], confirmed = true, token = operator) => f.request(path + '/batch', 'POST', token, { conversations, confirmed });
   assert.equal((await submit([body], false)).status, 400);
@@ -519,6 +521,8 @@ test('confirmed batch direct import binds both engines, deduplicates requests an
   assert.equal(first.status, 201);
   const { results } = await first.json();
   assert.deepEqual(results.map((item: { session: { threadId: string } }) => item.session.threadId), [nativeId, other]);
+  assert.equal(results[0].session.title, candidate.title);
+  assert.equal(results[1].session.title, 'Existing');
   const same = await submit([body, claude]);
   assert.equal(same.status, 201);
   assert.deepEqual((await same.json()).results.map((item: { session: { id: string } }) => item.session.id), results.map((item: { session: { id: string } }) => item.session.id));
@@ -528,7 +532,12 @@ test('confirmed batch direct import binds both engines, deduplicates requests an
     { ...body, requestId: '44c0c25b-f391-4e2b-81fa-047540ac8a23' },
     { ...body, sourceNativeId: active, requestId: '33c0c25b-f391-4e2b-81fa-047540ac8a23' },
   ]);
-  assert.deepEqual((await conflicts.json()).results.map((item: { code: string }) => item.code), ['REQUEST_CONFLICT', 'BINDING_CONFLICT', 'SESSION_ACTIVE']);
+  const [conflict, reopened, occupied] = (await conflicts.json()).results;
+  assert.equal(conflict.code, 'REQUEST_CONFLICT');
+  assert.equal(reopened.session.id, results[0].session.id);
+  assert.equal(reopened.existing, true);
+  assert.equal(occupied.code, 'SESSION_ACTIVE');
+  assert.deepEqual(actions, ['discover', 'import', 'import', 'import']);
   assert.deepEqual(f.db.prepare('SELECT native_id,import_mode FROM host_conversation_bindings ORDER BY native_id').all().map(row => ({ ...row })),
     [nativeId, other].map(native_id => ({ native_id, import_mode: 'direct' })));
 
@@ -539,6 +548,20 @@ test('confirmed batch direct import binds both engines, deduplicates requests an
   assert.equal((await executed.json()).turnId, turnId);
   assert.equal((await f.request(`/api/sessions/${results[0].session.id}/stop`, 'POST', operator)).status, 200);
   assert.deepEqual(actions.slice(-2), ['submit', 'stop']);
+
+  const again = { ...body, requestId: randomUUID() };
+  const second = await (await f.workspace(credential, '/repo/two')).json();
+  const cross = await f.request(`/api/projects/${second.projectId}/native-conversations/batch`, 'POST', operator,
+    { confirmed: true, conversations: [again] });
+  assert.equal((await cross.json()).results[0].code, 'BINDING_CONFLICT');
+  f.db.prepare('UPDATE sessions SET title=?, archived_at=? WHERE id=?').run('已改名', '2026-12-10', reopened.session.id);
+  const refreshed = await f.request(path + '?agentKind=codex', 'GET', operator);
+  assert.equal((await refreshed.json()).conversations[0].title, '已改名');
+  const archived = (await (await submit([again])).json()).results[0].session;
+  assert.equal(archived.title, '已改名');
+  assert.ok(archived.archivedAt);
+  f.db.prepare('DELETE FROM sessions WHERE id=?').run(reopened.session.id);
+  assert.equal((await (await submit([again])).json()).results[0].code, 'BINDING_REMOVED');
 
   const newSession = { projectId: workspace.projectId, agentKind: 'codex', clientRequestId: '66c0c25b-f391-4e2b-81fa-047540ac8a23' };
   const created = await f.request('/api/sessions', 'POST', operator, newSession);

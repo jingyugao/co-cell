@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AgentKind, ProjectSummary, Session } from '../../../protocol/types';
-import { MAX_NATIVE_IMPORT_BATCH } from '../../../protocol/runtime-connector';
+import { MAX_NATIVE_IMPORT_BATCH, type NativeConversationImportResult } from '../../../protocol/runtime-connector';
 import { api, errorMessage } from '../../lib/api';
 import { Icon } from '../../components/Icon';
 import './NativeConversationImport.css';
@@ -8,7 +8,6 @@ import './NativeConversationImport.css';
 type Candidate = { nativeId: string; title: string; updatedAt: string };
 type CandidatePage = { conversations: Candidate[]; nextCursor?: string | null };
 type Selection = Candidate & { agentKind: AgentKind };
-type ImportResult = { requestId: string; session?: Session; error?: string };
 const candidateKey = (agentKind: AgentKind, nativeId: string) => `${agentKind}:${nativeId}`;
 const engineLabel = (agentKind: AgentKind) => agentKind === 'codex' ? 'Codex' : 'Claude Code';
 
@@ -16,7 +15,7 @@ export default function NativeConversationImport({ project, engines, onClose, on
   project: ProjectSummary;
   engines: AgentKind[];
   onClose: () => void;
-  onImported: (sessions: Session[], complete: boolean) => Promise<void>;
+  onImported: (first: Session, complete: boolean, existing: boolean) => Promise<void>;
 }) {
   const [agentKind, setAgentKind] = useState<AgentKind>(engines[0] ?? 'codex');
   const [pages, setPages] = useState<Partial<Record<AgentKind, CandidatePage>>>({});
@@ -87,19 +86,19 @@ export default function NativeConversationImport({ project, engines, onClose, on
       return { choice, key, requestId };
     });
     try {
-      const data = await api<{ results: ImportResult[] }>(`${base}/batch`, { method: 'POST', body: JSON.stringify({
+      const data = await api<{ results: NativeConversationImportResult[] }>(`${base}/batch`, { method: 'POST', body: JSON.stringify({
         confirmed: true, conversations: operations.map(({ choice, requestId }) => ({
-          agentKind: choice.agentKind, sourceNativeId: choice.nativeId, requestId,
+          agentKind: choice.agentKind, sourceNativeId: choice.nativeId, requestId, title: choice.title,
         })),
       }) });
       const failures: Record<string, string> = {};
-      const successes: { key: string; session: Session }[] = [];
+      const successes: { key: string; session: Session; existing: boolean }[] = [];
       for (const operation of operations) {
         const key = candidateKey(operation.choice.agentKind, operation.choice.nativeId);
         const matches = data.results.filter(result => result.requestId === operation.requestId);
         const result = matches.length === 1 ? matches[0] : undefined;
         if (result?.session && !result.error) {
-          successes.push({ key, session: result.session });
+          successes.push({ key, session: result.session, existing: Boolean(result.existing) });
           localStorage.removeItem(operation.key);
         } else failures[key] = result?.error || '导入结果未知，请再次确认';
       }
@@ -113,7 +112,7 @@ export default function NativeConversationImport({ project, engines, onClose, on
       }
       setRowErrors(failures);
       if (Object.keys(failures).length) setError(`有 ${Object.keys(failures).length} 条对话未能确认导入结果，请检查后重试。`);
-      if (successes.length) await onImported(successes.map(success => success.session), !Object.keys(failures).length);
+      if (successes.length) await onImported(successes[0].session, !Object.keys(failures).length, successes[0].existing);
     } catch (error) { setError(errorMessage(error)); }
     finally { setBusy(false); }
   }

@@ -75,13 +75,16 @@ const claudeConfig = z.strictObject({
   }),
 });
 const claudePermissionMode = z.enum(['default', 'acceptEdits', 'plan', 'bypassPermissions']).optional();
-export const nativeConversationImport = z.strictObject({ agentKind: hostAgentKind, sourceNativeId: z.uuid(), requestId: z.uuid() });
+export const nativeConversationImport = z.strictObject({
+  agentKind: hostAgentKind, sourceNativeId: z.uuid(), requestId: z.uuid(), title: z.string().max(100).optional(),
+});
 export const MAX_NATIVE_IMPORT_BATCH = 12;
 export const nativeConversationImportBatch = z.strictObject({ confirmed: z.literal(true), conversations: z.array(nativeConversationImport)
   .min(1).max(MAX_NATIVE_IMPORT_BATCH).refine(items => new Set(items.map(item => item.requestId)).size === items.length, '导入请求标识重复') });
 export type NativeConversationImportResult = {
   requestId: string;
   session?: import('./types.js').Session;
+  existing?: boolean;
   error?: string;
   code?: string;
 };

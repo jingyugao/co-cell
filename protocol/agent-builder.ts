@@ -46,6 +46,15 @@ export type AgentModuleAssembly = {
   configs: { path: string; digest: string; sources: string[] }[];
 };
 
+/** Publisher-local, immutable Release to Agent Image mapping. Digests cover raw manifest bytes. */
+export interface AgentImageRef {
+  registry: string;
+  repository: string;
+  revision: string;
+  digest: string;
+  engineDigest: string;
+}
+
 /** Exact JSON bytes from GET /api/agents/:id/release hash to the published digest. */
 export type AgentReleaseManifest = Pick<AgentDraftInput, 'name' | 'description' | 'agentfile' | 'models' | 'multiAgent'> & {
   format: 1;

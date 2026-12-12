@@ -68,8 +68,12 @@ export class SandboxRuntimeConfig {
         }
         if (box.phase !== 'staged') throw new Error('Sandbox is unavailable for Agent installation');
         const handle = context.sandbox ?? await this.options.provider.connectForSetup(id);
-        const result = await handle.commands.run('node --version', { user: 'agent', timeoutMs: 5000, signal });
-        if (result.exitCode !== 0) throw new Error('Sandbox 镜像必须提供可在 PATH 上运行的 Node.js');
+        // Read only this Box's immutable selector. Never fall back to PATH or current.
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) throw new Error('Invalid Box ID');
+        const check = `root=/var/lib/cellbox/shared/harness; rev=$(cat "$root/boxes/${id}") || exit 1; `
+          + 'case "$rev" in *[!0-9a-f]*) exit 1;; esac; [ "${#rev}" = 64 ] && "$root/versions/$rev/bin/node" --version';
+        const result = await handle.commands.run(check, { user: 'agent', timeoutMs: 5000, signal });
+        if (result.exitCode !== 0) throw new Error('所选引擎层未提供可执行的 Node.js');
         await this.options.agentRuntime.install(handle, projectId, signal);
         signal.throwIfAborted();
         if (context.action === 'create')

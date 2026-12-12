@@ -241,7 +241,12 @@ test('staged creation requires an Agent install and rejoins an activation with a
     create: async (_template: string, options: Parameters<Provider['create']>[1]) => {
       assert.equal(options.metadata?.cellboxStaged, 'true');
       boxId = options.sandboxId!;
-      return { sandboxId: boxId, commands: { run: async () => ({ exitCode: 0 }) } } as unknown as Handle;
+      return { sandboxId: boxId, commands: { run: async (command: string) => {
+        assert(command.includes('cat "$root/boxes/' + boxId + '"'));
+        assert(command.endsWith('"$root/versions/$rev/bin/node" --version'));
+        assert(!command.includes('current'));
+        return { exitCode: 0 };
+      } } } as unknown as Handle;
     },
     getInfo: async () => ({ sandboxId: boxId, state: phase === 'staged' ? 'unknown' : 'running', metadata: { phase } }),
     client: { getBox: async () => ({ phase, capabilities: {} }) },

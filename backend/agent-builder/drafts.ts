@@ -116,7 +116,7 @@ const productFiles = [
 
 export const builtinPaths = [
   ...productFiles.map(path => 'deploy/box-wrap/' + path),
-  'deploy/scripts/cellbox/harness_release.py', 'deploy/scripts/cellbox/agent_build_worker.py',
+  'deploy/scripts/cellbox/harness_release.py', 'deploy/scripts/cellbox/agent_image.py', 'deploy/scripts/cellbox/agent_build_worker.py',
   'deploy/scripts/cellbox/agent_build_worker_install.py', 'deploy/scripts/cellbox/claude_plugins.py',
   'deploy/scripts/cellbox/agent_docker_build.py', 'deploy/box-wrap/AgentBuilder.Dockerfile', 'deploy/box-wrap/agent-build-cli.mjs',
   'deploy/scripts/cellbox/agent_modules.py', 'deploy/scripts/cellbox/agent_module_pack.py',

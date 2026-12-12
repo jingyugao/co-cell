@@ -2,7 +2,8 @@
   "codexLinuxX64": {
     "file": "codex-linux-x64.tgz",
     "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-x64.tgz",
-    "integrity": "sha512-l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=="
+    "integrity": "sha512-l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg==",
+    "version": "0.177.3"
   },
   "hindsightHooks": {
     "file": "hindsight-coding-agents.tgz",
@@ -12,11 +13,14 @@
   "connectorWs": {
     "file": "ws-8.22.0.tgz",
     "url": "https://registry.npmjs.org/ws/-/ws-8.22.0.tgz",
-    "integrity": "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="
+    "integrity": "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg==",
+    "version": "8.22.0"
   },
   "claudeAcp": {
     "file": "claude-agent-acp-linux-x64.tar.gz",
     "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.0/claude-agent-acp-linux-x64.tar.gz",
-    "sha256": "fb4b81b5aa630a917b6b0ad602dccf21a71ea88e3f59d7737da0acf7e11578ca"
+    "sha256": "fb4b81b5aa630a917b6b0ad602dccf21a71ea88e3f59d7737da0acf7e11578ca",
+    "version": "0.109.0",
+    "cliVersion": "2.1.328"
   }
 }

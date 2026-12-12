@@ -898,7 +898,9 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     // prevents execution but does not change its paused runtime state.
     const status = info.state === 'running' ? 'ready' : info.state === 'paused' || phase === 'suspended' ? 'paused'
       : ['creating', 'resuming', 'restoring', 'checkpointing', 'suspending', 'staged'].includes(phase ?? '') ? 'starting' : 'unavailable';
-    return { ...sandbox, status, phase, generation: info.metadata?.generation ? Number(info.metadata.generation) : undefined,
+    return { ...sandbox, status, phase,
+      ...(info.capabilities?.suspend !== undefined ? { checkpointSupported: info.capabilities.suspend === 'same-node-checkpoint' } : {}),
+      generation: info.metadata?.generation ? Number(info.metadata.generation) : undefined,
       ...(info.metadata?.ownerKey ? { ownerKey: info.metadata.ownerKey } : {}),
       ...(info.mounts ? { mounts: structuredClone(info.mounts) } : {}),
       ...(info.homeVolumeId ? { homeVolumeId: info.homeVolumeId } : {}),
@@ -913,11 +915,18 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     throw new HttpError(422, '当前 Cellbox 不支持同 ID 重建；请明确选择从备份创建新环境。');
   }
 
-  async resume(target: WorkspaceTarget, signal?: AbortSignal, onProgress?: (event: SandboxResumeProgress) => void): Promise<void> {
+  private async refreshBoundTarget(target: WorkspaceTarget) {
+    const expectedBoxId = target.sandbox?.id;
     await this.sandboxes.refresh(target);
+    if (target.sandbox?.id !== expectedBoxId) throw new HttpError(409, '项目 Sandbox 引用已变化');
     if (!target.sandbox) throw new HttpError(409, '项目 Sandbox 不存在');
+    return target.sandbox;
+  }
+
+  async resume(target: WorkspaceTarget, signal?: AbortSignal, onProgress?: (event: SandboxResumeProgress) => void): Promise<void> {
+    const boundSandbox = await this.refreshBoundTarget(target);
     if (!this.options.provider.resume) throw new HttpError(503, 'Sandbox 不支持恢复运行');
-    const sandboxId = target.sandbox.id;
+    const sandboxId = boundSandbox.id;
     const connector = this.options.connector;
     const binding = await connector?.binding(sandboxId);
     const resume = () => traced('sandbox.resume', { 'sandbox.id': sandboxId },
@@ -928,9 +937,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
 
   async checkpoint(target: WorkspaceTarget): Promise<void> {
-    await this.sandboxes.refresh(target);
-    if (!target.sandbox) throw new HttpError(409, '项目 Sandbox 不存在');
-    const sandboxId = target.sandbox.id;
+    const boundSandbox = await this.refreshBoundTarget(target);
+    const sandboxId = boundSandbox.id;
     await this.sandboxes.lifecycle.run({ action: 'checkpoint',
       resourceKey: target.projectId ? `project:${target.projectId}` : `session:${target.id}`, sandboxId }, async () => {
       await this.reader.closeIdle(sandboxId);
@@ -940,10 +948,9 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
 
   async release(target: WorkspaceTarget, expected?: SandboxReleaseObservation): Promise<SandboxState> {
-    await this.sandboxes.refresh(target);
-    if (!target.sandbox) throw new HttpError(409, '项目 Sandbox 不存在');
+    const boundSandbox = await this.refreshBoundTarget(target);
     if (!this.options.provider.release) throw new HttpError(503, 'Sandbox 不支持保留磁盘的释放操作');
-    const sandboxId = target.sandbox.id;
+    const sandboxId = boundSandbox.id;
     if (expected && (expected.id !== sandboxId || !this.options.provider.ensureDeleted))
       throw new HttpError(409, '无法按已确认的 Sandbox 实例释放环境');
     const bound = await this.options.connector?.binding(sandboxId);
@@ -961,8 +968,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
         return undefined;
       });
     });
-    return info ? this.sandboxObservation(target.sandbox, info)
-      : { ...target.sandbox, status: 'unavailable', phase: 'deleted', operationId: undefined };
+    return info ? this.sandboxObservation(boundSandbox, info)
+      : { ...boundSandbox, status: 'unavailable', phase: 'deleted', operationId: undefined };
   }
 
 
@@ -986,6 +993,8 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   private async verifySandboxOnce(sandbox: SandboxState, timeoutMs: number) {
     const signal = AbortSignal.timeout(timeoutMs);
     const info = await abortable(this.options.provider.getInfo(sandbox.id), signal);
+    if (info.sandboxId !== sandbox.id || sandbox.ownerKey && info.metadata?.ownerKey !== sandbox.ownerKey)
+      throw new HttpError(409, '候选 Sandbox 的身份或所有者不匹配');
     if (info.state !== 'running') throw new HttpError(502, 'Sandbox 尚未就绪');
     if (!this.options.appServer) throw new HttpError(503, 'Sandbox App Server 未配置');
     if (await this.options.connector?.binding(sandbox.id)) await this.waitForConnectorEngines(sandbox.id, signal, timeoutMs);

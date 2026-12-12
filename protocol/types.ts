@@ -125,7 +125,12 @@ export interface Turn {
 export type ProjectStatus = 'active' | 'completed' | 'archived' | 'deleting';
 export interface HarnessUpgradeRequest { revision?: string }
 
+export interface BoxRef { provider: 'cellbox'; boxId: string }
+
 export interface ProjectSandboxOperation {
+  /** Optional Idempotency-Key on project Sandbox lifecycle POSTs. */
+  requestId?: string;
+  expectedBoxRef?: BoxRef | null;
   harnessRevision?: string;
   /** Local request identifier for observation; never used for remote replay. */
   id?: string;
@@ -227,6 +232,8 @@ export interface Project {
 	remoteArchives?: import('./remote-archive-types.js').RemoteArchiveRef[];
   latestBackup?: LatestBackupSummary;
   sandboxOperation?: ProjectSandboxOperation;
+  /** Internal keyed receipts, excluded from project summaries. */
+  sandboxRequests?: ProjectSandboxOperation[];
   /** Result of an explicit workspace backup, independent of checkpoint outcome. */
   sandboxBackup?: ProjectSandboxBackup;
   /** Uncommitted replacement containers and retired containers awaiting cleanup. */

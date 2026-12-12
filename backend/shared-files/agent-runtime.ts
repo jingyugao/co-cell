@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import type { SandboxHandle } from '@co-cell/sandbox';
 import type { AgentInstallationSummary, Project } from '../../protocol/types.js';
+import type { AgentImageRef } from '../../protocol/agent-builder.js';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
 import { agentCodexProvider, agentModelAsset, agentModelFile, harnessBaseUrl, harnessKinds, sameClaudeConnection,
   type AgentHarnessCredentials, type AgentModelManifest, type StoredAgentHarnesses } from './agent-harnesses.js';
@@ -35,6 +36,7 @@ interface BoxAgent {
   modelsDigest?: string;
   refreshedCodexCwd?: string;
   harnessRevision?: string;
+  image?: AgentImageRef;
   reserved?: true;
 }
 
@@ -130,7 +132,12 @@ export class AgentRuntime {
     const selection = await this.selection(boxId);
     if (requested && selection?.harnessRevision && requested !== selection.harnessRevision)
       throw new HttpError(409, '此 Box 的 Agent Release 已固定 Harness，请重建以切换版本');
-    return { revision: selection?.harnessRevision ?? requested, modelRuntime: Boolean(selection?.installed || selection?.modelRuntime) };
+    return { revision: selection?.harnessRevision ?? requested, modelRuntime: Boolean(selection?.installed || selection?.modelRuntime),
+      verify: async (revision: string) => {
+        const fixed = selection?.harnessRevision;
+        const image = await this.profiles.verifyImage(revision, fixed ? selection.revision : undefined, fixed ? selection.image : undefined);
+        if (selection && !fixed) await this.saveSelection(this.pin(boxId), { ...selection, image });
+      } };
   }
 
   async selectForBox(sharedRoot: string, boxId: string, projectId: string, templatePin?: string) {
@@ -141,13 +148,14 @@ export class AgentRuntime {
       const required = previous?.harnessRevision ?? profile?.release?.harnessRevision;
       if (required && templatePin && templatePin !== required)
         throw new HttpError(409, '镜像模板固定了其他 Harness，请选择兼容的模板');
-      // Freeze the profile and Harness together before a concurrent project edit or activation.
-      if (profile) await this.saveSelection(this.pin(boxId), { projectId, agentId: profile.id, revision: profile.revision,
-        reserved: true, ...(required ? { harnessRevision: required } : {}) });
-      const revision = await selectHarness(sharedRoot, boxId, required ?? templatePin, true);
-      if ((required && required !== revision) || (templatePin && templatePin !== revision))
-        throw new HttpError(409, '已有 Box 的 Harness 与 Agent Release 不匹配');
-      return revision;
+      return selectHarness(sharedRoot, boxId, required ?? templatePin, true, async revision => {
+        if ((required && required !== revision) || (templatePin && templatePin !== revision))
+          throw new HttpError(409, '已有 Box 的 Harness 与 Agent Release 不匹配');
+        const image = await this.profiles.verifyImage(revision, required ? previous?.revision ?? profile?.revision : undefined, previous?.image);
+        // Reserve the verified pair before publishing the selector or activating the Box.
+        if (profile) await this.saveSelection(this.pin(boxId), { projectId, agentId: profile.id, revision: profile.revision,
+          reserved: true, ...(required ? { harnessRevision: required } : {}), ...(image ? { image } : {}) });
+      });
     });
   }
 
@@ -262,6 +270,7 @@ export class AgentRuntime {
       }
       signal.throwIfAborted();
       await this.saveSelection(this.pin(id), { projectId, agentId, revision, installed: true, harnessRevision: previous?.harnessRevision,
+        ...(previous?.image ? { image: previous.image } : {}),
         ...(models ? { modelsDigest: digest(models.bytes) } : {}) });
       return revision;
     });

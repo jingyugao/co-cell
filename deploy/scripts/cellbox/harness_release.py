@@ -16,6 +16,7 @@ import tempfile
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
+import agent_image
 from claude_plugins import open_directory, package_plugins, plugin_tree
 
 PRODUCT = Path(__file__).resolve().parents[2] / "box-wrap"
@@ -52,7 +53,7 @@ def prepare(artifacts):
             staged.replace(target)
 
 
-def copy_members(archive, destination, prefix="", only=None):
+def copy_members(archive, destination, prefix="", only=None, *, allowed=None):
     total = count = 0
     for entry in archive:
         if not entry.name.startswith(prefix):
@@ -63,6 +64,8 @@ def copy_members(archive, destination, prefix="", only=None):
         parts = PurePosixPath(name)
         if parts.is_absolute() or ".." in parts.parts or not parts.parts:
             raise ValueError("Invalid path in release archive")
+        if allowed and not allowed(parts.as_posix()):
+            raise ValueError("Unexpected path in layer")
         target = destination / parts
         count += 1
         if count > 4096:
@@ -85,7 +88,7 @@ def script(path, contents):
     path.chmod(0o755)
 
 
-def pack_tree(root, output):
+def pack_tree(root, output, *, include=None):
     """Create the same normalized archive used by the Harness packer."""
     with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as out:
         staged = Path(out.name)
@@ -93,6 +96,8 @@ def pack_tree(root, output):
         with staged.open("wb") as stream, gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0, compresslevel=1) as gz, tarfile.open(fileobj=gz, mode="w|") as archive:
             total = 0
             entries = sorted(path for path in root.rglob("*") if path.is_file() or path.is_relative_to(root / "plugins"))
+            if include:
+                entries = [path for path in entries if include(path.relative_to(root).as_posix())]
             if len(entries) > 4096:
                 raise ValueError("Too many release archive entries")
             for path in entries:
@@ -213,6 +218,8 @@ def pack(artifacts, node, output, assets=None):
                 raise ValueError(f"Incorrect vendor artifact digest for {key}")
             with tarfile.open(source, "r|gz") as archive:
                 copy_members(archive, root / folder, prefix, only)
+        (root / "codex/bin/codex").rename(root / "codex/bin/codex-original")
+        script(root / "codex/bin/codex", 'exec "${0%/*}/codex-original" "$@"')
         product_assets(root, assets)
         package_plugins(root, assets or PRODUCT, PRODUCT)
         for executable, kind in (("codex", "codex"), ("claude", "claude-code")):
@@ -226,7 +233,12 @@ def pack(artifacts, node, output, assets=None):
         # Older consumers invoking launch reach the same command.
         script(root / "launch", 'exec "${0%/*}/bin/co-cell" serve')
         # Stable content IDs also make publishing an unchanged release idempotent.
-        pack_tree(root, output)
+        node_version = subprocess.check_output([node, "-p", "process.versions.node"], text=True, timeout=10).strip()
+        ref = agent_image.publish(root, output.parent / "layers", None, pack_tree, initial=(pins, node_version))
+        # Build the legacy carrier from the independently addressed layers.
+        mounted = root / ".mounted"
+        agent_image.materialize(output.parent / "layers", ref, mounted, copy_members)
+        pack_tree(mounted, output)
     print(file_hash(output).hexdigest())
 
 
@@ -332,6 +344,15 @@ def publish(source, digest, shared, select_current=True, *, commit=None):
                     return False
             return True
         if commit is None:
+            if (candidate / agent_image.ENGINE_FILE).exists():
+                # The compatibility transport remains addressed by its original tar hash.
+                verified = temp / "verified"
+                pack_tree(candidate, verified)
+                if file_hash(verified).hexdigest() != digest:
+                    raise ValueError("Mounted release digest mismatch")
+                ref = agent_image.publish(candidate, root / "layers", None, pack_tree)
+                receipt = agent_image.encode(ref)
+                agent_image.put(root / "layers/mounts" / digest, receipt, agent_image.digest(receipt))
             install()
         elif not commit(candidate, install):
             # A concurrent publisher won the rename. Verify the actual immutable winner before acknowledging.

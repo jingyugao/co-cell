@@ -38,6 +38,7 @@ export interface SandboxState {
   /** Request-local observations from Cellbox; never used as a resource lock. */
   phase?: string;
   generation?: number;
+  checkpointSupported?: boolean;
   operationId?: string;
   observedAt?: string;
   lastActiveAt?: string;

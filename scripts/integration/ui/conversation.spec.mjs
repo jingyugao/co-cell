@@ -304,6 +304,7 @@ for (const agentKind of ['codex', 'claude-code']) {
   test(`imported WSL ${agentKind} displays its runtime default and saves only the session model`, async ({ page, ui }) => {
     const project = ui.projects.get('paused');
     Object.assign(project, { executionMode: 'local', sandbox: undefined, hostExecution: 'connector',
+      runtimeType: 'wsl', runtimeId: 'host-1', workspaceId: 'workspace-1',
       hostRuntime: { status: 'online', engines: ['codex', 'claude-code'] } });
     const session = ui.sessions.get('old-session');
     const defaults = { model: 'WSL 默认', modelEntryId: 'host-connector' };

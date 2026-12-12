@@ -14,6 +14,7 @@ import type { AgentKind } from '../../protocol/types.js';
 import { normalizePermissionMode } from '../../protocol/permission-modes.js';
 import { mapAppServerTurn, type SandboxRuntime, type ServiceProxyAccess } from '../execution/container-runtime.js';
 import { SandboxLifecycleService } from '../projects/sandbox-lifecycle.js';
+import { boxRef, requestReceipt } from '../projects/box-protocol.js';
 import { ProjectSandboxOperations } from '../projects/sandbox-operations.js';
 import { canAutoResumeProject, isCellboxProject, projectRuntimeType } from '../../util/project-sandbox.js';
 import type { ProjectArchiveRequest } from '../../protocol/project-lifecycle.js';
@@ -2042,7 +2043,7 @@ export class SessionManager {
   }
 
   private projectSummary(project: Project): ProjectSummary {
-    const { coordinator, ...publicProject } = project;
+    const { coordinator, sandboxRequests: _receipts, ...publicProject } = project;
     const runtimeType = projectRuntimeType(project);
     const status = project.status ?? (project.archivedAt ? 'archived' : 'active');
     const workspaceBound = !project.removedAt && status !== 'deleting';
@@ -2116,13 +2117,13 @@ export class SessionManager {
     return this.readProject(id);
   }
 
-  async createProjectSandbox(id: string): Promise<ProjectSummary> {
+  async createProjectSandbox(id: string, key?: string): Promise<ProjectSummary> {
     await this.projects.refreshOne(id);
     const project = this.projects.get(id);
     if (isCellboxProject(project)) this.assertSandboxConfigured();
-    if (project.sandbox && !project.sandbox.creation) throw new HttpError(409, '项目已有 Sandbox，请查看当前资源状态。');
-    await this.submitProjectSandboxOperation(id, 'create');
-    return this.readProject(id);
+    if (key === undefined && project.sandbox && !project.sandbox.creation) throw new HttpError(409, '项目已有 Sandbox，请查看当前资源状态。');
+    const result = await this.submitProjectSandboxOperation(id, 'create', { key });
+    return { ...await this.readProject(id), ...result };
   }
 
   async restoreProjectSandbox(id: string, imageVersionId?: string): Promise<ProjectSummary> {
@@ -2141,14 +2142,16 @@ export class SessionManager {
     return this.readProject(id);
   }
 
-  async resumeProjectSandbox(id: string, signal?: AbortSignal, onProgress?: ProjectResumeObserver): Promise<ProjectSummary> {
+  async resumeProjectSandbox(id: string, signal?: AbortSignal, onProgress?: ProjectResumeObserver, key?: string): Promise<ProjectSummary> {
     signal?.throwIfAborted();
-    await this.submitProjectSandboxOperation(id, 'resume', { onResumeProgress: onProgress });
+    const result = await this.submitProjectSandboxOperation(id, 'resume', { key, onResumeProgress: onProgress });
     signal?.throwIfAborted();
+    if (result.sandboxOperation && result.sandboxOperation.status !== 'succeeded')
+      return { ...await this.readProject(id), ...result };
     onProgress?.({ stage: 'syncing' });
     const project = await this.readProject(id);
     onProgress?.({ stage: 'completed' });
-    return project;
+    return { ...project, ...result };
   }
 
   async ensureProjectAwake(id: string, signal?: AbortSignal): Promise<ProjectSummary> {
@@ -2198,9 +2201,9 @@ export class SessionManager {
     return ready(await read(boxId));
   }
 
-  async releaseProjectSandbox(id: string): Promise<ProjectSummary> {
-    await this.submitProjectSandboxOperation(id, 'release');
-    return this.readProject(id);
+  async releaseProjectSandbox(id: string, key?: string): Promise<ProjectSummary> {
+    const result = await this.submitProjectSandboxOperation(id, 'release', { key });
+    return { ...await this.readProject(id), ...result };
   }
 
   /** Opening a project is a read; restoring it is an explicit user operation. */
@@ -2208,15 +2211,17 @@ export class SessionManager {
     return this.readProject(id, {}, signal);
   }
 
-  async checkpointProjectSandbox(id: string): Promise<ProjectSummary> {
-    await this.submitProjectSandboxOperation(id, 'checkpoint');
-    return this.readProject(id);
+  async checkpointProjectSandbox(id: string, key?: string): Promise<ProjectSummary> {
+    const result = await this.submitProjectSandboxOperation(id, 'checkpoint', { key });
+    return { ...await this.readProject(id), ...result };
   }
 
-  private async submitProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'], options: { imageVersionId?: string; onResumeProgress?: ProjectResumeObserver } = {}) {
-    await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
+  private async submitProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'], options: { key?: string; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver } = {}) {
+    const result = await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
       this.runProjectSandboxOperation(id, kind, options));
-    if (kind === 'create' || kind === 'restore' || kind === 'resume') await this.ensureCoordinatorAfterLifecycle(id);
+    if ((!result || !result.replay && result.receipt.status === 'succeeded')
+        && (kind === 'create' || kind === 'restore' || kind === 'resume')) await this.ensureCoordinatorAfterLifecycle(id);
+    return result ? { sandboxOperation: result.receipt } : {};
   }
 
   private async ensureCoordinatorAfterLifecycle(id: string) {
@@ -2281,8 +2286,9 @@ export class SessionManager {
   }
 
   private async runProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'],
-    options: { harnessRevision?: string; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver; archivedProject?: true } = {},
+    options: { key?: string; harnessRevision?: string; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver; archivedProject?: true } = {},
     eligible?: (project: Project) => boolean) {
+    let result: { replay: boolean; receipt: NonNullable<Project['sandboxOperation']> } | undefined;
     if (this.closing) throw new HttpError(503, '服务正在关闭');
     await this.withProjectOperation(id, async () => {
       await this.projects.refreshOne(id);
@@ -2294,8 +2300,14 @@ export class SessionManager {
       if (!this.sandboxOperations) throw new SandboxNotConfiguredError();
       if (eligible && !eligible(project)) return;
       options.onResumeProgress?.({ stage: 'preparing' });
-      await this.sandboxOperations.run(id, kind, options);
+      if (kind === 'create' || kind === 'checkpoint' || kind === 'resume' || kind === 'release') {
+        const prior = options.key === undefined ? undefined : requestReceipt(project, options.key);
+        const expected = prior ? prior.expectedBoxRef ?? null : boxRef(project.sandbox);
+        const receipt = await this.sandboxOperations.boxes.submit(id, options.key, kind, expected, options.onResumeProgress);
+        if (options.key !== undefined) result = { replay: Boolean(prior), receipt };
+      } else await this.sandboxOperations.run(id, kind, options);
     });
+    return result;
   }
 
   private async projectHistoryIndex(projectId: string) {

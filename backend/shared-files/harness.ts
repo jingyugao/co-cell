@@ -30,11 +30,13 @@ export async function requireHarnessRelease(shared: string, requested?: string, 
 }
 
 /** CoCell writes the per-Box selection; the Guest reads it from the read-only mount. */
-export async function selectHarness(shared: string, boxId: string, requested?: string, initial = false) {
+export async function selectHarness(shared: string, boxId: string, requested?: string, initial = false,
+  verify?: (revision: string) => Promise<void>) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(boxId)) throw new Error('Invalid Box ID');
   const root = join(shared, 'harness'), directory = join(root, 'boxes'), pin = join(directory, boxId);
   const existing = initial ? await readRevision(pin) : undefined;
   const revision = await requireHarnessRelease(shared, existing ?? requested);
+  await verify?.(revision);
   if (existing) return revision;
   await mkdir(directory, { recursive: true, mode: 0o755 });
   const temp = join(directory, '.' + randomUUID());
@@ -46,7 +48,9 @@ export async function selectHarness(shared: string, boxId: string, requested?: s
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         const pinned = await readRevision(pin);
         if (!pinned) throw new Error('Concurrent Harness selection disappeared');
-        return requireHarnessRelease(shared, pinned);
+        const winner = await requireHarnessRelease(shared, pinned);
+        if (winner !== revision) await verify?.(winner);
+        return winner;
       }
     } else await rename(temp, pin);
   } finally { await rm(temp, { force: true }); }

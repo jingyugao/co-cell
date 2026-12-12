@@ -28,11 +28,15 @@ class ClaudePluginReleaseTest(unittest.TestCase):
                         "spec": {"agents": {"claudeCode": {"plugins": [declaration]}}}}
             (assets / "agent.yaml").write_text(json.dumps(manifest))
             node = root / "node"
-            node.write_text("#!/bin/sh\necho linux-x64\n")
+            node.write_text("#!/bin/sh\ncase $2 in process.versions.node) echo 22.18.0;; *) echo linux-x64;; esac\n")
             node.chmod(0o755)
             pins = json.loads((release.PRODUCT / "runtime-packages.json").read_text())
             for name in release.HARNESS_ARTIFACTS:
                 with tarfile.open(root / pins[name]["file"], "w:gz") as vendor:
+                    entry = {"claudeAcp": "claude-agent-acp", "codexLinuxX64": "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+                             "connectorWs": "package/index.js"}.get(name)
+                    if entry:
+                        vendor.add(node, entry)
                     if name == "claudeAcp":
                         version = b'#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.328 (Claude Code)"\n'
                         binary = tarfile.TarInfo("claude")

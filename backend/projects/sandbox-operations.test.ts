@@ -571,3 +571,72 @@ test('late archive cleanup keeps a newer request result and newly discovered res
     assert.ok(current.pendingSandboxCleanup?.some(value => value.id === 'box-old'));
   } finally { release.resolve(); await f.close(); }
 });
+
+test('Box protocol reads never wake a Box and disabled adapters keep historical bindings read-only', async () => {
+  const { ProjectBoxes } = await import('./box-protocol.js');
+  const f = await fixture({}, { async querySandbox(value) {
+    return { ...value, status: 'paused', generation: 7, checkpointSupported: false };
+  } });
+  const id = 'project-one', ref = { provider: 'cellbox', boxId: 'box-old' } as const;
+  try {
+    const offline = new ProjectBoxes(f.projects);
+    assert.deepEqual(offline.getBinding(id), { projectId: id, boxRef: ref });
+    assert.equal((await offline.getCapabilities(id)).state, 'unknown');
+    await assert.rejects(offline.submit(id, 'disabled', 'resume', ref), { code: 'SANDBOX_NOT_CONFIGURED' });
+    await assert.rejects(offline.setBinding(id, ref, null, box()), { code: 'SANDBOX_NOT_CONFIGURED' });
+    const observed = await f.operations.boxes.getCapabilities(id);
+    assert.equal(observed.generation, 7);
+    assert.equal(observed.state, 'paused');
+    assert.equal(observed.checkpoint, 'unsupported');
+    await assert.rejects(f.operations.boxes.submit(id, 'pause', 'checkpoint', ref), { status: 503 });
+    assert.equal(f.projects.get(id).sandboxOperation, undefined);
+    assert.deepEqual(f.calls, []);
+  } finally { await f.close(); }
+});
+
+test('Box requests survive lost replies, subsequent release and relational record round trips', async () => {
+  const { projectValues, projectFromRow, PROJECT_COLUMNS } = await import('../infra/storage/relational-records.js');
+  let resumes = 0, releases = 0;
+  const f = await fixture({}, {
+    async resume() { resumes++; throw new CellboxError('UNKNOWN_OUTCOME', 'response lost'); },
+    async release() { releases++; return { ...box('unavailable'), operationId: 'remote-release', mounts: volumeArchive.mounts }; },
+  });
+  const boxes = f.operations.boxes, id = 'project-one', ref = boxes.getBinding(id)!.boxRef;
+  try {
+    const first = await boxes.submit(id, 'wake', 'resume', ref);
+    assert.equal(first.status, 'unknown');
+    assert.deepEqual(await boxes.submit(id, 'wake', 'resume', ref), first);
+    await assert.rejects(boxes.submit(id, 'wake', 'release', ref), { status: 409 });
+    await assert.rejects(boxes.submit(id, 'wake', 'resume', { ...ref, boxId: 'other' }), { status: 409 });
+    const released = await boxes.submit(id, 'free', 'release', ref);
+    assert.equal(released.remoteOperationId, 'remote-release');
+    assert.notEqual(released.id, released.remoteOperationId);
+    assert.equal(boxes.getBinding(id), null);
+    assert.deepEqual(f.projects.get(id).sandboxMounts, volumeArchive.mounts);
+    assert.deepEqual(await boxes.submit(id, 'free', 'release', ref), released);
+    assert.deepEqual(boxes.getOperation(id, first.id!), first);
+    assert.equal((await boxes.submit(id, 'wake', 'resume', ref)).id, first.id);
+    const values = projectValues(f.projects.get(id));
+    const saved = projectFromRow(Object.fromEntries(PROJECT_COLUMNS.split(',').map((key, i) => [key.trim(), values[i]])));
+    assert.equal(saved.sandboxRequests?.[0].id, first.id);
+    assert.equal(saved.sandboxOperation?.id, released.id);
+    assert.equal(resumes, 1);
+    assert.equal(releases, 1);
+  } finally { await f.close(); }
+});
+
+test('create commits one candidate, rejects stale rebinding and checks project ownership', async () => {
+  const f = await fixture({ sandbox: undefined }, { async rebuild(_target, save) { await save(box('starting')); } });
+  const boxes = f.operations.boxes, id = 'project-one';
+  const next = { provider: 'cellbox', boxId: 'new' } as const;
+  try {
+    assert.equal((await boxes.getCapabilities(id)).create, 'supported');
+    const created = await boxes.submit(id, 'new', 'create', null);
+    assert.equal((await boxes.submit(id, 'new', 'create', null)).id, created.id);
+    const ref = boxes.getBinding(id)!.boxRef;
+    await assert.rejects(boxes.setBinding(id, null, next, box('ready', 'new')), { status: 409 });
+    await assert.rejects(boxes.setBinding(id, ref, next, { ...box('ready', 'new'), ownerKey: 'project:other' }), { status: 409 });
+    assert.deepEqual(boxes.getBinding(id)?.boxRef, ref);
+    assert.deepEqual(f.calls, ['verify']);
+  } finally { await f.close(); }
+});

@@ -183,12 +183,14 @@ sys.path.insert(0, sys.argv[1])
 import harness_release as release
 root = Path(sys.argv[2])
 pins = json.loads((release.PRODUCT / "runtime-packages.json").read_text())
-for name in release.HARNESS_ARTIFACTS:
-    with tarfile.open(root / pins[name]["file"], "w:gz"):
-        pass
 node = root / "node"
-node.write_text("#!/bin/sh\\necho linux-x64\\n")
+node.write_text("#!/bin/sh\\ncase $2 in process.versions.node) echo 22.18.0;; *) echo linux-x64;; esac\\n")
 node.chmod(0o755)
+for name in release.HARNESS_ARTIFACTS:
+    with tarfile.open(root / pins[name]["file"], "w:gz") as vendor:
+        for entry in {"claudeAcp": ["claude", "claude-agent-acp"], "codexLinuxX64": ["package/vendor/x86_64-unknown-linux-musl/bin/codex"],
+                      "connectorWs": ["package/index.js"]}.get(name, []):
+            vendor.add(node, entry)
 assets = root / "assets"
 assets.mkdir()
 (assets / "hooks").mkdir()

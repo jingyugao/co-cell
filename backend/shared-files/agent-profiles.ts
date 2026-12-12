@@ -13,7 +13,8 @@ import { skillDescription, type SkillCatalog } from '../skills/catalog.js';
 import { HttpError } from '../../util/errors.js';
 import { anthropicBaseUrl } from '../models/service.js';
 import { requireHarnessRelease } from './harness.js';
-import type { AgentReleaseManifest } from '../../protocol/agent-builder.js';
+import { verifyAgentImage } from './agent-image.js';
+import type { AgentImageRef, AgentReleaseManifest } from '../../protocol/agent-builder.js';
 import type { AgentReleasePublisher } from './agent-oss.js';
 
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
@@ -83,6 +84,10 @@ export class AgentProfiles {
     private publishReleaseObjects?: AgentReleasePublisher,
   ) {
     this.root = join(shared, 'agents');
+  }
+  verifyImage(harnessRevision: string, releaseRevision?: string, pinned?: AgentImageRef) {
+    const registry = releaseRevision && this.records ? this.records : join(this.shared, 'harness');
+    return verifyAgentImage(join(registry, 'layers'), join(this.shared, 'harness/versions', harnessRevision), releaseRevision, pinned);
   }
   get releaseOssConfigured() { return Boolean(this.records && this.publishReleaseObjects); }
   lock<T>(key: string, action: () => Promise<T>): Promise<T> {

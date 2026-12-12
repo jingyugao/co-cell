@@ -155,7 +155,7 @@ async function createCellbox() {
   const boxProfile = (await cellboxProvider.client.listProfiles()).find(profile => profile.id === process.env.CELLBOX_PROFILE);
   if (!boxProfile?.capabilities.mountedGuest || !boxProfile.capabilities.mountedWorkloadSetup ||
       !boxProfile.capabilities.mountedReleaseTools || !boxProfile.capabilities.mountedDebugHome)
-    throw new Error('Cellbox profile must support mounted Guest, Harness setup and tool credentials');
+    throw new Error('Cellbox profile must support mounted Guest, Harness setup and tool credentials (mountedReleaseTools required, exact image trust alone is unsupported)');
   const sandboxImageIdentity = await cellboxProvider.currentImageIdentity();
   if (!sandboxImageIdentity.revisionId) throw new Error('Cellbox did not resolve a default image revision');
   const defaultRevision = await cellboxProvider.client.getTemplateRevision(sandboxImageIdentity.revisionId);

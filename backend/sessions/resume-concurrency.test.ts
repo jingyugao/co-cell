@@ -283,3 +283,30 @@ test('resume SSE distinguishes a confirmed provider failure from an unknown outc
     assert.equal((await f.state.getProject('resume-project'))?.sandboxOperation?.status, 'failed');
   } finally { await f.close(); }
 });
+
+test('concurrent keyed resume streams and a restart re-read a single uncertain result', async () => {
+  let calls = 0;
+  const f = await fixture(async () => {
+    calls++;
+    throw Object.assign(new Error('lost response'), { name: 'CellboxError', code: 'UNKNOWN_OUTCOME' });
+  });
+  const request = async (manager: SessionManager) => {
+    const app = new Hono();
+    installProjectsRoutes(app, manager);
+    const response = await app.request('/api/projects/resume-project/sandbox/resume', {
+      method: 'POST', headers: { Accept: 'text/event-stream', 'Idempotency-Key': 'wake-once' },
+    });
+    const events = streamEvents(await response.text());
+    assert.equal(events.at(-1)!.event, 'error');
+    assert.equal(events.at(-1)!.data.outcome, 'unknown');
+    assert(!events.some(event => event.data.stage === 'completed'));
+  };
+  let manager = f.manager;
+  try {
+    await Promise.all([request(manager), request(manager)]);
+    await manager.close();
+    manager = await f.makeManager();
+    await request(manager);
+    assert.equal(calls, 1);
+  } finally { await f.close(manager); }
+});

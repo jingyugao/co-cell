@@ -207,7 +207,7 @@ def main() -> int:
         capabilities = configured_profile.get("capabilities")
         required_capabilities = ("mountedGuest", "mountedWorkloadSetup", "mountedReleaseTools", "mountedDebugHome")
         if not isinstance(capabilities, dict) or not all(capabilities.get(name) is True for name in required_capabilities):
-            raise RuntimeError("Configured profile must support mounted Guest, workload setup, release tools and credential HOME")
+            raise RuntimeError("Configured profile must support mounted Guest, workload setup, release tools and credential HOME (mountedReleaseTools required, exact image trust alone is unsupported)")
         run_command = f"docker run -w /home/agent/workspace --entrypoint /opt/cellbox/bin/cellbox-container-agent {shlex.quote(image)} mounted-workload"
 
         if create:

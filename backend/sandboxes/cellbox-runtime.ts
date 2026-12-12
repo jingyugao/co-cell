@@ -132,7 +132,7 @@ export class CellboxRuntimeIntegration {
             const capabilities = observation?.capabilities ?? box?.capabilities;
             if (capabilities?.mountedGuest !== true || capabilities.mountedWorkloadSetup !== true ||
                 capabilities.mountedReleaseTools !== true || capabilities.mountedDebugHome !== true)
-                throw new HttpError(409, 'Sandbox 需要使用挂载式 Guest、Harness 和工具凭据');
+                throw new HttpError(409, 'Sandbox 需要使用挂载式 Guest、Harness 和工具凭据 (mountedReleaseTools required, exact image trust alone is unsupported)');
             const directory = target.settings.workingDirectory;
             const cached = this.prepared.get(handle.sandboxId);
             const fresh = !cached || cached.generation !== generation || cached.workspace !== directory;
@@ -206,7 +206,7 @@ export class CellboxRuntimeIntegration {
         requested = selection?.revision ?? requested ?? box.harnessRevision;
         if (box.harnessRevision && requested !== box.harnessRevision) throw new HttpError(409, '镜像模板已固定其他 Harness');
         if (selection?.modelRuntime) requested = await requireHarnessRelease(sharedDataRoot, requested, true);
-        const revision = await selectHarness(sharedDataRoot, boxId, requested);
+        const revision = await selectHarness(sharedDataRoot, boxId, requested, false, selection?.verify);
         await provider.client.updateWorkload(boxId, revision);
         return revision;
     }

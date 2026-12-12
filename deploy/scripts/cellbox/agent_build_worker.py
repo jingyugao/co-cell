@@ -52,7 +52,7 @@ SCRIPT_DIR = Path(__file__).absolute().parent
 if __name__ == '__main__' and in_initial_root_namespace():
     trusted_path(os.path.realpath(sys.executable), include_file=True)
     for filename in ('agent_build_worker.py', 'agent_build_worker_install.py', 'agent_docker_build.py', 'agent_modules.py',
-                     'harness_release.py', 'claude_plugins.py'):
+                     'harness_release.py', 'agent_image.py', 'claude_plugins.py'):
         trusted_path(SCRIPT_DIR / filename, include_file=True)
 sys.path.append(str(SCRIPT_DIR))
 
@@ -770,9 +770,11 @@ def build(config, request, log, budget, commit):
         (root / 'agent.yaml').write_text(json.dumps(manifest, sort_keys=True) + '\n')
         executable = root / 'codex/bin/codex'
         original = root / 'codex/bin/codex-original'
-        if original.exists():
-            raise ValueError('base has incompatible Codex wrapper')
-        executable.rename(original)
+        layered = (root / release.agent_image.ENGINE_FILE).is_file()
+        if not layered:
+            if original.exists():
+                raise ValueError('base has incompatible Codex wrapper')
+            executable.rename(original)
         enabled = 'true' if request['multiAgent'] else 'false'
         overrides = '-c features.multi_agent=' + enabled + ' -c features.multi_agent_v2=' + enabled + ' -c agents.enabled=' + enabled
         # Codex applies the last override. Insert ours immediately before a
@@ -796,6 +798,9 @@ def build(config, request, log, budget, commit):
             release.pack_tree(candidate, verified)
             if release.file_hash(verified).hexdigest() != digest:
                 raise ValueError('release content does not match its digest')
+            if layered and 'records' in config:
+                record = publication(config, request, budget.job_fd, digest, pins, assembly)
+                release.agent_image.publish(candidate, Path(config['records']) / 'layers', record[2], release.pack_tree)
             if docker:
                 store_bundle(Path(config['records']), verified, digest)
             return commit(digest, pins, candidate.stat().st_ino, install, assembly)

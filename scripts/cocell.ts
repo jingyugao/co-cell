@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { connectorClose, connectorExecution, connectorV1 as v1, registerWorkspaceRequest, runtimeIdentity, serverFrame, workspaceRegistration, workspaceScope, type WorkspaceScope } from '../protocol/runtime-connector.ts';
-import { ConnectorExecution, HostOperationError, visibleHostError } from './connector-execution.ts';
+import type { ConnectorExecution } from './connector-execution.ts';
 import { takeoverAction, takeoverPath } from '../protocol/takeover.ts';
 import { projectCommand } from '../deploy/box-wrap/project-cli.mjs';
 
@@ -168,6 +168,7 @@ async function* localScopes(pendingRemoval: Set<string>) {
 }
 
 async function authorizeExecution(scope: WorkspaceScope, pendingRemoval: Set<string>) {
+  const { HostOperationError } = await import('./connector-execution.ts');
   const name = receiptName(scope);
   if (!scope.projectId || pendingRemoval.has(name)) throw new HostOperationError(403, 'WORKSPACE_DENIED', '工作区未登记或已撤销');
   let receipt: WorkspaceScope | undefined;
@@ -183,7 +184,8 @@ async function authorizeExecution(scope: WorkspaceScope, pendingRemoval: Set<str
     throw new HostOperationError(403, 'WORKSPACE_DENIED', '工作区未登记或本机目录已变化');
 }
 
-function connect(identity: Identity, signal: AbortSignal, pendingRemoval: Set<string>, execution: ConnectorExecution): Promise<boolean> {
+async function connect(identity: Identity, signal: AbortSignal, pendingRemoval: Set<string>, execution: ConnectorExecution): Promise<boolean> {
+  const { HostOperationError, visibleHostError } = await import('./connector-execution.ts');
   return new Promise((resolve, reject) => {
     const url = new URL(v1.connect, identity.server);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -290,6 +292,7 @@ async function up(server?: string) {
   await privateDirectory(grantsDir);
   const stateDirectory = join(configDir, 'execution');
   await privateDirectory(stateDirectory);
+  const { ConnectorExecution } = await import('./connector-execution.ts');
   const execution = await ConnectorExecution.create(stateDirectory);
   const stop = new AbortController();
   const abort = () => stop.abort();

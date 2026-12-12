@@ -93,19 +93,22 @@ async function fixture(models?: ModelService) {
   const defaults: AppConfig['defaults'] = { model: 'test', executionMode: 'local', workingDirectory: directory, modelReasoningEffort: 'medium',
     sandboxMode: 'workspace-write', webSearchMode: 'disabled', networkAccessEnabled: false };
   // No runtime adapters or engines are installed. Project reads use the normal relational store.
-  const manager = new SessionManager(directory, defaults, state);
+  const effects: string[] = [];
+  const reserve = async () => { effects.push('image'); throw new Error('unexpected image reservation'); };
+  const manager = new SessionManager(directory, defaults, state, undefined, undefined, undefined, undefined,
+    { onProjectCreate: async () => { effects.push('role'); } });
   if (models) manager.setModelService(models);
   const server = createServer();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
-  let gateway = new HostGateway(store, url);
+  let gateway = new HostGateway(store, url, undefined, undefined, false);
   const gateways = [gateway];
   function listener() {
     manager.setRegisteredHostExecution(new RegisteredHostExecution(gateway));
     const access = { publicUrl: url, token: operator, projects: () => [], hostGateway: gateway };
-    return getRequestListener(createApp(manager, { defaults } as AppConfig, [], {} as never, undefined, undefined, access,
-      undefined, undefined, models).fetch);
+    return getRequestListener(createApp(manager, { defaults } as AppConfig, [], undefined, undefined, undefined, access,
+      { acquireSelection: reserve, acquireLatestSelection: reserve } as never, undefined, models).fetch);
   }
   let serve = listener();
   server.on('request', (req, res) => serve(req, res));
@@ -124,10 +127,10 @@ async function fixture(models?: ModelService) {
   function socket(token: string, protocol: string = v1.subprotocol) {
     return new WebSocket(url.replace('http:', 'ws:') + v1.connect, protocol, { headers: { authorization: 'Bearer ' + token } });
   }
-  return { directory, db, store, url, request, code, pair, workspace, socket, get gateway() { return gateway; }, advance(ms: number) { now += ms; },
+  return { manager, effects, directory, db, store, url, request, code, pair, workspace, socket, get gateway() { return gateway; }, advance(ms: number) { now += ms; },
     async restartGateway(keepPrevious = false) {
       if (!keepPrevious) await gateway.close();
-      gateway = new HostGateway(new HostRuntimeStore(pool, () => now), url);
+      gateway = new HostGateway(new HostRuntimeStore(pool, () => now), url, undefined, undefined, false);
       gateways.push(gateway);
       serve = listener();
     },
@@ -140,6 +143,32 @@ async function fixture(models?: ModelService) {
     },
   };
 }
+
+test('Host-only rejects managed creation before image selection, role assignment or durable writes', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const project = { name: 'Managed' };
+  assert.equal((await f.request('/api/projects', 'POST', operator, { ...project, imageId: 'partial' })).status, 400);
+  for (const [path, body] of [
+    ['/api/projects', project],
+    ['/api/projects', { ...project, runtimeType: 'cellbox' }],
+    ['/api/projects', { ...project, imageId: 'image', imageVersionId: 'version' }],
+    ['/api/sessions', { settings: { executionMode: 'sandbox' } }],
+    ['/api/sessions', { settings: { executionMode: 'local' } }],
+    ['/api/sessions', {}],
+  ] as const) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await f.request(path, 'POST', operator, body);
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { code: 'SANDBOX_NOT_CONFIGURED',
+        error: '当前 CoCell 未配置 Sandbox。请登记 Host Runtime 工作区后创建会话。' });
+    }
+  }
+  await assert.rejects(f.manager.createProject(project), { code: 'SANDBOX_NOT_CONFIGURED' });
+  assert.deepEqual(f.effects, []);
+  for (const table of ['projects', 'sessions', 'session_turns'])
+    assert.equal(f.db.prepare('SELECT * FROM ' + table).all().length, 0);
+});
 
 test('imported WSL sessions persist engine-specific settings and submit them over the authorized connector', async t => {
   let catalog: StoredModelCatalog | null = null;

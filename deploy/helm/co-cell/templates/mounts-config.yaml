@@ -1,3 +1,4 @@
+{{- if ne .Values.cellbox.enabled false }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,3 +7,4 @@ metadata:
     {{- include "co-cell.labels" . | nindent 4 }}
 data:
   mounts.json: {{ dict "sharedDirectory" (.Values.sharedDirectory | default (dict "enabled" false "hostPath" "" "nodeName" "")) | toJson | quote }}
+{{- end }}

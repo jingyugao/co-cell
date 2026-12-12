@@ -53,56 +53,11 @@
       "$ref": "#/definitions/kubernetesName",
       "description": "Existing Secret in the release namespace with COCELL_ACCESS_TOKEN, and MYSQL_URL."
     },
-    "cellbox": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "apiUrl",
-        "profile"
-      ],
-      "oneOf": [
-        {
-          "properties": {
-            "templateId": { "type": "string", "minLength": 1 },
-            "revisionId": { "type": "string", "maxLength": 0 }
-          }
-        },
-        {
-          "properties": {
-            "templateId": { "type": "string", "maxLength": 0 },
-            "revisionId": { "type": "string", "minLength": 1 }
-          }
-        }
-      ],
-      "properties": {
-        "runtimeNamespace": {
-          "type": "string",
-          "maxLength": 63,
-          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
-        },
-        "apiUrl": {
-          "type": "string",
-          "pattern": "^https?://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/?$"
-        },
-        "clientId": {
-          "type": "string",
-          "pattern": "^([a-zA-Z0-9][a-zA-Z0-9_-]{0,79})?$",
-          "description": "Optional data namespace, not an authentication credential."
-        },
-        "profile": {
-          "type": "string",
-          "minLength": 1
-        },
-        "templateId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "revisionId": {
-          "type": "string",
-          "maxLength": 128
-        }
-      }
+    "sandbox": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "provider": { "type": "string" } }
     },
+    "cellbox": { "type": "object", "properties": { "enabled": { "type": "boolean" } } },
     "publicUrl": {
       "type": "string",
       "pattern": "^(https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?|http://(?:localhost|127\\.0\\.0\\.1)(?::[0-9]{1,5})?)/?$"
@@ -111,21 +66,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "toolBrokerUrl": {
-          "type": "string",
-          "pattern": "^$|^https?://[^/@\\s?#]+/?$"
-        },
-        "agentOssBucket": { "type": "string", "pattern": "^$|^[a-z0-9][a-z0-9.-]{2,62}$" },
-        "agentModuleRegistries": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^(http://)?[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]{1,5})?$" }
-        },
-        "ossRegion": { "type": "string" },
-        "ossEndpoint": {
-          "type": "string",
-          "pattern": "^$|^https?://[^/@\\s?#]+(?:/[^\\s?#]*)?$"
-        },
+        "toolBrokerUrl": {},
+        "agentOssBucket": {},
+        "agentModuleRegistries": {},
+        "ossRegion": {},
+        "ossEndpoint": {},
         "codexModel": {
           "type": "string"
         },
@@ -141,33 +86,10 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$"
         },
-        "hindsightSyncEnabled": {
-          "type": "boolean"
-        },
-        "codexProxyKind": {
-          "type": "string",
-          "enum": [
-            "",
-            "cliproxyapi",
-            "litellm",
-            "new-api"
-          ]
-        },
-        "codexModelMetadata": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "required": ["template"],
-            "properties": { "template": { "type": "string", "minLength": 1 } }
-          }
-        },
-        "credentialSlots": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$"
-          }
-        }
+        "hindsightSyncEnabled": {},
+        "codexProxyKind": {},
+        "codexModelMetadata": {},
+        "credentialSlots": {}
       }
     },
     "service": {
@@ -194,15 +116,7 @@
         "replicas": { "type": "integer", "minimum": 1 }
       }
     },
-    "cellboxConnector": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enabled"],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "projectIds": { "type": "array", "items": { "type": "string", "format": "uuid" }, "uniqueItems": true }
-      }
-    },
+    "cellboxConnector": { "type": "object" },
     "ingress": {
       "type": "object",
       "additionalProperties": false,
@@ -218,9 +132,7 @@
         "enabled": {
           "type": "boolean"
         },
-        "previewSubdomains": {
-          "type": "boolean"
-        },
+        "previewSubdomains": {},
         "className": {
           "type": "string"
         },
@@ -233,9 +145,7 @@
         "tlsSecretName": {
           "type": "string"
         },
-        "previewTlsSecretName": {
-          "type": "string"
-        }
+        "previewTlsSecretName": {}
       }
     },
     "persistence": {
@@ -244,7 +154,6 @@
       "required": [
         "existingClaim",
         "size",
-        "storageClassName",
         "accessModes"
       ],
       "properties": {
@@ -321,48 +230,7 @@
     "affinity": {
       "type": "object"
     },
-    "sharedDirectory": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "enabled",
-        "hostPath",
-        "nodeName"
-      ],
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "hostPath": {
-          "type": "string",
-          "pattern": "^$|^/[^\\s]+$"
-        },
-        "publisherHostPath": {
-          "type": "string",
-          "pattern": "^$|^/[^\\s]+$"
-        },
-        "nodeName": {
-          "type": "string"
-        }
-      },
-      "if": {
-        "properties": {
-          "enabled": {
-            "const": true
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "hostPath": {
-            "minLength": 2
-          },
-          "nodeName": {
-            "minLength": 1
-          }
-        }
-      }
-    },
+    "sharedDirectory": { "type": "object" },
     "tracing": {
       "type": "object",
       "additionalProperties": false,
@@ -374,6 +242,176 @@
         "serviceName": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    }
+  },
+  "if": {
+    "required": ["cellbox"],
+    "properties": { "cellbox": { "required": ["enabled"], "properties": { "enabled": { "const": false } } } }
+  },
+  "else": {
+    "required": ["cellbox"],
+    "properties": {
+      "config": {
+        "properties": {
+          "toolBrokerUrl": {
+            "type": "string",
+            "pattern": "^$|^https?://[^/@\\s?#]+/?$"
+          },
+          "agentOssBucket": { "type": "string", "pattern": "^$|^[a-z0-9][a-z0-9.-]{2,62}$" },
+          "agentModuleRegistries": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^(http://)?[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]{1,5})?$" }
+          },
+          "ossRegion": { "type": "string" },
+          "ossEndpoint": {
+            "type": "string",
+            "pattern": "^$|^https?://[^/@\\s?#]+(?:/[^\\s?#]*)?$"
+          },
+          "hindsightSyncEnabled": {
+            "type": "boolean"
+          },
+          "codexProxyKind": {
+            "type": "string",
+            "enum": [
+              "",
+              "cliproxyapi",
+              "litellm",
+              "new-api"
+            ]
+          },
+          "codexModelMetadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["template"],
+              "properties": { "template": { "type": "string", "minLength": 1 } }
+            }
+          },
+          "credentialSlots": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$"
+            }
+          }
+        }
+      },
+      "ingress": {
+        "properties": {
+          "previewSubdomains": {
+            "type": "boolean"
+          },
+          "previewTlsSecretName": {
+            "type": "string"
+          }
+        }
+      },
+      "sandbox": { "properties": { "provider": { "const": "cellbox" } } },
+      "cellbox": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiUrl",
+          "profile"
+        ],
+        "oneOf": [
+          {
+            "required": ["templateId"],
+            "properties": {
+              "templateId": { "type": "string", "minLength": 1 },
+              "revisionId": { "type": "string", "maxLength": 0 }
+            }
+          },
+          {
+            "required": ["revisionId"],
+            "properties": {
+              "templateId": { "type": "string", "maxLength": 0 },
+              "revisionId": { "type": "string", "minLength": 1 }
+            }
+          }
+        ],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "runtimeNamespace": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
+          },
+          "apiUrl": {
+            "type": "string",
+            "pattern": "^https?://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/?$"
+          },
+          "clientId": {
+            "type": "string",
+            "pattern": "^([a-zA-Z0-9][a-zA-Z0-9_-]{0,79})?$",
+            "description": "Optional data namespace, not an authentication credential."
+          },
+          "profile": {
+            "type": "string",
+            "minLength": 1
+          },
+          "templateId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "revisionId": {
+            "type": "string",
+            "maxLength": 128
+          }
+        }
+      },
+      "sharedDirectory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "enabled",
+          "hostPath",
+          "nodeName"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "hostPath": {
+            "type": "string",
+            "pattern": "^$|^/[^\\s]+$"
+          },
+          "publisherHostPath": {
+            "type": "string",
+            "pattern": "^$|^/[^\\s]+$"
+          },
+          "nodeName": {
+            "type": "string"
+          }
+        },
+        "if": {
+          "properties": {
+            "enabled": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "hostPath": {
+              "minLength": 2
+            },
+            "nodeName": {
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "cellboxConnector": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["enabled"],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "projectIds": { "type": "array", "items": { "type": "string", "format": "uuid" }, "uniqueItems": true }
         }
       }
     }

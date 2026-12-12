@@ -32,13 +32,15 @@ const interrupted = (write: boolean) => write
 
 export class HostGateway {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: connectorExecution.maxBytes, perMessageDeflate: false });
-  private readonly boxWss = new WebSocketServer({ noServer: true, maxPayload: boxWire.maxFrameBytes, perMessageDeflate: false });
+  private readonly boxWss?: WebSocketServer;
   private readonly current = new Map<string, Connection>();
   private readonly connections = new Set<Promise<void>>();
   private readonly origin: URL;
   private closing = false;
 
-  constructor(readonly store: HostRuntimeStore, publicUrl: string, readonly audit: Audit = () => {}, private readonly peer?: GatewayPeer) {
+  constructor(readonly store: HostRuntimeStore, publicUrl: string, readonly audit: Audit = () => {}, private readonly peer?: GatewayPeer,
+    readonly boxesEnabled = true) {
+    if (boxesEnabled) this.boxWss = new WebSocketServer({ noServer: true, maxPayload: boxWire.maxFrameBytes, perMessageDeflate: false });
     this.origin = new URL(publicUrl);
     this.wss.on('headers', headers => headers.push(v1.workspaceProjectIdHeader + ': 1', v1.executionHeader + ': 1'));
   }
@@ -50,6 +52,8 @@ export class HostGateway {
     if (request.url !== v1.connect || request.headers.host?.toLowerCase() !== this.origin.host
       || (request.headers.origin !== undefined && request.headers.origin !== this.origin.origin)) { reject(403); return; }
     const box = request.headers['sec-websocket-protocol'] === boxWire.subprotocol;
+    const server = box ? this.boxWss : this.wss;
+    if (!server) { reject(403); return; }
     if (!box && request.headers['sec-websocket-protocol'] !== v1.subprotocol) { reject(426); return; }
     if (this.peer) {
       if (this.closing) { reject(503); return; }
@@ -63,7 +67,7 @@ export class HostGateway {
       await this.store.authenticate(token, box);
       if (this.closing) { reject(503); return; }
       if (socket.destroyed) return;
-      (box ? this.boxWss : this.wss).handleUpgrade(request, socket, head, ws => {
+      server.handleUpgrade(request, socket, head, ws => {
         socket.off('error', onError);
         const execution = request.headers[v1.executionHeader] === '1';
         const models = execution && request.headers[v1.modelsHeader] === '1';
@@ -264,9 +268,11 @@ export class HostGateway {
 
   async close() {
     this.closing = true;
-    for (const ws of this.wss.clients) ws.terminate();
-    for (const ws of this.boxWss.clients) ws.terminate();
-    await Promise.all([this.wss, this.boxWss].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+    const servers = this.boxWss ? [this.wss, this.boxWss] : [this.wss];
+    await Promise.all(servers.map(server => {
+      for (const ws of server.clients) ws.terminate();
+      return new Promise<void>(resolve => server.close(() => resolve()));
+    }));
     await Promise.all(this.connections);
   }
 }

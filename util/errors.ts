@@ -2,6 +2,11 @@ export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
+export class SandboxNotConfiguredError extends HttpError {
+  readonly code = 'SANDBOX_NOT_CONFIGURED';
+  constructor() { super(503, '当前 CoCell 未配置 Sandbox。请登记 Host Runtime 工作区后创建会话。'); }
+}
+
 export function redactCredentials(message: string): string {
   return message
     .replace(/\bBearer\s+[^\s"',;]+/gi, 'Bearer [REDACTED]')

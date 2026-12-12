@@ -1,13 +1,18 @@
+{{- $managed := ne .Values.cellbox.enabled false -}}
+{{- $provider := "none" -}}
 {{- $shared := .Values.sharedDirectory | default (dict "enabled" false "hostPath" "" "nodeName" "") -}}
 {{- if and (not .Values.image.tag) (not .Values.image.digest) -}}
 {{- fail "Set image.tag or image.digest" -}}
 {{- end -}}
+{{- $templateId := .Values.cellbox.templateId | default "" -}}
+{{- $revisionId := .Values.cellbox.revisionId | default "" -}}
+{{- if $managed -}}
+{{- $provider = dig "provider" "cellbox" (.Values.sandbox | default dict) -}}
+{{- if ne $provider "cellbox" }}{{ fail "Unsupported sandbox.provider" }}{{ end -}}
 {{- $_ := required "Set cellbox.profile" .Values.cellbox.profile -}}
 {{- if and .Values.config.hindsightSyncEnabled (not .Values.config.hindsightApiUrl) -}}
 {{- fail "config.hindsightSyncEnabled=true requires config.hindsightApiUrl" -}}
 {{- end -}}
-{{- $templateId := .Values.cellbox.templateId | default "" -}}
-{{- $revisionId := .Values.cellbox.revisionId | default "" -}}
 {{- if eq (ne $templateId "") (ne $revisionId "") -}}
 {{- fail "Set exactly one of cellbox.templateId or cellbox.revisionId" -}}
 {{- end -}}
@@ -17,6 +22,9 @@
 {{- if and (index .Values.nodeSelector "kubernetes.io/hostname") (ne (index .Values.nodeSelector "kubernetes.io/hostname") $shared.nodeName) -}}
 {{- fail "nodeSelector hostname must match sharedDirectory.nodeName" -}}
 {{- end -}}
+{{- end -}}
+{{- else -}}
+{{- $shared = dict "enabled" false -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -40,8 +48,10 @@ spec:
       {{- include "co-cell.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- if $managed }}
       annotations:
         checksum/mounts: {{ dict "sharedDirectory" $shared | toJson | sha256sum | quote }}
+      {{- end }}
       labels:
         {{- include "co-cell.selectorLabels" . | nindent 8 }}
     spec:
@@ -75,6 +85,9 @@ spec:
               containerPort: 3001
               protocol: TCP
           env:
+            - name: SANDBOX_PROVIDER
+              value: {{ $provider | quote }}
+            {{- if $managed }}
             {{- with .Values.cellbox.runtimeNamespace }}
             - name: COCELL_KUBECONFIG
               value: /var/run/co-cell/proxy/config
@@ -84,6 +97,7 @@ spec:
             {{- with .Values.config.codexModelMetadata }}
             - name: CODEX_MODEL_METADATA_JSON
               value: {{ . | toJson | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.tracing.endpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -99,11 +113,13 @@ spec:
               value: "3001"
             - name: COCELL_HOST_GATEWAY_URL
               value: {{ printf "http://%s:3001" (include "co-cell.hostGatewayName" .) | quote }}
+            {{- if $managed }}
             - name: COCELL_CELLBOX_CONNECTOR
               value: {{ ternary "1" "0" .Values.cellboxConnector.enabled | quote }}
             {{- with .Values.cellboxConnector.projectIds }}
             - name: COCELL_CELLBOX_CONNECTOR_PROJECT_IDS
               value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
             - name: NODE_ENV
               value: production
@@ -113,6 +129,7 @@ spec:
               value: /app/data/home
             - name: CODEX_HOME
               value: /app/data/home/.codex
+            {{- if $managed }}
             - name: CELLBOX_KIND
               value: k8s-resumable
             - name: CELLBOX_API_URL
@@ -130,18 +147,22 @@ spec:
             - name: CELLBOX_REVISION_ID
               value: {{ $revisionId | quote }}
             {{- end }}
+            {{- end }}
             - name: COCELL_PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
+            {{- if $managed }}
             - name: COCELL_PREVIEW_SUBDOMAINS
               value: {{ ternary "1" "0" .Values.ingress.previewSubdomains | quote }}
+            {{- end }}
             - name: CODEX_WEB_DATA_DIR
               value: /app/data/web-state
             - name: CODEX_WEB_IMAGES_DIR
               value: /app/data/images
-            - name: CONNECTIONS_DATA_DIR
-              value: /app/data/credentials
             - name: RUNTIME_LOG_DIRECTORY
               value: /app/data/logs
+            {{- if $managed }}
+            - name: CONNECTIONS_DATA_DIR
+              value: /app/data/credentials
             - name: COCELL_MOUNTS_CONFIG
               value: /etc/co-cell/mounts/mounts.json
             {{- if $shared.publisherHostPath }}
@@ -153,6 +174,7 @@ spec:
             {{- with .Values.config.agentModuleRegistries }}
             - name: COCELL_AGENT_MODULE_REGISTRIES
               value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
             - name: NOTIFICATIONS_DATA_PATH
               value: /app/data/notifications.json
@@ -171,9 +193,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret | quote }}
                   key: COCELL_SECRET_MASTER_KEY
+            {{- if $managed }}
             - name: COCELL_TOOL_BROKER_URL
               value: {{ default (printf "http://%s.%s.svc.cluster.local.:%v" (include "co-cell.fullname" .) .Release.Namespace .Values.service.port) .Values.config.toolBrokerUrl | quote }}
-            {{- range $key := list "CODEX_API_KEY" "OPENAI_API_KEY" "OSS_ACCESS_KEY" "OSS_SECRET_KEY" "HINDSIGHT_API_KEY" }}
+            {{- end }}
+            {{- $keys := list "CODEX_API_KEY" "OPENAI_API_KEY" "HINDSIGHT_API_KEY" }}
+            {{- if $managed }}{{ $keys = concat $keys (list "OSS_ACCESS_KEY" "OSS_SECRET_KEY") }}{{ end }}
+            {{- range $key := $keys }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:
@@ -189,14 +215,17 @@ spec:
             - name: OPENAI_BASE_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- if $managed }}
             - name: HINDSIGHT_SYNC_ENABLED
               value: {{ .Values.config.hindsightSyncEnabled | default false | quote }}
+            {{- end }}
             {{- with .Values.config.hindsightApiUrl }}
             - name: HINDSIGHT_API_URL
               value: {{ . | quote }}
             - name: HINDSIGHT_BANK_ID
               value: {{ $.Values.config.hindsightBankId | quote }}
             {{- end }}
+            {{- if $managed }}
             {{- with .Values.config.codexProxyKind }}
             - name: CODEX_PROXY_KIND
               value: {{ . | quote }}
@@ -214,6 +243,7 @@ spec:
             {{- with .Values.config.credentialSlots }}
             - name: CELLBOX_CREDENTIAL_SLOTS_JSON
               value: {{ toJson . | quote }}
+            {{- end }}
             {{- end }}
           startupProbe:
             httpGet:
@@ -239,6 +269,7 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            {{- if $managed }}
             {{- if .Values.cellbox.runtimeNamespace }}
             - name: proxy-identity
               mountPath: /var/run/co-cell/proxy
@@ -247,6 +278,7 @@ spec:
             - name: mounts-config
               mountPath: /etc/co-cell/mounts
               readOnly: true
+            {{- end }}
             - name: data
               mountPath: /app/data
             - name: tmp
@@ -269,6 +301,7 @@ spec:
             {{- end }}
             {{- end }}
       volumes:
+        {{- if $managed }}
         {{- if .Values.cellbox.runtimeNamespace }}
         - name: proxy-identity
           projected:
@@ -284,6 +317,7 @@ spec:
         - name: mounts-config
           configMap:
             name: {{ include "co-cell.fullname" . }}-mounts
+        {{- end }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "co-cell.pvcName" . }}

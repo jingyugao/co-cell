@@ -21,7 +21,7 @@ spec:
     - hosts:
         - {{ $host | quote }}
       secretName: {{ .Values.ingress.tlsSecretName | quote }}
-    {{- if .Values.ingress.previewSubdomains }}
+    {{- if and (ne .Values.cellbox.enabled false) .Values.ingress.previewSubdomains }}
     - hosts:
         - {{ printf "*.%s" $host | quote }}
       secretName: {{ default .Values.ingress.tlsSecretName .Values.ingress.previewTlsSecretName | quote }}
@@ -44,7 +44,7 @@ spec:
                 name: {{ include "co-cell.fullname" . }}
                 port:
                   name: http
-    {{- if .Values.ingress.previewSubdomains }}
+    {{- if and (ne .Values.cellbox.enabled false) .Values.ingress.previewSubdomains }}
     - host: {{ printf "*.%s" $host | quote }}
       http:
         paths:

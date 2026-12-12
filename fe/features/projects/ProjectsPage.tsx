@@ -1,3 +1,4 @@
+import type { PairingCodeGrant } from '../../../protocol/runtime-connector';
 import type { AgentProfile } from '../../../protocol/agent-profile-types';
 import { api, ApiError } from '../../lib/api';
 import { ResumeRequestError } from '../../lib/project-resume';
@@ -206,15 +207,23 @@ function ManagedProjectRow({ project, agents, detailsOpen, onOpenDetails, onOpen
 export default function ProjectsPage({ projects, config, loading, onRefresh, onCreate, onUpdate, onDelete,
   onCreateSandbox, onRestoreSandbox, onRestoreProject, onResumeSandbox, onOpenProject, onManageProject, onOpenDefects, onMenu, onBack,
   initialView = 'active' }: Props) {
+  const canCreate = config?.sandbox?.enabled === true;
+  const [grant, setGrant] = useState<PairingCodeGrant>();
+  useEffect(() => {
+    if (!grant) return;
+    const timer = window.setTimeout(() => setGrant(undefined), Math.max(0, Date.parse(grant.expiresAt) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [grant]);
   const [creating, setCreating] = useState(false);
   const [agents,setAgents] = useState<AgentProfile[]>([]);
   useEffect(() => {
+    if (!canCreate) return;
     const controller = new AbortController();
     void api<AgentProfile[]>('/api/agents', { signal: controller.signal })
       .then(setAgents)
       .catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Agent 列表读取失败'); });
     return () => controller.abort();
-  }, []);
+  }, [canCreate]);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState('');
   const [view, setView] = useState<'active' | 'completed' | 'archived'>(initialView);
@@ -233,13 +242,12 @@ export default function ProjectsPage({ projects, config, loading, onRefresh, onC
   const visible = inView.filter(project => `${project.id} ${project.name} ${project.requirementUrl ?? ''} ${project.sandbox?.id ?? ''}`.toLowerCase().includes(query.trim().toLowerCase()));
   if (view === 'active') visible.sort(compareProjectsByCreation);
   const archivedGroups = view === 'archived' ? groupArchivedProjectsByWeek(visible) : [];
-  const canCreate = config?.sandbox?.enabled === true;
   const stopCreating = () => { setCreating(false); setTimeout(() => createButton.current?.focus(), 0); };
   useEffect(() => {
-    if (!projects.some(project => isDeleting(project) || project.sandboxOperation?.status === 'running' || project.sandboxBackup?.status === 'running' || project.sandbox?.status === 'starting')) return;
+    if (!canCreate || !projects.some(project => isDeleting(project) || project.sandboxOperation?.status === 'running' || project.sandboxBackup?.status === 'running' || project.sandbox?.status === 'starting')) return;
     const timer = window.setInterval(() => { void onRefresh().catch(err => setError(err instanceof Error ? err.message : '状态读取失败，请刷新重试。')); }, 3_000);
     return () => window.clearInterval(timer);
-  }, [projects, onRefresh]);
+  }, [canCreate, projects, onRefresh]);
   const row = (project: ProjectSummary) => project.workspaceId
     ? <article key={project.id} className="project-list-row" aria-label={project.name}>
       <div className="project-list-identity"><h2>{project.name}</h2><code>{project.workingDirectory}</code></div>
@@ -256,6 +264,11 @@ export default function ProjectsPage({ projects, config, loading, onRefresh, onC
         {canEnterProject(project) && <button type="button" className="primary-button" onClick={() => onOpenProject(project.id)}>进入项目</button>}
       </div>
     </article>
+    : !canCreate ? <article key={project.id} className="project-list-row">
+      <div className="project-list-identity"><h2>{project.name}</h2><code>{project.workingDirectory}</code></div>
+      <div className="project-list-meta">{project.sandbox?.id} · 只读</div>
+      <button type="button" className="secondary-button" onClick={() => onOpenProject(project.id)}>查看会话</button>
+    </article>
     : <ManagedProjectRow key={project.id} project={project} agents={agents}
     detailsOpen={detailsId === project.id} onOpenDetails={id => setDetailsId(current => current === id ? undefined : id)}
     onOpenProject={onOpenProject} onManageProject={onManageProject} onOpenDefects={onOpenDefects} onRefresh={onRefresh} onUpdate={onUpdate}
@@ -266,12 +279,22 @@ export default function ProjectsPage({ projects, config, loading, onRefresh, onC
       activeTab.current?.focus();
     }} />;
 
-  const empty = <div className="projects-empty"><span aria-hidden="true">▱</span><h2>{query.trim() && inView.length ? '没有匹配的项目' : view === 'archived' ? '还没有归档项目' : view === 'completed' ? '还没有已完成项目' : projects.length ? '暂无使用中的项目' : '从一个项目开始'}</h2><p>{query.trim() && inView.length ? '试试其他项目名称、项目 ID、需求链接或 Sandbox ID。' : view === 'archived' ? '归档项目按周显示。Cellbox 项目可从备份恢复。' : view === 'completed' ? '已完成项目不能继续对话；恢复为使用中后才可继续。' : '先创建项目，再开启会话。飞书需求可以稍后关联。'}</p>{view === 'active' && !inView.length && canCreate && !creating && <button className="primary-button" onClick={() => setCreating(true)}>{projects.length ? '创建项目' : '创建第一个项目'}</button>}</div>;
+  const empty = <div className="projects-empty"><span aria-hidden="true">▱</span><h2>{query.trim() && inView.length ? '没有匹配的项目' : view === 'archived' ? '还没有归档项目' : view === 'completed' ? '还没有已完成项目' : projects.length ? '暂无使用中的项目' : '从一个项目开始'}</h2><p>{query.trim() && inView.length ? '试试其他项目名称、项目 ID、需求链接或 Sandbox ID。' : view === 'archived' ? '归档项目按周显示。Cellbox 项目可从备份恢复。' : view === 'completed' ? '已完成项目不能继续对话；恢复为使用中后才可继续。' : !canCreate ? '登记 WSL 工作区后，在这里选择项目。' : '先创建项目，再开启会话。飞书需求可以稍后关联。'}</p>{view === 'active' && !inView.length && canCreate && !creating && <button className="primary-button" onClick={() => setCreating(true)}>{projects.length ? '创建项目' : '创建第一个项目'}</button>}</div>;
 
   return <main className="main-pane projects-page">
     <header className="topbar"><button className="icon-button mobile-only" aria-label="打开导航" onClick={onMenu}>☰</button><div className="breadcrumbs"><span>工作空间</span><span className="slash">/</span><strong>项目</strong></div><button className="secondary-button" onClick={onBack}>返回对话</button></header>
-    <div className="projects-scroll"><div className="projects-heading"><div><span className="projects-eyebrow">PROJECT WORKSPACE</span><h1>项目</h1><p>Cellbox 项目标记为已完成满 {duration(config?.sandbox?.archivedReclaimAfterMs, '1 天')} 后系统会尝试归档；恢复时使用最新成功备份创建环境。</p></div><button ref={createButton} className="primary-button" disabled={!canCreate || creating} onClick={() => setCreating(true)}>＋ 创建项目</button></div>
-      {!config ? <p className="project-notice" role="status">正在读取项目配置…</p> : !canCreate && <p className="project-notice">创建项目需要先在服务端配置 Cellbox。已有项目仍可查看。</p>}
+    <div className="projects-scroll"><div className="projects-heading"><div><span className="projects-eyebrow">PROJECT WORKSPACE</span><h1>项目</h1>{canCreate && <p>Cellbox 项目标记为已完成满 {duration(config?.sandbox?.archivedReclaimAfterMs, '1 天')} 后系统会尝试归档；恢复时使用最新成功备份创建环境。</p>}</div>{canCreate && <button ref={createButton} className="primary-button" disabled={!canCreate || creating} onClick={() => setCreating(true)}>＋ 创建项目</button>}</div>
+      {!config ? <p className="project-notice" role="status">正在读取项目配置…</p> : !canCreate && <div className="project-notice">
+        首次配对时在 WSL 设置 <code>COCELL_PAIRING_CODE</code>，在工作区运行 <code>cocell register . --server {window.location.origin}</code>，再运行 <code>cocell up</code>。已有 Sandbox 记录仅供查看。
+        {grant ? <p role="status">一次性配对码 <code>{grant.code}</code>，有效至 {new Date(grant.expiresAt).toLocaleTimeString()}。请仅交给可信的 Connector。</p>
+          : <button type="button" className="secondary-button" disabled={busy} onClick={async () => {
+            setBusy(true);
+            setError('');
+            try { setGrant(await api<PairingCodeGrant>('/api/runtimes/pairing-codes', { method: 'POST' })); }
+            catch (err) { setError(err instanceof Error ? err.message : '生成配对码失败'); }
+            finally { setBusy(false); }
+          }}>生成配对码</button>}
+      </div>}
       {error && <p className="project-error project-page-error" role="alert">{error}</p>}
       {message && <p className="project-message" role="status">{message}</p>}
       {creating && canCreate && <section className="project-create-panel"><h2>创建项目</h2><ProjectForm agents={agents} busy={busy} onCancel={stopCreating} onSubmit={async values => {

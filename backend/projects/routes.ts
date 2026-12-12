@@ -18,7 +18,7 @@ import type { ProjectArchiveRequest, ProjectRestoreRequest } from '../../protoco
 const projectArchiveRequest = z.strictObject({ useExistingBackup: z.boolean().optional() }) satisfies z.ZodType<ProjectArchiveRequest>;
 const projectRestoreRequest = z.strictObject({ imageVersionId: z.string().min(1).max(256).optional() }) satisfies z.ZodType<ProjectRestoreRequest>;
 
-type ProjectRoutesManager = Pick<SessionManager, 'listProjects' | 'listProjectsWithArchives' | 'listProjectOverviews' | 'getProject' | 'readProject' | 'enterProject' | 'createProject' | 'updateProject' | 'deleteProject' | 'preview' | 'projectService' | 'projectCoordinator' | 'projectFileResponse' | 'createProjectSandbox' | 'restoreProjectSandbox' | 'restoreArchivedProject' | 'rebuildProjectSandbox' | 'resumeProjectSandbox' | 'ensureProjectAwake' | 'releaseProjectSandbox' | 'checkpointProjectSandbox' | 'archiveProjectNow' | 'backupProjectNow' | 'refreshProjectSandboxRuntime'>;
+type ProjectRoutesManager = Pick<SessionManager, 'assertSandboxConfigured' | 'listProjects' | 'listProjectsWithArchives' | 'listProjectOverviews' | 'getProject' | 'readProject' | 'enterProject' | 'createProject' | 'updateProject' | 'deleteProject' | 'preview' | 'projectService' | 'projectCoordinator' | 'projectFileResponse' | 'createProjectSandbox' | 'restoreProjectSandbox' | 'restoreArchivedProject' | 'rebuildProjectSandbox' | 'resumeProjectSandbox' | 'ensureProjectAwake' | 'releaseProjectSandbox' | 'checkpointProjectSandbox' | 'archiveProjectNow' | 'backupProjectNow' | 'refreshProjectSandboxRuntime'>;
 
 function projectOperationResponse(c: Context, project: Awaited<ReturnType<ProjectRoutesManager['enterProject']>>) {
   return c.json(project, 200);
@@ -170,6 +170,7 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
     .refine(input => Boolean(input.imageId) === Boolean(input.imageVersionId), '镜像和版本必须一起选择');
   app.post('/api/projects', async c => {
     const { imageId, imageVersionId, ...input } = await createSchema.parseAsync(await c.req.json());
+    manager.assertSandboxConfigured();
     if (imageId && !images) throw new HttpError(503, '镜像管理尚未初始化');
     const reservation = imageId ? await images!.acquireSelection(imageId, imageVersionId!) : await images?.acquireLatestSelection();
     try {

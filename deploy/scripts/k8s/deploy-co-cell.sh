@@ -21,6 +21,11 @@ kube_context="${COCELL_KUBE_CONTEXT:-k3s}"
 namespace="${COCELL_NAMESPACE:-co-cell}"
 release="${COCELL_HELM_RELEASE:-co-cell}"
 chart="${COCELL_HELM_CHART:-./deploy/helm/co-cell}"
+cellbox_enabled="${COCELL_CELLBOX_ENABLED:-1}"
+case "$cellbox_enabled" in
+  0|1) ;;
+  *) echo "COCELL_CELLBOX_ENABLED must be 0 or 1" >&2; exit 2 ;;
+esac
 cellbox_profile="${CELLBOX_PROFILE:-}"
 cellbox_template="${CELLBOX_TEMPLATE_ID:-}"
 cellbox_revision="${CELLBOX_REVISION_ID:-}"
@@ -37,7 +42,7 @@ if [[ -z "$image_tag" ]]; then
   image_tag="k8s-$(date -u +%Y%m%d-%H%M%S)-${git_sha}"
 fi
 
-for command in curl docker helm git kubectl uv; do
+for command in curl docker helm git kubectl; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "required command not found: $command" >&2
     exit 1
@@ -66,9 +71,13 @@ else
 fi
 preview_args=()
 mount_args=()
+if [[ ! -d "$chart" ]]; then
+  echo "Helm chart not found: $chart" >&2
+  exit 1
+fi
 multi_api_args=()
 agent_oss_args=()
-if [[ -n "${COCELL_AGENT_OSS_BUCKET:-}" ]]; then
+if [[ "$cellbox_enabled" == 1 && -n "${COCELL_AGENT_OSS_BUCKET:-}" ]]; then
   agent_oss_args+=(--set-string "config.agentOssBucket=$COCELL_AGENT_OSS_BUCKET")
   if [[ -n "${OSS_ENDPOINT:-}" ]]; then agent_oss_args+=(--set-string "config.ossEndpoint=$OSS_ENDPOINT"); fi
   if [[ -n "${OSS_REGION:-}" ]]; then agent_oss_args+=(--set-string "config.ossRegion=$OSS_REGION"); fi
@@ -80,7 +89,7 @@ fi
 if [[ -n "${HINDSIGHT_BANK_ID:-}" ]]; then
   hindsight_args+=(--set-string "config.hindsightBankId=${HINDSIGHT_BANK_ID}")
 fi
-if [[ -v HINDSIGHT_SYNC_ENABLED ]]; then
+if [[ "$cellbox_enabled" == 1 && -v HINDSIGHT_SYNC_ENABLED ]]; then
   case "$HINDSIGHT_SYNC_ENABLED" in
     true|false) hindsight_args+=(--set "config.hindsightSyncEnabled=$HINDSIGHT_SYNC_ENABLED") ;;
     *) echo "HINDSIGHT_SYNC_ENABLED must be true or false" >&2; exit 2 ;;
@@ -122,44 +131,45 @@ elif [[ -n "${COCELL_API_REPLICAS:-}${COCELL_MULTI_API_BOOTSTRAP:-}" ]]; then
   echo "Set COCELL_MULTI_API=1 to configure API replicas or bootstrap mode" >&2
   exit 2
 fi
-mount_config="${COCELL_MOUNTS_CONFIG:-$repo_root/deploy/local/mounts.json}"
-if [[ -f "$mount_config" ]]; then
-  uv run --no-project python "$repo_root/deploy/scripts/cellbox/mount_config.py" >/dev/null
-  mount_args=(--values "$mount_config")
-elif [[ -n "${COCELL_MOUNTS_CONFIG:-}" ]]; then
-  echo "Mount configuration file not found: $mount_config" >&2
-  exit 1
-fi
-if [[ -n "${COCELL_PREVIEW_SUBDOMAINS:-}" ]]; then
-  case "$COCELL_PREVIEW_SUBDOMAINS" in
-    0) preview_args=(--set ingress.previewSubdomains=false) ;;
-    1) preview_args=(--set ingress.previewSubdomains=true) ;;
-    *) echo "COCELL_PREVIEW_SUBDOMAINS must be 0 or 1" >&2; exit 2 ;;
-  esac
-fi
-if [[ -n "${COCELL_PREVIEW_TLS_SECRET_NAME:-}" ]]; then
-  preview_args+=(--set-string "ingress.previewTlsSecretName=${COCELL_PREVIEW_TLS_SECRET_NAME}")
-fi
-if [[ ! -d "$chart" ]]; then
-  echo "Helm chart not found: $chart" >&2
-  exit 1
-fi
-if [[ -z "$cellbox_profile" ]]; then
-  echo "Set CELLBOX_PROFILE to the Cellbox runtime profile" >&2
-  exit 2
-fi
-if [[ ( -n "$cellbox_template" && -n "$cellbox_revision" ) || ( -z "$cellbox_template" && -z "$cellbox_revision" ) ]]; then
-  echo "Set exactly one of CELLBOX_TEMPLATE_ID or CELLBOX_REVISION_ID" >&2
-  exit 2
-fi
-cellbox_args=(--set-string "cellbox.profile=${cellbox_profile}")
-if [[ -n "${COCELL_CELLBOX_NAMESPACE:-}" ]]; then
-  cellbox_args+=(--set-string "cellbox.runtimeNamespace=${COCELL_CELLBOX_NAMESPACE}")
-fi
-if [[ -n "$cellbox_template" ]]; then
-  cellbox_args+=(--set-string "cellbox.templateId=${cellbox_template}" --set-string cellbox.revisionId=)
+if [[ "$cellbox_enabled" == 1 ]]; then
+  mount_config="${COCELL_MOUNTS_CONFIG:-$repo_root/deploy/local/mounts.json}"
+  if [[ -f "$mount_config" ]]; then
+    uv run --no-project python "$repo_root/deploy/scripts/cellbox/mount_config.py" >/dev/null
+    mount_args=(--values "$mount_config")
+  elif [[ -n "${COCELL_MOUNTS_CONFIG:-}" ]]; then
+    echo "Mount configuration file not found: $mount_config" >&2
+    exit 1
+  fi
+  if [[ -n "${COCELL_PREVIEW_SUBDOMAINS:-}" ]]; then
+    case "$COCELL_PREVIEW_SUBDOMAINS" in
+      0) preview_args=(--set ingress.previewSubdomains=false) ;;
+      1) preview_args=(--set ingress.previewSubdomains=true) ;;
+      *) echo "COCELL_PREVIEW_SUBDOMAINS must be 0 or 1" >&2; exit 2 ;;
+    esac
+  fi
+  if [[ -n "${COCELL_PREVIEW_TLS_SECRET_NAME:-}" ]]; then
+    preview_args+=(--set-string "ingress.previewTlsSecretName=${COCELL_PREVIEW_TLS_SECRET_NAME}")
+  fi
+  if [[ -z "$cellbox_profile" ]]; then
+    echo "Set CELLBOX_PROFILE to the Cellbox runtime profile" >&2
+    exit 2
+  fi
+  if [[ ( -n "$cellbox_template" && -n "$cellbox_revision" ) || ( -z "$cellbox_template" && -z "$cellbox_revision" ) ]]; then
+    echo "Set exactly one of CELLBOX_TEMPLATE_ID or CELLBOX_REVISION_ID" >&2
+    exit 2
+  fi
+  cellbox_args=(--set-string "cellbox.profile=${cellbox_profile}")
+  if [[ -n "${COCELL_CELLBOX_NAMESPACE:-}" ]]; then
+    cellbox_args+=(--set-string "cellbox.runtimeNamespace=${COCELL_CELLBOX_NAMESPACE}")
+  fi
+  if [[ -n "$cellbox_template" ]]; then
+    cellbox_args+=(--set-string "cellbox.templateId=${cellbox_template}" --set-string cellbox.revisionId=)
+  else
+    cellbox_args+=(--set-string cellbox.templateId= --set-string "cellbox.revisionId=${cellbox_revision}")
+  fi
+  if [[ -n "${COCELL_CELLBOX_ENABLED:-}" ]]; then cellbox_args+=(--set cellbox.enabled=true); fi
 else
-  cellbox_args+=(--set-string cellbox.templateId= --set-string "cellbox.revisionId=${cellbox_revision}")
+  cellbox_args=(--set cellbox.enabled=false)
 fi
 
 image="${image_repository}:${image_tag}"

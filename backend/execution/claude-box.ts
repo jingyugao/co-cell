@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { writerState, type WriterState } from '../../protocol/takeover.js';
 import { z } from 'zod';
 import { constants as bufferConstants } from 'node:buffer';
 import { anonymousClaudeToken, anthropicBaseUrl, type ModelSelection } from '../models/service.js';
@@ -137,6 +139,24 @@ export class ClaudeBoxClient {
     return { snapshot, etag: response.headers.get('etag') ?? undefined };
   }
 
+  async writerState(box: string, session: string, signal: AbortSignal) {
+    return writerState.parse(await (await this.request(box, '/sessions/' + encodeURIComponent(session) + '/writer', { signal })).json());
+  }
+
+  async killWriter(box: string, session: string, expected: WriterState, signal: AbortSignal) {
+    const response = await this.request(box, '/sessions/' + encodeURIComponent(session) + '/kill-writer',
+      { method: 'POST', body: JSON.stringify({ expected }), signal });
+    if ((await response.json()).writerExited !== true) throw new HttpError(502, '无法确认 writer 已退出');
+  }
+
+  async takeover(box: string, session: Session, selected: ModelSelection, expected: WriterState, prompt: string | undefined, signal: AbortSignal) {
+    const id = randomUUID();
+    const response = await this.sendModelRequest(box, session, 'takeover', selected, { expected, prompt, id }, signal);
+    const state = writerState.parse(await response.json());
+    if (prompt && state.submittedTurnId !== id) throw new HttpError(502, 'Claude 提交结果未知');
+    return state;
+  }
+
   async binding(box: string, session: string, signal?: AbortSignal) {
     const response = await this.request(box, '/sessions/' + encodeURIComponent(session) + '/binding', { signal });
     const data = await response.json().catch(error => {
@@ -169,8 +189,8 @@ export class ClaudeBoxClient {
     await this.prepareHooks?.(session);
   }
 
-  private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile',
-    selected: ModelSelection | undefined, input: Record<string, unknown>) {
+  private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile' | 'takeover',
+    selected: ModelSelection | undefined, input: Record<string, unknown>, signal?: AbortSignal) {
     const effort = session.settings.claudeEffort;
     const permissionMode = claudeAcpPermissionMode(session.settings.permissionMode);
     const explicitEffort = Boolean(effort && effort !== 'default');
@@ -200,7 +220,7 @@ export class ClaudeBoxClient {
       }
     }
     return this.request(box, '/sessions/' + encodeURIComponent(session.id) + '/' + action, { method: 'POST',
-      body: JSON.stringify({ ...body, ...(useRuntimeDefault && { useRuntimeDefault }), ...options }) }, selected.apiKey);
+      signal, body: JSON.stringify({ ...body, ...(useRuntimeDefault && { useRuntimeDefault }), ...options }) }, selected.apiKey);
   }
 
   async submit(box: string, session: Session, selected: ModelSelection | undefined, id: string, prompt: string, images: string[]) {

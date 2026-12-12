@@ -27,7 +27,7 @@ const failure = (status, message, code) => Object.assign(new Error(message), { s
 
 /** The process lives in the Box and owns the adapter independently of HTTP clients. */
 export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel,
-  host = '127.0.0.1', port = 4501, localToken } = {}) {
+  host = '127.0.0.1', port = 4501, takeoverToken, localToken } = {}) {
   if (!directory || !isAbsolute(directory)) throw new Error('An absolute ACP state directory is required');
   const local = localToken !== undefined;
   const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
@@ -253,7 +253,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     const childEnv = workerEnv(env, Boolean(env?.ANTHROPIC_BASE_URL));
     const child = spawn(command, [], { cwd: state.cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
-    const worker = { child, signature, startedAt: Date.now(), id: 0, pending: new Map(), questions: new Map(), token: randomUUID(),
+    const worker = { child, instance: randomUUID(), signature, startedAt: Date.now(), id: 0, pending: new Map(), questions: new Map(), token: randomUUID(),
       sessionId: null, active: false, exited: false };
     worker.done = new Promise(resolve => { worker.resolveExit = resolve; });
     worker.onError = error => redactWorkerError(error, childEnv);
@@ -406,12 +406,13 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (worker.exited) return;
     try { process.kill(-worker.child.pid, signal); } catch { worker.child.kill(signal); }
   }
-  async function retireWorker(state, worker) {
+  async function retireWorker(state, worker, allowForce = true) {
     worker.retiring = true;
     terminateWorker(worker);
     let timer;
     await Promise.race([worker.done, new Promise(resolvePromise => { timer = setTimeout(resolvePromise, 3000); })]);
     clearTimeout(timer);
+    if (!worker.exited && !allowForce) throw failure(409, '旧 worker 尚未退出，未强制终止');
     if (!worker.exited) { terminateWorker(worker, 'SIGKILL'); await worker.done; }
     if (workers.get(state.id) === worker) workers.delete(state.id);
   }
@@ -429,10 +430,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     if (shuttingDown) throw new Error('Claude 运行时正在关闭');
     if (local && await realpath(workspace) !== workspace) throw new Error('Claude 工作目录已变化');
     let worker = workers.get(state.id);
+    if (worker?.retiring && !worker.exited) throw failure(409, '旧 worker 正在退出');
     if (worker) clearTimeout(worker.idleTimer);
     const signature = createHash('sha256').update(JSON.stringify(env ?? {})).digest('hex');
     if (worker && !worker.exited && (worker.reloadHistory || worker.signature !== signature)) {
-      await retireWorker(state, worker);
+      await retireWorker(state, worker, !config.takeover);
       worker = undefined;
     }
     if (worker && !worker.exited) {
@@ -440,7 +442,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       try { await configureWorker(worker, config); }
       catch (error) {
         const message = worker.onError(error);
-        await retireWorker(state, worker);
+        await retireWorker(state, worker, !config.takeover);
         throw new Error(message);
       }
       return worker;
@@ -456,7 +458,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         { name: 'COCELL_QUESTION_TOKEN', value: worker.token },
       ] }];
       if (state.threadId) {
-        await locked(state.id, () => requireTerminalIdle(state));
+        if (local) await locked(state.id, () => requireTerminalIdle(state));
         await worker.rpc('session/load', { sessionId: state.threadId, cwd: state.cwd, mcpServers });
         worker.sessionId = state.threadId;
       } else {
@@ -508,7 +510,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     let promptDispatched = false;
     let beforeHead;
     try {
-      worker = await ensureWorker(state, config);
+      worker = config.takeoverWorker ?? await ensureWorker(state, config);
       worker.active = true;
       if (turn.cancelRequested) {
         await locked(state.id, () => cancelUnsentPrompt(state, turn));
@@ -533,6 +535,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         // Stop and terminal observation share the lock with the final dispatch.
         if (turn.cancelRequested) return cancelUnsentPrompt(state, turn);
         await requireTerminalIdle(state);
+        if (config.takeoverWorker && (workers.get(state.id) !== worker || worker.exited ||
+          (await findClaudeWriters(configDirectory, state.threadId, workerGroups())).length))
+          throw failure(409, 'Claude 写者已变化，未发送');
         promptDispatched = true;
         worker.promptTurn = turn;
         pendingPrompt = worker.rpc('session/prompt', { sessionId: worker.sessionId, prompt }, 24 * 60 * 60 * 1000);
@@ -634,6 +639,30 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     } catch { throw failure(503, '无法读取 Claude 原生会话列表'); }
     finally { await retireWorker({ id: '' }, worker); }
   }
+  // Called under the session lock. The registry excludes our own ACP process groups.
+  async function writerState(state) {
+    if (!state?.threadId) throw failure(409, 'Claude 尚未绑定原生会话');
+    const external = await findClaudeWriters(configDirectory, state.threadId, workerGroups());
+    const duplicate = [...sessions.values()].some(other => other !== state && other.threadId === state.threadId);
+    const worker = workers.get(state.id);
+    const running = state.turns.find(turn => turn.status === 'running');
+    const last = running ?? latestForegroundTurn(state.turns);
+    const pending = state.steers?.some(item => ['sending', 'unknown'].includes(item.status)) ||
+      state.turns.some(turn => turn.userInputRequests?.some(item => ['queued', 'sending', 'unknown'].includes(item.deliveryStatus)));
+    const busy = duplicate || external.length || running || worker?.active || worker?.retiring || pending || (worker && !worker.initialized);
+    return { threadId: state.threadId, writer: worker?.instance, lastTurn: last ? { id: last.id, status: last.status } : null,
+      occupancy: busy ? 'busy' : ['completed', 'cancelled', 'failed'].includes(last?.status) ? 'idle' : 'unknown',
+      killable: Boolean(!duplicate && !external.length && running && worker?.active && worker.promptTurn === running &&
+        worker.sessionId === state.threadId && !worker.exited && !worker.retiring && worker.child.exitCode === null &&
+        worker.child.signalCode === null && worker.child.pid > 1) };
+  }
+  function checkWriter(current, expected) {
+    if (!expected || current.threadId !== expected.threadId || current.writer !== expected.writer ||
+      current.lastTurn?.id !== expected.lastTurn?.id || current.lastTurn?.status !== expected.lastTurn?.status ||
+      current.occupancy !== expected.occupancy)
+      throw failure(409, 'Claude 快照已变化，Turn ' + (current.lastTurn?.id ?? 'unknown'));
+  }
+
   async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
     if (authorization && !url.pathname.startsWith('/internal/questions/')) {
@@ -670,10 +699,21 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         return result;
       } finally { res.off('close', disconnect); }
     }
-    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|binding|import|reattach))?$/.exec(url.pathname);
+    const match = /^\/(internal\/questions|sessions)\/([^/]+)(?:\/(turns|stop|answers|verify|reconcile|binding|import|reattach|writer|takeover|kill-writer))?$/.exec(url.pathname);
     if (!match) throw failure(404, '未找到');
     const [, group, id, action] = match;
     ensureId(id);
+    if (['writer', 'takeover', 'kill-writer'].includes(action)) {
+      const supplied = Buffer.from(req.headers['x-cocell-takeover'] ?? '');
+      if (group !== 'sessions' || local) throw failure(404, '未找到');
+      const trusted = takeoverToken && supplied.length === Buffer.byteLength(takeoverToken) &&
+        timingSafeEqual(supplied, Buffer.from(takeoverToken));
+      if (action === 'kill-writer' && !trusted) throw failure(403, '需要 operator 通道');
+      if (action === 'writer' && req.method === 'GET') {
+        const current = await locked(id, () => writerState(sessions.get(id)));
+        return trusted ? current : { ...current, killable: false };
+      }
+    }
     if (req.method === 'GET' && group === 'sessions' && action === 'verify') {
       const state = sessions.get(id);
       if (!state) throw failure(404, '会话不存在');
@@ -852,7 +892,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         return { id: request.id };
       });
     }
-    if (['turns', 'answers', 'reconcile'].includes(action)) {
+    if (['turns', 'answers', 'reconcile', 'takeover'].includes(action)) {
       if (local && (body.cwd !== workspace || body.installedAgent !== undefined || body.images?.length
         || (body.env !== undefined && (!body.env?.ANTHROPIC_BASE_URL || body.env.ANTHROPIC_MODEL !== body.model))))
         throw failure(400, 'WSL 会话工作目录或模型配置无效');
@@ -873,7 +913,44 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       || body.permissionMode !== undefined ? promptConfig : undefined;
     const operation = await locked(id, async () => {
       let state = sessions.get(id);
-      if (action === 'turns') {
+      if (action === 'kill-writer') {
+        const current = await writerState(state);
+        checkWriter(current, body.expected);
+        if (!current.killable || res.destroyed) throw failure(409, '当前 writer 无法安全终止');
+        const worker = workers.get(id);
+        if (!worker || worker.instance !== current.writer || worker.child.exitCode !== null || worker.child.signalCode !== null)
+          throw failure(409, 'writer 实例已变化');
+        // No await between the identity check and signalling the dedicated group.
+        process.kill(-worker.child.pid, 'SIGKILL');
+        let timer;
+        try {
+          await Promise.race([worker.done, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(failure(504, '无法确认 writer 退出')), 3000);
+          })]);
+        } finally { clearTimeout(timer); }
+        if (worker.child.signalCode !== 'SIGKILL') throw failure(409, '无法核验 writer 退出原因');
+        return { writerExited: true };
+      }
+      if (action === 'takeover') {
+        const before = await writerState(state);
+        checkWriter(before, body.expected);
+        if (before.occupancy !== 'idle' || body.cwd !== state.cwd || res.destroyed)
+          throw failure(409, '无法接管 Claude，Turn ' + (before.lastTurn?.id ?? 'unknown'));
+        const head = await readClaudeConversationHead(configDirectory, state.cwd, state.threadId);
+        // A cached worker may predate history written by an external terminal.
+        const previous = workers.get(id);
+        if (previous && previous.takeoverHead !== head.headUuid) previous.reloadHistory = true;
+        const worker = await ensureWorker(state, { ...promptConfig, takeover: true });
+        reapIdleWorker(state, worker);
+        const after = await writerState(state);
+        const history = await readClaudeConversationHead(configDirectory, state.cwd, state.threadId);
+        if (worker.sessionId !== state.threadId || worker.exited || history.headUuid !== head.headUuid ||
+          after.occupancy !== 'idle' || res.destroyed) throw failure(409, 'Claude 绑定、历史或占用已变化');
+        worker.takeoverHead = history.headUuid;
+        if (body.prompt === undefined) return after;
+        promptConfig.takeoverWorker = worker;
+      }
+      if (action === 'turns' || action === 'takeover') {
         ensureId(body.id);
         if (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 200000 || !isAbsolute(body.cwd ?? '') ||
             !Array.isArray(body.images ?? []) || (body.images ?? []).length > 5 || (body.images ?? []).some(path => typeof path !== 'string' || path.length > 4096) ||
@@ -905,6 +982,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         await requireTerminalIdle(state);
         const running = state.turns.find(turn => turn.status === 'running');
         if (running) {
+          if (action === 'takeover') throw failure(409, '会话占用，Turn ' + running.id);
           if (body.images?.length) throw failure(409, '任务执行中只能追加文字消息');
           const worker = workers.get(id);
           if (!worker?.active || !worker.sessionId) throw failure(409, '任务尚未就绪，请稍后重试');
@@ -918,6 +996,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         state.turns.push(turn);
         try { await save(state); } catch (error) { state.turns.pop(); throw error; }
         launchPrompt(state, turn, promptConfig);
+        if (action === 'takeover') return { ...await writerState(state), submittedTurnId: turn.id };
         return { turnId: turn.id };
       }
       if (!state) throw failure(404, '会话不存在');

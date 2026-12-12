@@ -1002,12 +1002,18 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   const writeSent = new Promise<void>(resolve => { writeArrived = resolve; });
   const answers: unknown[] = [];
   let writes = 0;
+  const takeoverToken = randomUUID();
   const claudeUrl = await listen(createServer(async (request, response) => {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     const session = request.url?.split('/')[2];
     const json = (value: unknown) => response.end(JSON.stringify(value));
     response.setHeader('content-type', 'application/json');
+    if (request.url === '/sessions/' + second + '/writer') {
+      assert.equal(request.headers['x-cocell-takeover'], takeoverToken);
+      return json({ threadId: second, lastTurn: null, occupancy: 'idle', killable: false });
+    }
+    assert.equal(request.headers['x-cocell-takeover'], undefined);
     if (request.url === '/health') return json({ protocol: 'cocell-claude-acp-v1', active: false });
     if (request.url === '/model-defaults') return json({ model: 'fake-claude' });
     if (request.url?.endsWith('/answers')) { answers.push(JSON.parse(Buffer.concat(body).toString())); return json({}); }
@@ -1035,7 +1041,7 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   assert.equal(product.enablesNewBox(undefined), false);
   let credential = await product.provision({ projectId, boxId, boxGeneration: 1 });
   const daemonAbort = new AbortController();
-  const started = runBoxConnector({ boxId, signal: daemonAbort.signal, credential: async () => credential, codexUrl, claudeUrl });
+  const started = runBoxConnector({ boxId, signal: daemonAbort.signal, credential: async () => credential, codexUrl, claudeUrl, takeoverToken });
   const appServer = async (id: string) => {
     const endpoint = await product.appServer(id);
     assert.ok(endpoint);
@@ -1085,6 +1091,7 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   assert.equal(snapshot?.snapshot.threadId, second);
   assert.equal(snapshot?.etag, '"snapshot-1"');
   assert.equal(claudeModel, 'fake-claude');
+  assert.equal((await claude.writerState(boxId, second, AbortSignal.timeout(3000))).threadId, second);
   assert.equal(await claude.snapshot(boxId, second, snapshot.etag), undefined);
   await claude.answer(boxId, { id: second, settings: { workingDirectory: '/work' } } as Session, undefined, 'turn', 'request', ['answer']);
   assert.deepEqual(answers, [{ ownerTurnId: 'turn', requestId: 'request', answers: ['answer'], cwd: '/work' }]);

@@ -1,4 +1,5 @@
 // CoCell CLI's internal Cellbox workload startup.
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, readlink, stat, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -66,6 +67,8 @@ export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCred
       if (readyFile) await writeFile(readyFile, '', { flag: 'wx', mode: 0o600 });
       log('Harness ready');
     };
+    // Only the authenticated tunnel can invoke operator-only ACP actions.
+    const takeoverToken = randomUUID();
     return await startLauncher({
       assets, workspace, agentHome: home, signal: shutdown.signal, log, requireAcp: Boolean(readyFile),
       codexOverrides: codexAgentArgs(harnesses?.codex),
@@ -74,7 +77,7 @@ export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCred
         const command = join(release, 'claude/claude-agent-acp');
         const claude = join(release, 'claude/claude');
         await Promise.all([access(command, constants.X_OK), access(claude, constants.X_OK)]);
-        return startAcpHost({ ...options, command, claude, agentModel: harnesses?.['claude-code'] });
+        return startAcpHost({ ...options, takeoverToken, command, claude, agentModel: harnesses?.['claude-code'] });
       },
       connector: async options => {
         const { signal, sharedDirectory } = options;
@@ -87,11 +90,11 @@ export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCred
         // readiness. Unbound Boxes still poll for credentials after local readiness.
         if (!legacyBox && !await hasBoxConnector(boxId, sharedDirectory)) {
           await markReady(signal);
-          return runBoxConnector({ ...options, boxId });
+          return runBoxConnector({ ...options, takeoverToken, boxId });
         }
         const healthy = Promise.withResolvers();
         const stop = new AbortController();
-        const connection = runBoxConnector({ ...options, boxId, onHealthy: healthy.resolve,
+        const connection = runBoxConnector({ ...options, takeoverToken, boxId, onHealthy: healthy.resolve,
           signal: AbortSignal.any([signal, stop.signal]) });
         try {
           await Promise.race([healthy.promise, connection]);

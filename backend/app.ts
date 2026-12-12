@@ -43,6 +43,7 @@ function runtimeDefaultOption(defaults: { model: string; modelEntryId: string },
 import { installProjectsRoutes } from './projects/routes.js';
 import { installSharedFilesRoutes } from './shared-files/routes.js';
 import { installSandboxesRoutes } from './sandboxes/routes.js';
+import { installTakeover } from './sessions/takeover.js';
 import { installSessionsRoutes } from './sessions/routes.js';
 import { installNotificationRoutes } from './notifications/routes.js';
 import type { NotificationStore } from './notifications/store.js';
@@ -80,7 +81,8 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     if (pathname.startsWith('/api/connector/') || pathname.startsWith('/api/runtimes') || pathname.startsWith('/api/agent-builder/')) return next();
     // These project-scoped routes refresh their own project from durable state.
     // Session reads and controls also load their own durable record.
-    const projectScoped = c.req.method === 'GET' && /^\/api\/projects\/[^/]+$/.test(pathname)
+    const projectScoped = /^\/api\/projects\/[^/]+\/sessions\/[^/]+\/takeover$/.test(pathname)
+      || c.req.method === 'GET' && /^\/api\/projects\/[^/]+$/.test(pathname)
       || c.req.method === 'POST' && /^\/api\/projects\/[^/]+\/(?:open|sandbox\/resume)$/.test(pathname);
     const sessionScoped = c.req.method === 'GET' && pathname === '/api/sessions'
       || /^\/api\/sessions\/[^/]+(?:\/|$)/.test(pathname);
@@ -199,6 +201,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installProjectsRoutes(app, manager, operatorAccess?.previewSubdomains
     ? { publicUrl: operatorAccess.publicUrl, token: operatorAccess.token } : undefined, images, agents, agentRuntime, operatorAccess?.hostGateway?.store);
   if (projectDefects) installProjectDefectRoutes(app, projectDefects);
+  if (operatorAccess) installTakeover(app, operatorAccess.token, (...args) => manager.takeover(...args));
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);
   installArchiveRoutes(app, manager);

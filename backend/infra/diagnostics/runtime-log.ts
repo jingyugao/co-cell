@@ -67,13 +67,18 @@ export class RuntimeLog {
   }
 
   write(record: Record<string, unknown>): Promise<void> {
+    return this.writeRequired(record).catch(() => { this.warn(); });
+  }
+
+  /** Destructive operator commands must not proceed if the intent cannot be logged. */
+  writeRequired(record: Record<string, unknown>): Promise<void> {
     let line: string, day: string;
     try {
       const timestamp = new Date().toISOString();
       day = timestamp.slice(0, 10);
       line = JSON.stringify({ ...this.sanitize(record), timestamp }).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029') + '\n';
-    } catch { this.warn(); return Promise.resolve(); }
-    this.pending = this.pending.then(async () => {
+    } catch (error) { return Promise.reject(error); }
+    const written = this.pending.then(async () => {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       if (!(await lstat(this.directory)).isDirectory()) throw new Error('Invalid log directory');
       await chmod(this.directory, 0o700);
@@ -98,8 +103,9 @@ export class RuntimeLog {
         }
         await file.appendFile(line, 'utf8');
       } finally { await file.close(); }
-    }).catch(() => { this.warn(); });
-    return this.pending;
+    });
+    this.pending = written.catch(() => { this.warn(); });
+    return written;
   }
 
   async flush(): Promise<void> { await this.pending; }

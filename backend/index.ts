@@ -259,6 +259,7 @@ async function createCellbox() {
       const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session),
         (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal), (id, path, request) => boxConnector.claude(id, path, request));
       manager.setClaudeRuntime(claude);
+      manager.setTakeoverReader(appServerReader);
       manager.setAgentModels(agentModels);
       manager.setProjectFileReader(createProjectFileReader(cellboxProvider.client, (project, path, request) =>
         runtime.fileResponse({ id: project.id, projectId: project.id, settings: { workingDirectory: project.workingDirectory },

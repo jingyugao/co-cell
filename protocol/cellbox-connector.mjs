@@ -23,7 +23,7 @@ export function validClaudeRequest(value) {
   if (!value.path.startsWith('/') || /[\\#\x00-\x20\x7f]/.test(value.path)) return false;
   const pathname = value.path.split('?', 1)[0];
   return value.method === 'GET' && ['/health', '/model-defaults'].includes(pathname)
-    || /^\/sessions\/[a-zA-Z0-9_-]{1,128}(?:\/(?:verify|binding|turns|stop|answers|reconcile|background-tasks(?:\/[a-zA-Z0-9_-]{1,96}\/logs)?))?$/.test(pathname);
+    || /^\/sessions\/[a-zA-Z0-9_-]{1,128}(?:\/(?:verify|binding|writer|kill-writer|takeover|turns|stop|answers|reconcile|background-tasks(?:\/[a-zA-Z0-9_-]{1,96}\/logs)?))?$/.test(pathname);
 }
 
 export function parseTunnelFrame(value, direction) {

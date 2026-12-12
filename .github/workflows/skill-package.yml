@@ -1,14 +1,12 @@
-name: Package CoCell skill
+name: CI
 on:
   pull_request:
   push:
     branches: [master]
-
 permissions:
   contents: write
-
 jobs:
-  package:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -18,10 +16,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.18.0
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck and build
+        run: pnpm build
+      - name: Node unit tests
+        run: |
+          shopt -s globstar
+          node --import tsx --test \
+            backend/{access,agent-builder,sandboxes,skills}/*.test.ts \
+            fe/**/*.test.ts packages/sandbox/src/**/*.test.ts \
+            protocol/*.test.ts util/*.test.ts
       - name: Build and smoke-test the installable package
         run: |
-          corepack enable
-          pnpm install --frozen-lockfile --ignore-scripts
           pnpm build:cli
           node dist/cocell.mjs --help
           tar -czf co-cell-skill.tar.gz skill/SKILL.md skill/install.sh dist/cocell.mjs

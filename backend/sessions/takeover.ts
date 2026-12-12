@@ -65,12 +65,14 @@ async function codex(reader: AppServerReader, boxId: string, session: Session, r
   const threadId = session.threadId!;
   return reader.read(boxId, async client => {
     const read = async () => inspectThread((await client.request('thread/read', { threadId, includeTurns: true })).thread, threadId);
-    const before = await read();
-    check(before.state);
-    if (request.action !== 'takeover') return before.state;
-    if (before.cwd && before.cwd !== session.settings.workingDirectory) throw conflict('Codex 工作目录不匹配');
-    if (!before.history) throw conflict('原生历史为空，无法接管');
+    let before: ReturnType<typeof inspectThread> | undefined;
     try {
+      before = await read();
+      check(before.state);
+      if (request.action !== 'takeover') return before.state;
+      if (before.cwd && before.cwd !== session.settings.workingDirectory) throw conflict('Codex 工作目录不匹配');
+      if (!before.history) throw conflict('原生历史为空，无法接管');
+      // Both CLI targets claim the existing Box thread. Neither imports it into a Host workspace.
       signal.throwIfAborted();
       const result = await client.threadResume({ threadId, ...(before.modelProvider && { modelProvider: before.modelProvider }) });
       const resumed = inspectThread(result.thread, threadId);
@@ -92,8 +94,8 @@ async function codex(reader: AppServerReader, boxId: string, session: Session, r
         occupancy: status === 'inProgress' ? 'busy' : 'unknown' };
     } catch (error) {
       if (error instanceof AppServerRpcError && error.rpc.code === -32600 && /active writer/i.test(error.rpc.message)) {
-        const latest = await read().catch(() => before);
-        throw conflict(`Codex -32600 active writer，Turn ${latest.state.lastTurn?.id ?? 'unknown'}`);
+        const latest = before && await read().catch(() => before);
+        throw conflict(`Codex -32600 active writer，Turn ${latest?.state.lastTurn?.id ?? 'unknown'}`);
       }
       throw error;
     }

@@ -15,7 +15,7 @@ import { getRequestListener } from '@hono/node-server';
 import type { Pool } from 'mysql2/promise';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connectorV1 as v1, type HostRuntimeSummary, type WorkspaceRegistration } from '../../protocol/runtime-connector.js';
-import type { AppConfig, Turn } from '../../protocol/types.js';
+import type { AppConfig, Project, Session, Turn } from '../../protocol/types.js';
 import { createApp } from '../app.js';
 import { PROJECT_COLUMNS, SESSION_COLUMNS } from '../infra/storage/relational-records.js';
 import { MySqlWebStateStore } from '../infra/storage/web-state.js';
@@ -33,7 +33,7 @@ import { AppServerReader } from '../execution/app-server-reader.js';
 import { ClaudeBoxClient } from '../execution/claude-box.js';
 import { createNativeRelay } from '../execution/native-relay.js';
 import { BoxConnectorRuntime } from './box-runtime.js';
-import type { Session } from '../../protocol/types.js';
+import { runTakeover } from '../sessions/takeover.js';
 
 // Run the repository's actual DML on a private database. SQLite serializes these
 // transactions in place of InnoDB row locks. No operator database is contacted.
@@ -1029,10 +1029,12 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
     const message = JSON.parse(raw.toString());
     if (message.id === 900) { answerCodex(message.result); return; }
     if (message.id === undefined) return;
-    const result = message.method === 'thread/read' ? { thread: { id: message.params.threadId } }
+    const result = ['thread/read', 'thread/resume'].includes(message.method)
+      ? { thread: { id: message.params.threadId, status: { type: 'idle' },
+        turns: [{ id: 'existing', status: 'completed', items: [{ type: 'agentMessage', text: 'history' }] }] } }
       : message.method === 'model/list' ? { data: [{ id: 'fake-model' }] } : { data: [] };
     ws.send(JSON.stringify({ id: message.id, result }));
-    if (message.method === 'thread/resume') {
+    if (message.method === 'thread/resume' && message.params.threadId === first) {
       ws.send(JSON.stringify({ method: 'turn/started', params: { threadId: message.params.threadId } }));
       ws.send(JSON.stringify({ id: 900, method: 'item/tool/requestUserInput', params: { threadId: message.params.threadId } }));
     }
@@ -1138,6 +1140,19 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   await claude.answer(boxId, { id: second, settings: { workingDirectory: '/work' } } as Session, undefined, 'turn', 'request', ['answer']);
   assert.deepEqual(answers, [{ ownerTurnId: 'turn', requestId: 'request', answers: ['answer'], cwd: '/work' }]);
   assert.equal((await store.boxScope({ projectId, boxId, boxGeneration: 1 })).generation, 1);
+
+  // The Box shares a Gateway with registered Hosts, but has its own writer protocol.
+  const sandbox = { id: boxId, generation: 1, status: 'ready' } as const;
+  const session = { id: randomUUID(), projectId, threadId: second, settings: { executionMode: 'sandbox' } } as Session;
+  const bind = t.mock.method(store, 'bindConversation');
+  const resumed = await runTakeover(projectId, session.id, { action: 'takeover', to: 'local' }, AbortSignal.timeout(3000), {
+    lookup: async () => ({ session, project: { id: projectId, sandbox } as Project }),
+    observe: async box => box, reader,
+  });
+  assert.equal(resumed.threadId, second);
+  assert.equal(resumed.occupancy, 'idle');
+  assert.equal(bind.mock.callCount(), 0);
+  assert.deepEqual(db.prepare('SELECT session_id FROM host_conversation_bindings').all(), []);
 
   const route = { projectId, boxId, boxGeneration: 1 };
   await assert.rejects(owner.requestBoxClaude({ ...route, projectId: randomUUID() },

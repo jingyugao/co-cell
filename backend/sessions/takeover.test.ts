@@ -30,7 +30,8 @@ test('operator CLI observes without waking, yields on contention and continues t
   await once(daemon, 'listening');
   const methods: string[] = [];
   const turns = [{ id: 'first', status: 'completed', items: [{ type: 'agentMessage', text: 'private' }] }];
-  let conflict = false, paused = true, wrongHistory = false;
+  let conflict: 'thread/read' | 'thread/resume' | undefined;
+  let paused = true, wrongHistory = false;
   daemon.on('connection', socket => socket.on('message', raw => {
     const { method, params, id } = JSON.parse(raw.toString());
     if (method === 'initialized') return;
@@ -38,7 +39,7 @@ test('operator CLI observes without waking, yields on contention and continues t
     if (method === 'initialize') return reply({});
     methods.push(method);
     assert.equal(params.threadId, threadId);
-    if (method === 'thread/resume' && conflict)
+    if (method === conflict)
       return socket.send(JSON.stringify({ id, error: { code: -32600, message: 'active writer' } }));
     if (method === 'turn/start') {
       turns.push({ id: 'second', status: 'inProgress', items: params.input });
@@ -49,7 +50,10 @@ test('operator CLI observes without waking, yields on contention and continues t
     reply({ thread: { id: threadId, status: { type: 'idle' }, turns: wrongHistory && method === 'thread/resume' ? [] : turns } });
   }));
   const port = (daemon.address() as { port: number }).port;
-  const reader = new AppServerReader(async () => ({ url: 'ws://127.0.0.1:' + port }), error => assert.fail(String(error)));
+  const reader = new AppServerReader(async boxId => {
+    assert.equal(boxId, sandbox.id);
+    return { url: 'ws://127.0.0.1:' + port };
+  }, error => assert.fail(String(error)));
   t.after(async () => { await reader.close(); daemon.close(); });
   const app = new Hono();
   app.onError((error, c) => c.json({ error: error.message }, error instanceof HttpError ? error.status as 409 : 500));
@@ -61,8 +65,17 @@ test('operator CLI observes without waking, yields on contention and continues t
   await once(server, 'listening');
   t.after(() => { server.close(); });
   const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+  // A Box operator may have no Host execution installation at all.
+  const noHost = join(home, 'no-host.mjs');
+  await writeFile(noHost, `
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier.endsWith('/connector-execution.ts')) throw Error('Unexpected Host binding path');
+      return next(specifier, context);
+    } });
+  `);
   const cli = async (command: string, ...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
-    ['scripts/cocell.ts', command, projectId, id, ...args], { timeout: 8000, env: { PATH: process.env.PATH, HOME: home,
+    ['--import', noHost, 'scripts/cocell.ts', command, projectId, id, ...args], { timeout: 8000, env: { PATH: process.env.PATH, HOME: home,
       CODEX_HOME: home, COCELL_ACCESS_TOKEN: token, COCELL_SERVER_URL: origin } })).stdout);
   assert.equal((await fetch(origin + '/api/projects/' + projectId + '/sessions/' + id + '/takeover')).status, 403);
   await assert.rejects(cli('takeover-kill', '--expected', 'a'.repeat(64), '--reason', 'stuck'), /--force/);
@@ -74,19 +87,38 @@ test('operator CLI observes without waking, yields on contention and continues t
   assert.equal(JSON.stringify(status).includes('private'), false);
   await assert.rejects(cli('takeover-kill', '--force', '--expected', status.snapshot, '--reason', 'stuck'), /共享 daemon/);
   assert.equal(methods.pop(), 'thread/read');
+  const local = (...args: string[]) => cli('takeover', '--to', 'local', ...args);
   const take = () => cli('takeover', '--to', 'client', '--prompt', 'continue');
   turns[0].status = 'inProgress';
   await assert.rejects(take(), /first/);
-  assert.deepEqual(methods, ['thread/read', 'thread/read']);
+  await assert.rejects(local('--prompt', 'continue'), /HTTP 409.*first/);
+  assert.deepEqual(methods, ['thread/read', 'thread/read', 'thread/read']);
   turns[0].status = 'completed';
-  conflict = true;
-  await assert.rejects(take(), /active writer/);
-  conflict = false;
+  for (const method of ['thread/read', 'thread/resume'] as const) {
+    conflict = method;
+    await assert.rejects(local(), /HTTP 409.*active writer/);
+  }
+  conflict = undefined;
   wrongHistory = true;
   await assert.rejects(take(), /历史/);
   wrongHistory = false;
-  assert.equal((await cli('takeover', '--to', 'local')).threadId, threadId);
-  assert.equal((await take()).submittedTurnId, 'second');
+  // A Host claim with the same native ID belongs to another project.
+  const bindings = join(home, '.config', 'cocell', 'execution', 'bindings');
+  await mkdir(bindings, { recursive: true });
+  const file = join(bindings, 'codex-' + threadId + '.json');
+  const claim = JSON.stringify({ kind: 'codex', nativeId: threadId, projectId: randomUUID(), sessionId: randomUUID() });
+  await writeFile(file, claim, { mode: 0o600 });
+  const resumed = await local();
+  assert.equal(resumed.to, 'local');
+  assert.equal(resumed.boxId, sandbox.id);
+  assert.equal(resumed.threadId, threadId);
+  assert.equal(resumed.occupancy, 'idle');
+  const continued = await local('--expected', resumed.snapshot, '--prompt', 'continue');
+  assert.equal(continued.submittedTurnId, 'second');
+  assert.equal(continued.threadId, threadId);
+  assert.equal(await readFile(file, 'utf8'), claim);
+  assert.deepEqual(methods.slice(-7), ['thread/read', 'thread/resume', 'thread/read',
+    'thread/read', 'thread/resume', 'thread/read', 'turn/start']);
   assert.equal(turns[1].items[0].text, 'continue');
   assert.equal(methods.filter(m => m === 'turn/start').length, 1);
   assert.equal((await cli('takeover-status')).lastTurn.id, 'second');
@@ -230,9 +262,14 @@ wire_api="responses"
     reader = connect();
     const session = { projectId: 'p', id: 's', threadId, settings: { executionMode: 'sandbox', workingDirectory: home } } as Session;
     const project = { id: 'p', sandbox: { id: 'box', status: 'ready' } } as Project;
-    const result = await runTakeover('p', 's', { action: 'takeover', to: 'client', prompt: 'continue' }, signal, {
+    const local = (request: TakeoverRequest) => runTakeover('p', 's', request, signal, {
       lookup: async () => ({ session, project }), observe: async box => box, reader,
     });
+    const claim = await local({ action: 'takeover', to: 'local' });
+    assert.equal(claim.threadId, threadId);
+    assert.ok(claim.snapshot);
+    assert.equal(requests.length, 1);
+    const result = await local({ action: 'takeover', to: 'local', expected: claim.snapshot, prompt: 'continue' });
     assert.equal(await waitCompleted(2), result.submittedTurnId);
     assert.equal(requests.length, 2);
     assert.ok(requests[1].includes(marker));

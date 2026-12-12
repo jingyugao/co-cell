@@ -33,9 +33,11 @@ export function installSecretRoutes(app: Hono, secrets: SecretService, projectEx
   });
   app.post(toolCredentialBootstrap.path, async c => {
     c.header('Cache-Control', 'no-store');
-    const input = z.object({ boxId }).strict().parse(await c.req.json());
+    const input = z.object({
+      boxId, files: z.array(z.enum(toolCredentialBootstrap.files)).min(1).max(toolCredentialBootstrap.files.length).optional(),
+    }).strict().parse(await c.req.json());
     const token = c.req.header('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? '';
-    return c.json(await secrets.bootstrapCredentials(input.boxId, token));
+    return c.json(await secrets.bootstrapCredentials(input.boxId, token, input.files));
   });
   app.post('/api/tool-runtime/authorize', async c => {
     const input = z.object({ boxId, tool, args: z.array(z.string().max(8192)).max(32) }).strict().parse(await c.req.json());

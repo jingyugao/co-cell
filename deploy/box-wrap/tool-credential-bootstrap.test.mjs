@@ -54,7 +54,7 @@ test('installs native credentials, retries only incomplete HOME setup, and prese
   assert.deepEqual(logs, ['Git/MySQL credential bootstrap unavailable']);
   responseFiles = { '.git-credentials': Buffer.from(gitCredentials).toString('base64') };
   await bootstrapToolCredentials(config);
-  assert.equal(logs.at(-1), 'Git/MySQL credential bootstrap incomplete');
+  assert.equal(logs.at(-1), 'Credential bootstrap: git ready, mysql missing');
   assert.equal((await stat(join(home, '.git-credentials'))).mode & 0o777, 0o600);
   const git = await new Promise((resolve, reject) => {
     const command = execFile('git', ['credential', 'fill'], { env }, (error, stdout) => error ? reject(error) : resolve(stdout));
@@ -62,6 +62,13 @@ test('installs native credentials, retries only incomplete HOME setup, and prese
   });
   assert.match(git, /username=fixture-user\npassword=fixture-token/);
 
+  const marker = join(home, '.cocell-tool-credentials-v1');
+  const state = JSON.parse(await readFile(marker, 'utf8'));
+  assert.equal(state['.git-credentials'], 'ready');
+  assert.equal(state['.mylogin.cnf'], 'missing');
+  await bootstrapToolCredentials(config);
+  assert.equal(requests.length, 2);
+  await writeFile(marker, JSON.stringify({ ...state, retryAt: 0 }));
   await writeFile(join(home, '.git-credentials'), 'user change\n');
   responseFiles['.mylogin.cnf'] = mysqlBytes.toString('base64');
   await bootstrapToolCredentials(config);
@@ -75,5 +82,48 @@ test('installs native credentials, retries only incomplete HOME setup, and prese
   assert.match(stdout, /--user=fixture --host=db\.example\.test --port=3307/);
   assert.equal((await exec('git', ['config', '--global', '--get-all', 'credential.helper'], { env })).stdout,
     'cache\nstore --file "$HOME/.git-credentials"\n');
-  assert.deepEqual(requests, Array.from({ length: 3 }, () => ['POST', wire.path, 'Bearer ' + token, { boxId: 'test-box' }]));
+  assert.deepEqual(requests.map(r => r.slice(0, 3)), Array(3).fill(['POST', wire.path, 'Bearer ' + token]));
+  assert.deepEqual(requests.map(r => r[3]), [{ boxId: 'test-box' }, { boxId: 'test-box' },
+    { boxId: 'test-box', files: ['.mylogin.cnf'] }]);
+});
+
+test('missing Git leaves local authentication intact and does not re-fetch MySQL on restart', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'cocell-mysql-only-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GIT_TERMINAL_PROMPT: '0' };
+  const local = join(home, 'local-store');
+  await writeFile(local, gitCredentials, { mode: 0o600 });
+  await exec('git', ['config', '--global', 'credential.helper', 'store --file=' + local], { env });
+  const before = await readFile(join(home, '.gitconfig'));
+  const logs = [], requests = [];
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    requests.push(JSON.parse(Buffer.concat(parts).toString()));
+    res.end(JSON.stringify({ '.mylogin.cnf': Buffer.from('fixture').toString('base64') }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const config = { home, assignedBoxId: 'test-box', signal: new AbortController().signal,
+    log: message => logs.push(message),
+    identity: () => ({ boxId: 'test-box', url: 'http://127.0.0.1:' + server.address().port, token: 'a'.repeat(64) }) };
+  const path = process.env.PATH;
+  await bootstrapToolCredentials(config);
+  await bootstrapToolCredentials(config);
+  assert.equal(process.env.PATH, path);
+  assert.deepEqual(requests, [{ boxId: 'test-box' }]);
+  assert.deepEqual(logs, ['Credential bootstrap: git missing, mysql ready']);
+  assert.deepEqual(await readFile(join(home, '.gitconfig')), before);
+  assert.equal(await readFile(join(home, '.mylogin.cnf'), 'utf8'), 'fixture');
+  const marker = join(home, '.cocell-tool-credentials-v1');
+  assert.equal((await stat(marker)).mode & 0o777, 0o600);
+  const git = await new Promise((resolve, reject) => {
+    const command = execFile('git', ['credential', 'fill'], { env }, (error, stdout) => error ? reject(error) : resolve(stdout));
+    command.stdin.end('protocol=https\nhost=git.example.test\n\n');
+  });
+  assert.match(git, /username=fixture-user\npassword=fixture-token/);
+  await writeFile(marker, '1\n');
+  await bootstrapToolCredentials(config);
+  assert.equal(requests.length, 1);
 });

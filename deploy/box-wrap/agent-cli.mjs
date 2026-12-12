@@ -150,7 +150,7 @@ async function run(kind, args) {
   }
 }
 
-if (process.argv[1] && await realpath(process.argv[1]).catch(() => '') === fileURLToPath(import.meta.url)) {
+if (!import.meta.cocellBundle && process.argv[1] && await realpath(process.argv[1]).catch(() => '') === fileURLToPath(import.meta.url)) {
   try {
     await run(process.argv[2], process.argv.slice(3));
   } catch {

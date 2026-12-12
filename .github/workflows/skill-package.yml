@@ -1,0 +1,48 @@
+name: Package CoCell skill
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+      - name: Build and smoke-test the installable package
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build:cli
+          node dist/cocell.mjs --help
+          tar -czf co-cell-skill.tar.gz skill/SKILL.md skill/install.sh dist/cocell.mjs
+          export HOME="$(mktemp -d)"
+          tar -xzf co-cell-skill.tar.gz -C "$HOME"
+          sh "$HOME/skill/install.sh"
+          "$HOME/.local/bin/cocell" --help
+      - name: Publish and print install command
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_SHA:0:12}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" co-cell-skill.tar.gz --clobber
+          else
+            gh release create "$tag" co-cell-skill.tar.gz --target "$GITHUB_SHA" --title "CoCell skill $tag" --notes "Built from $GITHUB_SHA"
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/co-cell-skill.tar.gz"
+          sed "s|INSTALL_URL|$url|" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          ```sh
+          (set -e; d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; curl -fsSL INSTALL_URL -o "$d/pkg.tgz"; tar -xzf "$d/pkg.tgz" -C "$d"; sh "$d/skill/install.sh")
+          ```
+          EOF

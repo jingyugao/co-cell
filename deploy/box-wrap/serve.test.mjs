@@ -107,10 +107,10 @@ if (modes === 'codex') {
       assert.equal(req.method, 'POST');
       assert.equal(req.url, '/api/tool-runtime/bootstrap');
       assert.equal(req.headers.authorization, 'Bearer ' + bootstrapToken);
-      assert.deepEqual(JSON.parse(Buffer.concat(parts).toString()), { boxId });
+      assert.deepEqual(JSON.parse(Buffer.concat(parts).toString()), bootstraps ? { boxId, files: ['.git-credentials'] } : { boxId });
       bootstraps++;
       res.end(JSON.stringify({
-        '.git-credentials': Buffer.from(gitCredentials).toString('base64'),
+        ...(bootstraps > 1 && { '.git-credentials': Buffer.from(gitCredentials).toString('base64') }),
         '.mylogin.cnf': Buffer.from('mysql fixture').toString('base64'),
       }));
     });
@@ -158,12 +158,26 @@ if (modes === 'codex') {
     const agents = await start('', 'co-cell', ['agents', '--help']).exit;
     assert.equal(agents.code, 0, agents.logs);
     assert.match(agents.logs, /^tool\ncocell_tool\nagents\n--cocell-working-directory=\/home\/agent\/workspace\n--help\n/);
+    const wrappers = '/var/lib/cellbox/shared/tools/current/bin';
+    await mkdir(wrappers, { recursive: true });
+    await writeFile(wrappers + '/git', '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+    await mkdir(home + '/bin');
+    await writeFile(home + '/bin/git', '#!/bin/sh\necho "$PATH"\n', { mode: 0o755 });
+    const path = wrappers + ':' + home + '/bin:/usr/bin:/bin';
+    const native = spawnSync('/release/co-cell', ['git', '--version'], { env: { ...process.env, PATH: path }, encoding: 'utf8' });
+    assert.equal(native.status, 0, native.stderr);
+    assert.equal(native.stdout.trim(), path);
     const ready = home + '/ready';
     const instance = start(ready, '/release/co-cell', ['serve'], '');
     t.after(() => instance.child.kill('SIGTERM'));
     await until(() => existsSync(appStartup), 'fake App Server listening');
     assert.equal(bootstraps, 1);
-    assert.equal(await readFile(home + '/.git-credentials', 'utf8'), gitCredentials);
+    assert.ok(!existsSync(home + '/.git-credentials'));
+    assert.ok(!existsSync(home + '/.gitconfig'));
+    const marker = home + '/.cocell-tool-credentials-v1';
+    const state = JSON.parse(await readFile(marker, 'utf8'));
+    assert.equal(state['.mylogin.cnf'], 'ready');
+    assert.equal(state['.git-credentials'], 'missing');
     assert.equal(await readFile(home + '/.mylogin.cnf', 'utf8'), 'mysql fixture');
     assert.equal(attempts, 0);
     assert.ok(!existsSync(ready));
@@ -211,6 +225,8 @@ if (modes === 'codex') {
     const stopped = await instance.exit;
     assert.equal(stopped.code, 0, stopped.logs);
     assert.doesNotMatch(stopped.logs, new RegExp([token, bootstrapToken, 'fixture-token', 'fake-native-credential'].join('|')));
+    assert.match(stopped.logs, /Credential bootstrap: git missing, mysql ready/);
+    assert.doesNotMatch(stopped.logs, /bootstrap incomplete|bootstrap unavailable/);
     assertStopped(engine);
     assertStopped(worker);
     await until(() => gateway.clients.size === 0, 'Gateway socket cleanup');
@@ -229,10 +245,13 @@ if (modes === 'codex') {
     assertStopped((await readPids()).at(-1));
 
     // A native startup error exits nonzero, publishes no ready file and closes ACP.
+    await writeFile(marker, JSON.stringify({ ...state, retryAt: 0 }));
     await writeConfig('exit');
     const failedReady = home + '/failed-ready';
     const failed = await start(failedReady).exit;
     assert.equal(failed.code, 7, failed.logs);
+    assert.equal(bootstraps, 2);
+    assert.equal(await readFile(home + '/.git-credentials', 'utf8'), gitCredentials);
     assert.doesNotMatch(failed.logs, /fake-native-credential/);
     assert.ok(!existsSync(failedReady));
     await assert.rejects(fetch('http://127.0.0.1:4501/health'));

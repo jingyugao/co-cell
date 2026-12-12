@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { link, lstat, open, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { accessSync, constants, statSync } from 'node:fs';
+import { link, lstat, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { toolCredentialBootstrap as wire } from '../../protocol/tool-credential-bootstrap.mjs';
 import { toolRuntimeBoxId } from '../../util/tool-runtime-identity.mjs';
@@ -10,8 +11,18 @@ const exec = promisify(execFile);
 const marker = '.cocell-tool-credentials-v1';
 const gitHelper = 'store --file "$HOME/.git-credentials"';
 
-export function nativeToolPath(path = process.env.PATH || '/usr/local/bin:/usr/bin:/bin') {
-  return path.split(':').filter(directory => directory !== '/var/lib/cellbox/shared/tools/current/bin').join(':');
+// Skip our dispatch wrapper for this lookup only. Keep PATH intact for child tools.
+export function nativeExecutable(name) {
+  for (const directory of (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin').split(':')) {
+    if (resolve(directory) === '/var/lib/cellbox/shared/tools/current/bin') continue;
+    const file = resolve(directory, name);
+    try {
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
+    }
+  }
 }
 
 async function readIdentity(signal) {
@@ -70,11 +81,13 @@ async function responseFiles(response) {
   }
 }
 
-async function fetchFiles(origin, boxId, token, signal) {
+async function fetchFiles(origin, boxId, token, signal, names) {
+  /** @type {import('../../protocol/tool-credential-bootstrap.mjs').ToolCredentialBootstrapRequest} */
+  const request = names.length === wire.files.length ? { boxId } : { boxId, files: names };
   const response = await fetch(new URL(wire.path, origin), {
     method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-    body: JSON.stringify({ boxId }),
+    body: JSON.stringify(request),
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
@@ -84,17 +97,47 @@ async function fetchFiles(origin, boxId, token, signal) {
 }
 
 async function configureGit(home, signal) {
-  const options = { env: { ...process.env, HOME: home, PATH: nativeToolPath() }, timeout: 2000, signal };
-  const { stdout } = await exec('git', ['config', '--global', '--get-all', 'credential.helper'], options)
+  const git = nativeExecutable('git');
+  if (!git) throw new Error('Native Git unavailable');
+  const options = { env: { ...process.env, HOME: home }, timeout: 2000, signal };
+  const { stdout } = await exec(git, ['config', '--global', '--get-all', 'credential.helper'], options)
     .catch(error => { if (error.code === 1 && !error.stderr) return { stdout: '' }; throw error; });
   const helpers = stdout.trimEnd().split('\n');
   if (!helpers.includes(gitHelper) && !helpers.includes('store'))
-    await exec('git', ['config', '--global', '--add', 'credential.helper', gitHelper], options);
+    await exec(git, ['config', '--global', '--add', 'credential.helper', gitHelper], options);
+}
+
+// A successful response may omit credentials the operator hasn't provisioned yet.
+const retryDelay = 60 * 60 * 1000;
+
+async function readState(path) {
+  if (!await regularFile(path)) return {};
+  const data = await readFile(path, 'utf8');
+  if (data.trim() === '1') return { '.git-credentials': 'ready', '.mylogin.cnf': 'ready' };
+  try {
+    const state = JSON.parse(data);
+    if (state && wire.files.every(name => ['ready', 'missing', 'failed'].includes(state[name]))) return state;
+  } catch { /* Rebuild a damaged marker from existing files. */ }
+  return {};
+}
+
+async function saveState(path, state) {
+  const temporary = path + '-' + randomUUID();
+  try {
+    await writeFile(temporary, JSON.stringify(state) + '\n', { flag: 'wx', mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
 }
 
 export async function bootstrapToolCredentials({ home, assignedBoxId, signal, log, identity = readIdentity }) {
   try {
-    if (await regularFile(join(home, marker))) return;
+    const path = join(home, marker);
+    const state = await readState(path);
+    const pending = wire.files.filter(name => state[name] !== 'ready' &&
+      !(state[name] === 'missing' && state.retryAt > Date.now()));
+    if (!pending.length) return;
     const config = await identity(signal);
     if (config?.token === undefined) return;
     const boxId = toolRuntimeBoxId(config.boxId);
@@ -102,22 +145,35 @@ export async function bootstrapToolCredentials({ home, assignedBoxId, signal, lo
     if (!boxId || (assignedBoxId && assignedBoxId !== boxId) || !/^[a-f0-9]{64}$/.test(config.token) ||
         !['http:', 'https:'].includes(origin.protocol) || origin.href !== origin.origin + '/')
       throw new Error('Invalid bootstrap identity');
-    const installed = await Promise.all(wire.files.map(name => regularFile(join(home, name))));
-    const files = installed.every(Boolean) ? {} : await fetchFiles(origin, boxId, config.token, signal);
-    const ready = await Promise.allSettled(wire.files.map(async (name, index) => {
-      const value = files[name];
-      if (!installed[index]) {
-        if (typeof value !== 'string') return false;
-        const bytes = Buffer.from(value, 'base64');
-        if (!bytes.length || bytes.length > wire.maxFileBytes || bytes.toString('base64') !== value ||
-            !await installFile(join(home, name), bytes)) return false;
+    const needed = [];
+    for (const name of pending) {
+      if (!await regularFile(join(home, name))) needed.push(name);
+    }
+    const files = needed.length ? await fetchFiles(origin, boxId, config.token, signal, needed) : {};
+    for (const name of pending) {
+      try {
+        if (needed.includes(name)) {
+          if (!Object.hasOwn(files, name)) {
+            state[name] = 'missing';
+            state.retryAt = Date.now() + retryDelay;
+            continue;
+          }
+          const value = files[name];
+          if (typeof value !== 'string') throw new Error('Invalid credential payload');
+          const bytes = Buffer.from(value, 'base64');
+          if (!bytes.length || bytes.length > wire.maxFileBytes || bytes.toString('base64') !== value ||
+              !await installFile(join(home, name), bytes)) throw new Error('Invalid credential file');
+        }
+        if (name === '.git-credentials') await configureGit(home, signal);
+        state[name] = 'ready';
+      } catch {
+        state[name] = 'failed';
       }
-      if (name === '.git-credentials') await configureGit(home, signal);
-      return true;
-    }));
-    if (ready.every(result => result.status === 'fulfilled' && result.value) &&
-        await installFile(join(home, marker), '1\n')) return;
-    log('Git/MySQL credential bootstrap incomplete');
+    }
+    if (!wire.files.some(name => state[name] === 'missing')) delete state.retryAt;
+    await saveState(path, state);
+    if (!signal.aborted && wire.files.some(name => state[name] !== 'ready'))
+      log(`Credential bootstrap: git ${state['.git-credentials']}, mysql ${state['.mylogin.cnf']}`);
   } catch {
     if (!signal.aborted) log('Git/MySQL credential bootstrap unavailable');
   }

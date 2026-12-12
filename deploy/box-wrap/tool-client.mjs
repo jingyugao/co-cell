@@ -3,7 +3,7 @@ import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, write
 import { join } from 'node:path';
 import { encodeWorkingDirectory } from '../../util/tool-working-directory.mjs';
 
-import { bootstrapToolCredentials, nativeToolPath } from './tool-credential-bootstrap.mjs';
+import { bootstrapToolCredentials, nativeExecutable } from './tool-credential-bootstrap.mjs';
 
 const [name, ...input] = process.argv.slice(2);
 function readCatalog() {
@@ -32,9 +32,10 @@ if (builtin === 'serve') {
     }
   }
 } else if (builtin === 'git' || builtin === 'mysql') {
-  const result = spawnSync(builtin, name === 'help' ? ['--help'] : input, {
-    stdio: 'inherit', env: { ...process.env, PATH: nativeToolPath() },
-  });
+  const executable = nativeExecutable(builtin);
+  const result = executable
+    ? spawnSync(executable, name === 'help' ? ['--help'] : input, { stdio: 'inherit' })
+    : { error: { code: 'ENOENT' } };
   if (result.error) console.error(`Native ${builtin} is unavailable: ${result.error.code}`);
   if (result.signal) process.kill(process.pid, result.signal);
   else process.exitCode = result.status ?? 1;

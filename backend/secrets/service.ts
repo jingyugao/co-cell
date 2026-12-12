@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import type { ToolAuthorization, ToolCatalogEntry } from '../../protocol/secret-types.js';
-import { toolCredentialBootstrap } from '../../protocol/tool-credential-bootstrap.mjs';
+import { toolCredentialBootstrap, type ToolCredentialBootstrapRequest } from '../../protocol/tool-credential-bootstrap.mjs';
 import { HttpError } from '../../util/errors.js';
 import type { DynamicTools } from '../tools/service.js';
 import { ToolScripts } from '../tools/scripts.js';
@@ -76,14 +76,15 @@ export class SecretService {
       .update(JSON.stringify(['cocell-tool-bootstrap', boxId, identity.projectId, identity.generation]))
       .digest('hex');
   }
-  async bootstrapCredentials(boxId: string, token: string) {
+  async bootstrapCredentials(boxId: string, token: string,
+    requested: ToolCredentialBootstrapRequest['files'] = toolCredentialBootstrap.files) {
     const identity = /^[a-f0-9]{64}$/.test(token) ? await this.repository.runtime(boxId) : null;
     const expected = identity && this.runtimeBootstrapToken(boxId, identity);
     if (!expected || !timingSafeEqual(Buffer.from(token), Buffer.from(expected)))
       throw new HttpError(403, '无效的 Box bootstrap 凭据');
     const homes = this.homes;
     if (!homes) throw new HttpError(503, '原生凭据存储不可用');
-    const files = await Promise.all(toolCredentialBootstrap.files.map(async name => {
+    const files = await Promise.all(toolCredentialBootstrap.files.filter(name => requested.includes(name)).map(async name => {
       const bytes = await homes.read(name, toolCredentialBootstrap.maxFileBytes);
       return bytes?.length ? [[name, bytes.toString('base64')]] : [];
     }));

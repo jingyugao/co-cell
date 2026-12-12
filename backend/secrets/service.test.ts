@@ -183,9 +183,9 @@ test('bootstrap accepts only the bound Box identity and returns only native Git/
   app.onError((error, c) => error instanceof HttpError ? c.json({ error: error.message }, error.status as 403) : c.text('Unexpected error', 500));
   installOperatorAccess(app, { publicUrl: 'https://web.example.test', token: 'x'.repeat(32), projects: () => [] });
   installSecretRoutes(app, service, () => true);
-  const request = (credential: string) => app.request('http://broker.example.test' + toolCredentialBootstrap.path, {
+  const request = (credential: string, files?: string[]) => app.request('http://broker.example.test' + toolCredentialBootstrap.path, {
     method: 'POST', headers: { authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ boxId: box }),
+    body: JSON.stringify({ boxId: box, files }),
   });
   assert.equal((await request(service.runtimeCatalogToken(box)!)).status, 403);
   assert.equal((await request(service.runtimeBootstrapToken('another-box', identity)!)).status, 403);
@@ -193,6 +193,7 @@ test('bootstrap accepts only the bound Box identity and returns only native Git/
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await response.json(), { '.git-credentials': git.toString('base64'), '.mylogin.cnf': mysql.toString('base64') });
+  assert.deepEqual(await (await request(token, ['.git-credentials'])).json(), { '.git-credentials': git.toString('base64') });
   await repository.forgetRuntime(box);
   assert.equal((await request(token)).status, 403);
 });

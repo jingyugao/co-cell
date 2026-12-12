@@ -1,7 +1,7 @@
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import { selectHarness } from '../shared-files/harness.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, chmod, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SandboxExtension, SandboxLifecycleContext } from '@co-cell/sandbox';
 import type { CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
@@ -187,6 +187,14 @@ export class SandboxRuntimeConfig {
         }
         const catalogToken = this.options.secrets.runtimeCatalogToken(boxId);
         const config: ToolHomeRuntimeConfig = { mode: 'home', boxId, url: this.options.toolBrokerUrl, catalogToken };
+        if (sharedDataRoot) {
+          // Older Boxes never opt in during a reconcile. Retain eligibility for
+          // an enrolled Box across retries and cold recovery.
+          const creating = box.phase === 'staged' && ['create', 'restore'].includes(context.action);
+          const enrolled = creating || await this.hasBootstrapIdentity(boxId);
+          if (enrolled) config.bootstrapToken = this.options.secrets.runtimeBootstrapToken(boxId,
+            { projectId: credentialProjectId, generation: revision });
+        }
         if (enableConnector || binding) config.connector = await connector!.provision({ boxId, projectId: credentialProjectId, boxGeneration: generation });
         slots = { cocell_tool_runtime: Buffer.from(JSON.stringify(config)) };
         // Publish durable source state even when the historical delivery digest
@@ -258,6 +266,15 @@ export class SandboxRuntimeConfig {
   private sourcePath(boxId: string) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(boxId)) throw new Error('Invalid Box identity');
     return join(this.options.sharedDataRoot!, 'runtime', 'tool-configs', `${boxId}.json`);
+  }
+
+  private async hasBootstrapIdentity(boxId: string) {
+    const previous = await readFile(this.sourcePath(boxId), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (previous === undefined) return false;
+    try { return Boolean((JSON.parse(previous) as ToolHomeRuntimeConfig | null)?.bootstrapToken); }
+    catch (error) { if (error instanceof SyntaxError) return false; throw error; }
   }
 
   private connectorMarker(boxId: string) {

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -97,6 +98,28 @@ if (modes === 'codex') {
     await mkdir(runtime + '/connectors', { recursive: true });
     await writeFile(runtime + '/connectors/' + boxId, '');
     await writeConfig('ignore-term');
+    const bootstrapToken = 'a'.repeat(64);
+    const gitCredentials = 'https://agent:fixture-token@git.example.test\n';
+    let bootstraps = 0;
+    const broker = createServer(async (req, res) => {
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      assert.equal(req.method, 'POST');
+      assert.equal(req.url, '/api/tool-runtime/bootstrap');
+      assert.equal(req.headers.authorization, 'Bearer ' + bootstrapToken);
+      assert.deepEqual(JSON.parse(Buffer.concat(parts).toString()), { boxId });
+      bootstraps++;
+      res.end(JSON.stringify({
+        '.git-credentials': Buffer.from(gitCredentials).toString('base64'),
+        '.mylogin.cnf': Buffer.from('mysql fixture').toString('base64'),
+      }));
+    });
+    broker.listen(0, '127.0.0.1');
+    await new Promise(resolve => broker.once('listening', resolve));
+    t.after(() => new Promise(resolve => broker.close(resolve)));
+    await writeFile(home + '/bootstrap-identity', JSON.stringify({
+      url: 'http://127.0.0.1:' + broker.address().port, boxId, token: bootstrapToken,
+    }));
 
     let attempts = 0;
     const clients = [], messages = [];
@@ -139,6 +162,9 @@ if (modes === 'codex') {
     const instance = start(ready, '/release/co-cell', ['serve'], '');
     t.after(() => instance.child.kill('SIGTERM'));
     await until(() => existsSync(appStartup), 'fake App Server listening');
+    assert.equal(bootstraps, 1);
+    assert.equal(await readFile(home + '/.git-credentials', 'utf8'), gitCredentials);
+    assert.equal(await readFile(home + '/.mylogin.cnf', 'utf8'), 'mysql fixture');
     assert.equal(attempts, 0);
     assert.ok(!existsSync(ready));
 
@@ -184,7 +210,7 @@ if (modes === 'codex') {
     instance.child.kill('SIGTERM');
     const stopped = await instance.exit;
     assert.equal(stopped.code, 0, stopped.logs);
-    assert.doesNotMatch(stopped.logs, new RegExp(token + '|fake-native-credential'));
+    assert.doesNotMatch(stopped.logs, new RegExp([token, bootstrapToken, 'fixture-token', 'fake-native-credential'].join('|')));
     assertStopped(engine);
     assertStopped(worker);
     await until(() => gateway.clients.size === 0, 'Gateway socket cleanup');
@@ -196,6 +222,7 @@ if (modes === 'codex') {
     const unbound = start(home + '/unbound-ready', 'co-cell', ['serve'], '');
     t.after(() => unbound.child.kill('SIGTERM'));
     await until(() => existsSync(home + '/unbound-ready'), 'unbound restart');
+    assert.equal(bootstraps, 1);
     assert.equal(attempts, 3);
     unbound.child.kill('SIGINT');
     assert.equal((await unbound.exit).code, 0);

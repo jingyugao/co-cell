@@ -7,6 +7,7 @@ import { parseServiceHost } from '../projects/service-host.js';
 import { MemoryPreviewGrantStore, type PreviewGrantStore } from './preview-grants.js';
 import { isPublicPwaAsset } from '../../util/pwa-assets.js';
 import { connectorV1 } from '../../protocol/runtime-connector.js';
+import { toolCredentialBootstrap } from '../../protocol/tool-credential-bootstrap.mjs';
 
 const COOKIE = 'cocell_operator';
 export const PREVIEW_COOKIE = '__Host-cocell_preview';
@@ -186,7 +187,7 @@ export function installOperatorAccess(app: Hono, options: OperatorAccessOptions)
     const path = new URL(c.req.url).pathname;
     // Sandbox wrappers call these endpoints through the Kubernetes service host.
     // Runtime routes validate Box identity and project tool grants themselves.
-    if (c.req.method === 'POST' && (path === '/api/tool-runtime/authorize' || path === '/api/tool-runtime/catalog')) return next();
+    if (c.req.method === 'POST' && (path === '/api/tool-runtime/authorize' || path === '/api/tool-runtime/catalog' || path === toolCredentialBootstrap.path)) return next();
     const requestHost = (c.req.header('host') ?? new URL(c.req.url).host).toLowerCase();
     if (requestHost !== host) {
       let target = resolvePreviewHost?.(requestHost);

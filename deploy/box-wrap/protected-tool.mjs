@@ -118,7 +118,12 @@ async function runtimeConfig(config) {
   const base = new URL(config.url);
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || base.pathname !== '/')
     throw new Error('Invalid broker origin');
-  return { base, boxId, catalogToken: config.catalogToken };
+  return { base, boxId, catalogToken: config.catalogToken, bootstrapToken: config.bootstrapToken };
+}
+
+export async function printBootstrapIdentity() {
+  const { base, boxId, bootstrapToken } = await runtimeConfig();
+  process.stdout.write(JSON.stringify(bootstrapToken ? { boxId, url: base.origin, token: bootstrapToken } : {}));
 }
 
 export async function printBoxConnectorCredential() {

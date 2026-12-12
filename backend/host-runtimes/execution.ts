@@ -3,6 +3,7 @@ import { constants as bufferConstants } from 'node:buffer';
 import { z } from 'zod';
 import type { AgentKind, Session, Settings, Turn } from '../../protocol/types.js';
 import type { UserInputRequest } from '../../protocol/user-input-types.js';
+import { claudeAcpPermissionMode, normalizePermissionMode } from '../../protocol/permission-modes.js';
 import { claudeHistoryCursorPrefix, claudeHistoryFragment, claudeTerminalState, type HostExecutionOperation, type NativeConversationPage } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import { mapAppServerTurn } from '../execution/container-runtime.js';
@@ -14,9 +15,10 @@ import { claudeBackgroundLog, claudeBackgroundTasks, type ClaudeBackgroundLogReq
 
 export const registeredHostModel = { model: 'WSL 默认', modelEntryId: 'host-connector' };
 
-export function registeredHostSettings(settings: Settings, cwd: string): Settings {
+export function registeredHostSettings(settings: Settings, cwd: string, agentKind?: AgentKind): Settings {
   return { ...settings, ...registeredHostModel, executionMode: 'local', workingDirectory: cwd,
-    sandboxMode: 'workspace-write', networkAccessEnabled: false, permissionMode: undefined };
+    sandboxMode: 'workspace-write', networkAccessEnabled: false,
+    permissionMode: agentKind === 'claude-code' ? normalizePermissionMode(settings.permissionMode, agentKind) : undefined };
 }
 
 export function stableHostId(...parts: string[]) {
@@ -105,6 +107,7 @@ export class RegisteredHostExecution {
   async submit(session: Session, prompt: string, requestId: string, selected?: ModelSelection) {
     const result = verify(acceptedTurn, await this.request(session, { action: 'submit', sessionId: session.id, agentKind: session.agentKind ?? 'codex',
       prompt, requestId, ...(selected && { claudeConfig: claudeModelRequest(selected) }),
+      ...(session.agentKind === 'claude-code' && { claudePermissionMode: claudeAcpPermissionMode(session.settings.permissionMode) }),
       ...(session.agentKind !== 'claude-code' && isNativeCodexModel(session.settings) && { codexModel: session.settings.model }) }));
     if (result.nativeId) {
       if (session.threadId && session.threadId !== result.nativeId) throw new HttpError(409, 'Host 原生会话绑定与保存记录不符');
@@ -116,7 +119,8 @@ export class RegisteredHostExecution {
   async answer(session: Session, turnId: string, inputId: string, answers: string[], selected?: ModelSelection) {
     await this.request(session, { action: 'answer', sessionId: session.id, agentKind: session.agentKind ?? 'codex',
       requestId: stableHostId(session.id, turnId, inputId), turnId, inputId, answers,
-      ...(selected && { claudeConfig: claudeModelRequest(selected) }) });
+      ...(selected && { claudeConfig: claudeModelRequest(selected) }),
+      ...(session.agentKind === 'claude-code' && { claudePermissionMode: claudeAcpPermissionMode(session.settings.permissionMode) }) });
   }
 
   async backgroundTasks(session: Session, signal: AbortSignal, log?: ClaudeBackgroundLogRequest) {

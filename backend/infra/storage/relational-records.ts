@@ -135,7 +135,8 @@ export function sessionValues(session: Session): unknown[] {
 export function sessionFromRow(row: Record<string, unknown>): Session {
   const executionMode = String(row.execution_mode) as NonNullable<Session['settings']['executionMode']>;
   const agentKind = row.agent_kind === 'claude-code' ? 'claude-code' : 'codex';
-  const permissionMode = executionMode === 'sandbox' ? normalizePermissionMode(row.permission_mode ?? undefined, agentKind) : undefined;
+  const permissionMode = executionMode === 'sandbox' || agentKind === 'claude-code' && row.project_id != null
+    ? normalizePermissionMode(row.permission_mode ?? undefined, agentKind) : undefined;
   const storedEffort = String(row.model_reasoning_effort);
   const [modelReasoningEffort, claudeEffort] = row.agent_kind === 'claude-code' ? storedEffort.split(':', 2) : [storedEffort];
   const session: Session = {

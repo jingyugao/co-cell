@@ -151,7 +151,8 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       return c.json({ ...config, models: modelOptions.map(option => option.model), modelOptions, claudeModelOptions,
         defaults: registeredHostSettings(config.defaults, project.workingDirectory),
         claudeDefaults: registeredHostModel, capabilities: { ...config.capabilities, codex: engines.includes('codex'),
-          claudeCode: engines.includes('claude-code'), nativeWebSocket: false, sandboxPreviews: false } });
+          claudeCode: engines.includes('claude-code'), claudePermissionModes: nativeClaude?.supportsPermissionModes,
+          nativeWebSocket: false, sandboxPreviews: false } });
     }
     if (project?.hostExecution === 'unavailable') return c.json({ ...config, models: [], modelOptions: [], claudeModelOptions: [],
       capabilities: { ...config.capabilities, codex: false, claudeCode: false, nativeWebSocket: false, sandboxPreviews: false } });

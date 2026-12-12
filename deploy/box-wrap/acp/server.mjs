@@ -417,10 +417,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   }
   async function configureWorker(worker, { model, effort, permissionMode }) {
     if (model) await worker.rpc('session/set_config_option', { sessionId: worker.sessionId, configId: 'model', value: model });
-    if (!worker.initialized || permissionMode !== undefined || worker.permissionMode !== undefined) {
-      await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: permissionMode ?? 'bypassPermissions' });
-      worker.permissionMode = permissionMode;
-    }
+    await worker.rpc('session/set_mode', { sessionId: worker.sessionId, modeId: permissionMode ?? 'bypassPermissions' });
+    worker.permissionMode = permissionMode;
     if (effort && (effort !== 'default' || worker.effort)) {
       await worker.rpc('session/set_config_option', { sessionId: worker.sessionId, configId: 'effort', value: effort });
       worker.effort = effort === 'default' ? undefined : effort;

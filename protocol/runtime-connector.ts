@@ -9,6 +9,7 @@ export const connectorV1 = {
   workspaceProjectIdHeader: 'x-cocell-workspace-project-id',
   executionHeader: 'x-cocell-connector-execution',
   modelsHeader: 'x-cocell-connector-models',
+  permissionModesHeader: 'x-cocell-connector-permission-modes',
   backgroundTasksHeader: 'x-cocell-connector-background-tasks',
   pairingCodes: '/api/runtimes/pairing-codes',
   heartbeatMs: 10_000,
@@ -73,6 +74,7 @@ const claudeConfig = z.strictObject({
     ANTHROPIC_DEFAULT_OPUS_MODEL: envValue.optional(),
   }),
 });
+const claudePermissionMode = z.enum(['default', 'acceptEdits', 'plan', 'bypassPermissions']).optional();
 export const nativeConversationImport = z.strictObject({ agentKind: hostAgentKind, sourceNativeId: z.uuid(), requestId: z.uuid() });
 export const MAX_NATIVE_IMPORT_BATCH = 12;
 export const nativeConversationImportBatch = z.strictObject({ confirmed: z.literal(true), conversations: z.array(nativeConversationImport)
@@ -112,12 +114,13 @@ export const executionOperation = z.discriminatedUnion('action', [
   conversation.extend({ action: z.literal('claude-background-log'), agentKind: z.literal('claude-code'), nativeId: z.uuid().optional(),
     taskId: claudeBackgroundTaskId, ...claudeBackgroundLogQuery.shape }),
   conversation.extend({ action: z.literal('claude-reattach'), agentKind: z.literal('claude-code'), ...claudeReattach.shape }),
-  mutation.extend({ action: z.literal('submit'), prompt: z.string().min(1).max(200_000), claudeConfig: claudeConfig.optional(),
+  mutation.extend({ action: z.literal('submit'), prompt: z.string().min(1).max(200_000), claudeConfig: claudeConfig.optional(), claudePermissionMode,
     codexModel: z.string().min(1).max(200).optional() }),
   mutation.extend({ action: z.literal('stop') }),
   mutation.extend({ action: z.literal('answer'), turnId: z.string().min(1).max(191), inputId: z.string().min(1).max(191),
-    answers: z.array(z.string().min(1).max(20_000)).min(1).max(10), claudeConfig: claudeConfig.optional() }),
-]).refine(value => (!('claudeConfig' in value && value.claudeConfig) || value.agentKind === 'claude-code')
+    answers: z.array(z.string().min(1).max(20_000)).min(1).max(10), claudeConfig: claudeConfig.optional(), claudePermissionMode }),
+]).refine(value => (!('claudeConfig' in value && value.claudeConfig || 'claudePermissionMode' in value && value.claudePermissionMode)
+  || value.agentKind === 'claude-code')
   && (!('codexModel' in value && value.codexModel) || value.agentKind === 'codex'));
 export type HostExecutionOperation = z.infer<typeof executionOperation>;
 export const readsClaudeBackground = (action: HostExecutionOperation['action']) =>

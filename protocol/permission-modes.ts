@@ -15,3 +15,9 @@ export function normalizePermissionMode(value: unknown, agentKind?: AgentKind): 
   const modes: readonly PermissionMode[] = agentKind ? permissionModes[agentKind] : allPermissionModes;
   return modes.find(mode => mode === value) ?? 'default';
 }
+
+export function claudeAcpPermissionMode(value: unknown) {
+  const mode = normalizePermissionMode(value, 'claude-code');
+  if (mode === 'manual') return 'default';
+  return mode === 'default' ? undefined : mode;
+}

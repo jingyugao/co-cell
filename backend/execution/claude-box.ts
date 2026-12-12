@@ -5,7 +5,7 @@ import type { Session, SessionStatus, Turn } from '../../protocol/types.js';
 import { HttpError, redactCredentials } from '../../util/errors.js';
 import type { ClaudeModelSettings } from '../../deploy/box-wrap/acp/model-settings.mjs';
 import { claudeBackgroundLog, claudeBackgroundPath, claudeBackgroundTasks, type ClaudeBackgroundLogRequest } from '../../protocol/claude-background-tasks.js';
-import { normalizePermissionMode } from '../../protocol/permission-modes.js';
+import { claudeAcpPermissionMode } from '../../protocol/permission-modes.js';
 
 /** Reserved for the project-local ACP host. Browser previews must never route to this port. */
 export const CLAUDE_HOST_PORT = 4501;
@@ -172,8 +172,7 @@ export class ClaudeBoxClient {
   private async sendModelRequest(box: string, session: Session, action: 'turns' | 'answers' | 'reconcile',
     selected: ModelSelection | undefined, input: Record<string, unknown>) {
     const effort = session.settings.claudeEffort;
-    const mode = normalizePermissionMode(session.settings.permissionMode, 'claude-code');
-    const permissionMode = mode === 'manual' ? 'default' : mode === 'default' ? undefined : mode;
+    const permissionMode = claudeAcpPermissionMode(session.settings.permissionMode);
     const explicitEffort = Boolean(effort && effort !== 'default');
     const capabilities = explicitEffort || permissionMode ? await this.health(box) : undefined;
     if (explicitEffort && capabilities?.supportsEffort !== true)

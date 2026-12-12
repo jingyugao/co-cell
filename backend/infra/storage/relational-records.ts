@@ -51,7 +51,7 @@ export function projectValues(project: Project): unknown[] {
     project.imageSelection?.selectionPolicy === 'latest' ? 'latest' : project.imageSelection?.versionId ?? null,
     project.imageSelection?.version ?? null, project.imageSelection?.templateId ?? null,
     project.imageSelection?.revisionId ?? null, project.imageSelection?.image ?? null, project.imageSelection?.migrationRequired ? 1 : 0,
-    json(project.sandboxOperation), json(project.sandboxBackup),
+    json(project.sandboxRequests ? { ...project.sandboxOperation, requests: project.sandboxRequests } : project.sandboxOperation), json(project.sandboxBackup),
     json(project.latestBackup), json(project.remoteArchives), json((project.pendingSandboxCleanup ?? []).map(s => ({
       id: s.id, ownerKey: s.ownerKey, mounts: s.mounts, homeVolumeId: s.homeVolumeId, phase: s.phase,
       generation: s.generation, operationId: s.operationId, lastActiveAt: s.lastActiveAt, pausedAt: s.pausedAt,
@@ -61,6 +61,8 @@ export function projectValues(project: Project): unknown[] {
     project.agentProfileId === 'default' ? null : project.agentProfileId ?? null, project.workspaceId ?? null, project.runtimeId ?? null, json(project.coordinator)];
 }
 export function projectFromRow(row: Record<string, unknown>): Project {
+  const stored = fromJson<(NonNullable<Project['sandboxOperation']> & { requests?: Project['sandboxRequests'] }) | null>(row.sandbox_operation_json, null);
+  const { requests, ...operation } = stored ?? {};
   const mounts = fromJson<SandboxMount[]>(row.mounts_json, []);
   const boxId = row.current_box_id ? String(row.current_box_id) : undefined;
   const sandbox: SandboxState | undefined = boxId ? {
@@ -100,7 +102,8 @@ export function projectFromRow(row: Record<string, unknown>): Project {
     ...(row.sandbox_owner_key ? { sandboxOwnerKey: String(row.sandbox_owner_key) } : {}),
     ...(iso(row.sandbox_reclaimed_at) ? { sandboxReclaimedAt: iso(row.sandbox_reclaimed_at)! } : {}),
     ...(iso(row.sandbox_artifacts_cleaned_at) ? { sandboxArtifactsCleanedAt: iso(row.sandbox_artifacts_cleaned_at)! } : {}),
-    ...(fromJson<Project['sandboxOperation']>(row.sandbox_operation_json, undefined) ? { sandboxOperation: fromJson(row.sandbox_operation_json, undefined) } : {}),
+    ...(stored ? { sandboxOperation: operation as Project['sandboxOperation'] } : {}),
+    ...(requests ? { sandboxRequests: requests } : {}),
     ...(fromJson<Project['sandboxBackup']>(row.sandbox_backup_json, undefined) ? { sandboxBackup: fromJson(row.sandbox_backup_json, undefined) } : {}),
     ...(fromJson<Project['latestBackup']>(row.latest_backup_json, undefined) ? { latestBackup: fromJson(row.latest_backup_json, undefined) } : {}),
     ...(fromJson<Project['remoteArchives']>(row.remote_archives_json, undefined) ? { remoteArchives: fromJson(row.remote_archives_json, undefined) } : {}),

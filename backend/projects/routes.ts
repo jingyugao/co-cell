@@ -60,7 +60,7 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
     return projectOperationResponse(c, await manager.rebuildProjectSandbox(c.req.param('id'), input.imageVersionId));
   });
   app.post('/api/projects/:id/sandbox/create', async c => projectOperationResponse(c,
-    await manager.createProjectSandbox(c.req.param('id'))));
+    await manager.createProjectSandbox(c.req.param('id'), c.req.header('Idempotency-Key'))));
   app.post('/api/projects/:id/sandbox/restore', async c => {
     const input = projectRestoreRequest.parse(await optionalJson(c));
     return projectOperationResponse(c, await manager.restoreProjectSandbox(c.req.param('id'), input.imageVersionId));
@@ -74,11 +74,11 @@ export function installProjectsRoutes(app: Hono, manager: ProjectRoutesManager,
   app.post('/api/projects/:id/sandbox/resume', async c => {
     const id = c.req.param('id');
     if (c.req.header('Accept')?.split(',').some(type => type.trim().split(';')[0] === 'text/event-stream'))
-      return resumeStream(c, observe => manager.resumeProjectSandbox(id, undefined, observe));
-    return projectOperationResponse(c, await manager.resumeProjectSandbox(id, c.req.raw.signal));
+      return resumeStream(c, observe => manager.resumeProjectSandbox(id, undefined, observe, c.req.header('Idempotency-Key')));
+    return projectOperationResponse(c, await manager.resumeProjectSandbox(id, c.req.raw.signal, undefined, c.req.header('Idempotency-Key')));
   });
-  app.post('/api/projects/:id/sandbox/checkpoint', async c => projectOperationResponse(c, await manager.checkpointProjectSandbox(c.req.param('id'))));
-  app.post('/api/projects/:id/sandbox/release', async c => projectOperationResponse(c, await manager.releaseProjectSandbox(c.req.param('id'))));
+  app.post('/api/projects/:id/sandbox/checkpoint', async c => projectOperationResponse(c, await manager.checkpointProjectSandbox(c.req.param('id'), c.req.header('Idempotency-Key'))));
+  app.post('/api/projects/:id/sandbox/release', async c => projectOperationResponse(c, await manager.releaseProjectSandbox(c.req.param('id'), c.req.header('Idempotency-Key'))));
   app.post('/api/projects/:id/sandbox/refresh-runtime', async c => {
     const raw = await c.req.text();
     let body: unknown;

@@ -1,4 +1,5 @@
 import { traced, traceEvent, type SandboxReleaseObservation } from '@co-cell/sandbox';
+import { ProjectBoxes, boxRef, type BoxRequest } from './box-protocol.js';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Project, ProjectSandboxOperation } from '../../protocol/types.js';
@@ -16,7 +17,7 @@ import { BackupCatalogUnavailable } from '../sandboxes/cellbox-volume-backups.js
 import { sandboxMounts } from '../../util/sandbox-mounts.js';
 import type { ProjectResumeObserver } from '../../protocol/resume-types.js';
 
-type OperationOptions = { harnessRevision?: string; useExistingBackup?: boolean; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver;
+type OperationOptions = { request?: BoxRequest; harnessRevision?: string; useExistingBackup?: boolean; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver;
   automaticArchiveAttempt?: number; releaseObservation?: SandboxReleaseObservation };
 
 const target = (project: Project): WorkspaceTarget => ({ id: project.id, projectId: project.id,
@@ -38,7 +39,14 @@ export class ProjectSandboxOperations {
     detached: (id: string) => Promise<void>;
     released?: (id: string) => Promise<void>;
     logger?: Pick<RuntimeLog, 'write'>;
-  }) {}
+  }) {
+    this.boxes = new ProjectBoxes(deps.projects, deps.runtime, {
+      save: deps.saveSandbox,
+      run: (id, kind, request, onResumeProgress) => this.run(id, kind, { request, onResumeProgress }),
+    });
+  }
+
+  readonly boxes: ProjectBoxes;
 
   private async phase(id: string, phase: string) {
     const scoped = this.context.getStore();
@@ -126,11 +134,11 @@ export class ProjectSandboxOperations {
       && project.sandboxOperation.status === 'failed' && project.sandboxOperation.errorCode === 'BUSY') {
       await this.deps.projects.updateSandboxBackup(id, { ...project.sandboxBackup, errorCode: 'BUSY' }, project.sandboxBackup.id);
     }
-    const operation: ProjectSandboxOperation = { ...previous, id: previous?.id ?? randomUUID(), kind, phase: '提交操作', status: 'running',
+    const operation: ProjectSandboxOperation = { ...previous, ...options.request, id: previous?.id ?? randomUUID(), kind, phase: '提交操作', status: 'running',
       error: undefined, errorCode: undefined, cleanupError: undefined,
       ...(options.automaticArchiveAttempt === undefined ? {} : { automaticArchiveAttempt: options.automaticArchiveAttempt }),
       ...(selection?.selection ? { imageSelection: selection.selection } : {}), updatedAt: new Date().toISOString() };
-    await this.deps.projects.updateSandboxOperation(id, operation);
+    if (!await this.deps.projects.updateSandboxOperation(id, operation)) return;
     const started = Date.now();
     const perform = async () => {
       try {
@@ -152,7 +160,7 @@ export class ProjectSandboxOperations {
       } catch (error) {
         const detail = operationError(error);
         Object.assign(operation, { status: detail.unknown ? 'unknown' : 'failed', error: detail.message, errorCode: detail.code,
-          phase: detail.unknown ? '请求结果未知' : operation.phase, updatedAt: new Date().toISOString() });
+          phase: detail.unknown ? '结果待确认' : operation.phase, updatedAt: new Date().toISOString() });
         await this.deps.projects.updateSandboxOperation(id, { ...operation });
         void this.deps.logger?.write({ event: 'sandbox.operation_failed', projectId: id, operationId: operation.id, kind, error });
         throw error;
@@ -170,8 +178,11 @@ export class ProjectSandboxOperations {
     const project = this.context.getStore()!.project;
     if (!project.sandbox || !this.deps.runtime.resume) throw new HttpError(409, '项目没有可恢复的 Sandbox');
     await this.phase(id, '恢复运行');
-    const operationId = this.context.getStore()!.operation.id;
-    await this.deps.runtime.resume(target(project), undefined, event => onProgress?.({ ...event, operationId }));
+    const operation = this.context.getStore()!.operation;
+    await this.deps.runtime.resume(target(project), undefined, event => {
+      if (event.remoteOperationId) operation.remoteOperationId = event.remoteOperationId;
+      onProgress?.({ ...event, operationId: operation.id });
+    });
   }
 
   private async create(id: string) {
@@ -179,17 +190,17 @@ export class ProjectSandboxOperations {
     const project = projects.get(id);
     if (project.status === 'archived') throw new HttpError(409, '已归档项目须从备份恢复');
     await this.phase(id, '创建并准备环境');
-    let expectedId = project.sandbox?.id ?? null;
+    let expected = boxRef(project.sandbox);
     await runtime.rebuild(target(project), async sandbox => {
-      await this.deps.saveSandbox(id, sandbox, false, undefined, expectedId);
-      expectedId = sandbox.id;
+      await this.boxes.setBinding(id, expected, boxRef(sandbox), sandbox);
+      expected = boxRef(sandbox);
     });
     const candidate = projects.get(id).sandbox;
     if (!candidate) throw new Error('创建操作没有返回 Sandbox');
     await this.phase(id, '验证环境');
     if (!runtime.verifySandbox) throw new HttpError(503, 'Sandbox 不支持就绪验证');
     await runtime.verifySandbox(candidate);
-    await this.deps.saveSandbox(id, { ...candidate, status: 'ready' }, false);
+    await this.boxes.setBinding(id, expected, boxRef(candidate), { ...candidate, status: 'ready' });
   }
 
   private async release(id: string, expected?: SandboxReleaseObservation) {
@@ -199,7 +210,8 @@ export class ProjectSandboxOperations {
     await this.phase(id, '释放运行环境并保留磁盘');
     const sandbox = await this.deps.runtime.release(target(project), expected);
     this.context.getStore()!.operation.result = { sandbox };
-    await this.deps.projects.releaseSandbox(id, sandbox);
+    this.context.getStore()!.operation.remoteOperationId = sandbox.operationId;
+    await this.boxes.setBinding(id, boxRef(project.sandbox), null, sandbox);
     await this.deps.released?.(id);
   }
 
@@ -374,7 +386,7 @@ export class ProjectSandboxOperations {
     const boundVolumes = new Set((sandboxMounts(candidate) ?? []).map(mount => mount.volumeId));
     for (const mount of project.sandboxMounts ?? sandboxMounts(project.sandbox ?? {}) ?? [])
       if (!boundVolumes.has(mount.volumeId)) await projects.rememberVolumeCleanup(id, mount.volumeId);
-    await this.deps.saveSandbox(id, { ...candidate, status: 'ready' }, true, restoredProject.imageSelection, project.sandbox?.id ?? null);
+    await this.boxes.setBinding(id, boxRef(project.sandbox), boxRef(candidate), { ...candidate, status: 'ready' }, true, restoredProject.imageSelection);
     await this.phase(id, '清理旧 Sandbox');
     await this.cleanup(id, false, new Set(project.sandbox ? [project.sandbox.id] : []));
   }

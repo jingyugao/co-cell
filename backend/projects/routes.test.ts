@@ -411,9 +411,12 @@ test('rebuild endpoint returns the newly bound Sandbox for an archived project',
 test('resume endpoint returns 200 after its operation reaches a terminal state', async () => {
   const app = new Hono();
   installProjectsRoutes(app, {
-    resumeProjectSandbox: async (id: string) => ({ id, sandbox: { id: 'same-sandbox', status: 'ready' } }) as never,
+    resumeProjectSandbox: async (id: string, _signal: AbortSignal, _progress: unknown, key: string) => {
+      assert.equal(key, 'wake-1');
+      return { id, sandbox: { id: 'same-sandbox', status: 'ready' } };
+    },
   } as unknown as Parameters<typeof installProjectsRoutes>[1]);
-  const response = await app.request('/api/projects/project-to-resume/sandbox/resume', { method: 'POST' });
+  const response = await app.request('/api/projects/project-to-resume/sandbox/resume', { method: 'POST', headers: { 'Idempotency-Key': 'wake-1' } });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { id: 'project-to-resume', sandbox: { id: 'same-sandbox', status: 'ready' } });
 });

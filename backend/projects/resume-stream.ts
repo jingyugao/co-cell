@@ -35,7 +35,13 @@ export function resumeStream(c: Context, resume: (observe: ProjectResumeObserver
     try {
       observe({ stage: 'received' });
       const project = await resume(observe);
-      send('complete', project);
+      const receipt = project.sandboxOperation;
+      if (receipt?.requestId && receipt.status !== 'succeeded') {
+        const failure: ProjectResumeError = { ...timing(), code: receipt.errorCode,
+          outcome: receipt.status === 'failed' ? 'failed' : 'unknown',
+          status: 502, message: receipt.error ?? receipt.phase };
+        send('error', failure);
+      } else send('complete', project);
     } catch (error) {
       const provider = providerError(error);
       const failure: ProjectResumeError = { ...timing(),

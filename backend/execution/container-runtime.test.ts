@@ -199,7 +199,7 @@ test('health verification checks the mounted App Server without executing in the
   let probes = 0;
   const reader = { waitUntilReady: async () => { probes++; throw new Error('probe failed'); } } as unknown as AppServerReader;
   const provider = {
-    getInfo: async () => ({ state: 'running' }),
+    getInfo: async () => ({ sandboxId: 'box-one', state: 'running', metadata: { ownerKey: 'project:one' } }),
     connect: async () => { assert.fail('health verification must not resume a box'); },
     connectForSetup: async () => { assert.fail('health verification must not execute in the box'); },
   } as unknown as SandboxProvider;
@@ -207,6 +207,7 @@ test('health verification checks the mounted App Server without executing in the
     paths: { root: '/workspace', node: '/node' }, appServer: async () => ({ url: 'ws://test' }), appServerReader: reader,
     prepareRemote: async () => { assert.fail('health verification must not initialize or distribute configuration'); },
   });
+  await assert.rejects(runtime.verifySandbox({ id: 'box-one', ownerKey: 'project:other', template: 'image', status: 'starting', workingDirectory: '/workspace' }, 50), /所有者不匹配/);
   await assert.rejects(runtime.verifySandbox({ id: 'box-one', template: 'image', status: 'starting', workingDirectory: '/workspace' }, 50), /probe failed/);
   assert.equal(probes, 1);
 });

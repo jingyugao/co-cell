@@ -1,4 +1,5 @@
 import type { ProjectImageSelection } from '../../protocol/image-types.js';
+import { boxRef, sameBox, previousRequest } from './box-protocol.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project, ProjectStatus, ProjectType, Settings } from '../../protocol/types.js';
@@ -252,6 +253,16 @@ export class ProjectService {
       if (expectedId !== undefined && project.sandboxOperation?.id !== expectedId) return;
       // An older task may finish after a new request has been recorded.
       if (operation?.status !== 'running' && project.sandboxOperation?.id !== operation?.id) return;
+      const old = project.sandboxOperation;
+      if (operation?.status === 'running' && operation.id !== old?.id) {
+        if (operation.requestId) {
+          const request = { requestId: operation.requestId, expectedBoxRef: operation.expectedBoxRef ?? null };
+          if (previousRequest(project, request, operation.kind)) return;
+          if (!sameBox(boxRef(project.sandbox), request.expectedBoxRef))
+            throw new HttpError(409, '项目 Sandbox 引用已变化');
+        }
+        if (old?.requestId) (project.sandboxRequests ??= []).push(old);
+      }
       project.sandboxOperation = operation;
       applied = true;
     });

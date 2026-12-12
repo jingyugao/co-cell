@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, statSync } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, link, lstat, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { toolCredentialBootstrap as wire } from '../../protocol/tool-credential-bootstrap.mjs';
@@ -12,6 +12,9 @@ const marker = '.cocell-tool-credentials-v1';
 const sshKey = '.ssh/id_ed25519';
 const knownHosts = '.ssh/known_hosts';
 const gitHosts = ['github.com', 'lab.yuebai.site'];
+const githubEndpoint = '[ssh.github.com]:443';
+const pinnedHosts = [...gitHosts, githubEndpoint];
+const githubConfig = Buffer.from('Host github.com\n  HostName ssh.github.com\n  Port 443\n');
 const fileMode = name => name === knownHosts ? 0o644 : 0o600;
 const gitHelper = 'store --file "$HOME/.git-credentials"';
 
@@ -134,7 +137,7 @@ async function missingHosts(path, signal) {
   const keygen = nativeExecutable('ssh-keygen');
   if (!keygen) throw new Error('Native ssh-keygen unavailable');
   const missing = [];
-  for (const host of gitHosts) {
+  for (const host of pinnedHosts) {
     try {
       await exec(keygen, ['-F', host, '-f', path], { timeout: 2000, signal });
     } catch (error) {
@@ -149,8 +152,11 @@ async function missingHosts(path, signal) {
 async function installHosts(path, bytes, signal) {
   const lines = bytes.toString('utf8').split('\n');
   const exists = await regularFile(path, 0o644);
-  const missing = exists ? await missingHosts(path, signal) : gitHosts;
+  const missing = exists ? await missingHosts(path, signal) : pinnedHosts;
   if (!missing.length) return;
+  // OpenSSH looks up the destination host and port after applying HostName.
+  const github = lines.find(line => line.startsWith('github.com ssh-ed25519 '));
+  if (github) lines.push(github.replace('github.com', githubEndpoint));
   const pins = missing.map(host => lines.find(line => line.startsWith(host + ' ssh-ed25519 ')));
   if (pins.some(pin => !pin)) throw new Error('Missing SSH host key');
   const content = pins.join('\n') + '\n';
@@ -201,6 +207,9 @@ export async function bootstrapToolCredentials({ home, assignedBoxId, signal, lo
   try {
     const path = join(home, marker);
     const state = await readState(path);
+    // Recheck the alternate host pin once for Boxes provisioned before Git used native SSH.
+    if (!state.gitSSHRoute && state[sshKey] === 'ready' && state[knownHosts] === 'ready')
+      delete state[knownHosts];
     // Older markers used one deadline for Git and MySQL.
     const retryAt = Object.fromEntries(wire.files.filter(name => state[name] === 'missing')
       .map(name => [name, typeof state.retryAt === 'number' ? state.retryAt : state.retryAt?.[name]]));
@@ -259,10 +268,15 @@ export async function bootstrapToolCredentials({ home, assignedBoxId, signal, lo
     }
     if (sshPending.length && state[sshKey] === 'ready' && state[knownHosts] === 'ready') {
       try {
-        if (!nativeExecutable('ssh')) throw new Error('Native SSH unavailable');
+        await access('/usr/bin/ssh', constants.X_OK);
         await checkKey(join(home, sshKey), signal);
+        const sshConfig = join(home, '.ssh/config');
+        if (!await regularFile(sshConfig, 0o644) && !await installFile(sshConfig, githubConfig, 0o600))
+          throw new Error('Unsafe SSH config');
+        await ensureGitConfig(home, signal, 'core.sshCommand', '/usr/bin/ssh');
         for (const host of gitHosts)
           await ensureGitConfig(home, signal, 'url.git@' + host + ':.insteadOf', 'https://' + host + '/');
+        state.gitSSHRoute = true;
       } catch {
         state[sshKey] = 'failed';
       }

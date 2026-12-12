@@ -149,7 +149,7 @@ test('upgrades a partial marker, preserves user SSH keys and configures both Git
     const parts = [];
     for await (const part of req) parts.push(part);
     requests.push(JSON.parse(Buffer.concat(parts).toString()).files);
-    res.end(JSON.stringify({ '.ssh/id_ed25519': requests.length === 3 ? Buffer.from('invalid').toString('base64') : privateKey,
+    res.end(JSON.stringify({ '.ssh/id_ed25519': requests.length === 4 ? Buffer.from('invalid').toString('base64') : privateKey,
       '.ssh/known_hosts': requests.length === 1 ? 'invalid!' : Buffer.from(known).toString('base64') }));
   });
   server.listen(0, '127.0.0.1');
@@ -166,14 +166,34 @@ test('upgrades a partial marker, preserves user SSH keys and configures both Git
   await bootstrapToolCredentials(config);
   assert.deepEqual(requests[1], ['.ssh/known_hosts']);
   assert.equal((await stat(hosts)).mode & 0o777, 0o644);
-  assert.equal(await readFile(hosts, 'utf8'), known);
+  const routed = known + '[ssh.github.com]:443 ' + publicKey;
+  const sshConfig = join(ssh, 'config');
+  const route = 'Host github.com\n  HostName ssh.github.com\n  Port 443\n';
+  assert.equal(await readFile(hosts, 'utf8'), routed);
+  assert.equal(await readFile(sshConfig, 'utf8'), route);
+  assert.equal((await stat(sshConfig)).mode & 0o777, 0o600);
+  // Simulate the ready marker and files left by the previous release.
+  await writeFile(hosts, known);
+  await rm(sshConfig);
+  await exec('git', ['config', '--global', '--unset', 'core.sshCommand'], { env });
+  await writeFile(marker, JSON.stringify({ ...previous, '.ssh/id_ed25519': 'ready', '.ssh/known_hosts': 'ready' }));
+  await bootstrapToolCredentials(config);
+  assert.equal(await readFile(hosts, 'utf8'), routed);
+  assert.equal(await readFile(sshConfig, 'utf8'), route);
+  assert.deepEqual(requests[2], ['.ssh/known_hosts']);
+  const before = await stat(marker);
+  await bootstrapToolCredentials(config);
+  assert.equal((await stat(marker)).ino, before.ino);
+  await writeFile(sshConfig, 'Host custom\n  Port 2222\n');
   await rm(key);
   await exec('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
   const userKey = await readFile(key);
   await writeFile(marker, JSON.stringify(previous));
   await bootstrapToolCredentials(config);
+  assert.equal(await readFile(sshConfig, 'utf8'), 'Host custom\n  Port 2222\n');
+  assert.equal((await exec('git', ['config', '--global', '--get-all', 'core.sshCommand'], { env })).stdout, '/usr/bin/ssh\n');
   assert.ok(userKey.equals(await readFile(key)));
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
   for (const domain of domains) {
     const url = 'https://' + domain + '/group/repo.git';
     assert.equal((await exec('git', ['ls-remote', '--get-url', url], { env })).stdout, 'git@' + domain + ':group/repo.git\n');
@@ -185,9 +205,9 @@ test('upgrades a partial marker, preserves user SSH keys and configures both Git
   await writeFile(marker, JSON.stringify(previous));
   await bootstrapToolCredentials(config);
   await assert.rejects(stat(key), { code: 'ENOENT' });
-  assert.equal(await readFile(hosts, 'utf8'), 'other.example ' + publicKey + known);
+  assert.equal(await readFile(hosts, 'utf8'), 'other.example ' + publicKey + routed);
   await bootstrapToolCredentials(config);
-  assert.deepEqual(requests[3], ['.ssh/id_ed25519']);
+  assert.deepEqual(requests[4], ['.ssh/id_ed25519']);
   assert.ok(await readFile(key, 'base64') === privateKey);
   assert.ok(!logs.join('').includes(privateKey));
 });

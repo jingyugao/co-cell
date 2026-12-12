@@ -30,7 +30,8 @@ test('operator CLI observes without waking, yields on contention and continues t
   await once(daemon, 'listening');
   const methods: string[] = [];
   const turns = [{ id: 'first', status: 'completed', items: [{ type: 'agentMessage', text: 'private' }] }];
-  let conflict = false, paused = true, wrongHistory = false;
+  let conflict: 'thread/read' | 'thread/resume' | undefined;
+  let paused = true, wrongHistory = false;
   daemon.on('connection', socket => socket.on('message', raw => {
     const { method, params, id } = JSON.parse(raw.toString());
     if (method === 'initialized') return;
@@ -38,7 +39,7 @@ test('operator CLI observes without waking, yields on contention and continues t
     if (method === 'initialize') return reply({});
     methods.push(method);
     assert.equal(params.threadId, threadId);
-    if (method === 'thread/resume' && conflict)
+    if (method === conflict)
       return socket.send(JSON.stringify({ id, error: { code: -32600, message: 'active writer' } }));
     if (method === 'turn/start') {
       turns.push({ id: 'second', status: 'inProgress', items: params.input });
@@ -86,24 +87,36 @@ test('operator CLI observes without waking, yields on contention and continues t
   assert.equal(JSON.stringify(status).includes('private'), false);
   await assert.rejects(cli('takeover-kill', '--force', '--expected', status.snapshot, '--reason', 'stuck'), /共享 daemon/);
   assert.equal(methods.pop(), 'thread/read');
+  const local = (...args: string[]) => cli('takeover', '--to', 'local', ...args);
   const take = () => cli('takeover', '--to', 'client', '--prompt', 'continue');
   turns[0].status = 'inProgress';
   await assert.rejects(take(), /first/);
-  assert.deepEqual(methods, ['thread/read', 'thread/read']);
+  await assert.rejects(local('--prompt', 'continue'), /HTTP 409.*first/);
+  assert.deepEqual(methods, ['thread/read', 'thread/read', 'thread/read']);
   turns[0].status = 'completed';
-  conflict = true;
-  await assert.rejects(take(), /active writer/);
-  conflict = false;
+  for (const method of ['thread/read', 'thread/resume'] as const) {
+    conflict = method;
+    await assert.rejects(local(), /HTTP 409.*active writer/);
+  }
+  conflict = undefined;
   wrongHistory = true;
   await assert.rejects(take(), /历史/);
   wrongHistory = false;
-  const local = (...args: string[]) => cli('takeover', '--to', 'local', ...args);
+  // A Host claim with the same native ID belongs to another project.
+  const bindings = join(home, '.config', 'cocell', 'execution', 'bindings');
+  await mkdir(bindings, { recursive: true });
+  const file = join(bindings, 'codex-' + threadId + '.json');
+  const claim = JSON.stringify({ kind: 'codex', nativeId: threadId, projectId: randomUUID(), sessionId: randomUUID() });
+  await writeFile(file, claim, { mode: 0o600 });
   const resumed = await local();
+  assert.equal(resumed.to, 'local');
+  assert.equal(resumed.boxId, sandbox.id);
   assert.equal(resumed.threadId, threadId);
   assert.equal(resumed.occupancy, 'idle');
   const continued = await local('--expected', resumed.snapshot, '--prompt', 'continue');
   assert.equal(continued.submittedTurnId, 'second');
   assert.equal(continued.threadId, threadId);
+  assert.equal(await readFile(file, 'utf8'), claim);
   assert.deepEqual(methods.slice(-7), ['thread/read', 'thread/resume', 'thread/read',
     'thread/read', 'thread/resume', 'thread/read', 'turn/start']);
   assert.equal(turns[1].items[0].text, 'continue');
@@ -249,9 +262,14 @@ wire_api="responses"
     reader = connect();
     const session = { projectId: 'p', id: 's', threadId, settings: { executionMode: 'sandbox', workingDirectory: home } } as Session;
     const project = { id: 'p', sandbox: { id: 'box', status: 'ready' } } as Project;
-    const result = await runTakeover('p', 's', { action: 'takeover', to: 'client', prompt: 'continue' }, signal, {
+    const local = (request: TakeoverRequest) => runTakeover('p', 's', request, signal, {
       lookup: async () => ({ session, project }), observe: async box => box, reader,
     });
+    const claim = await local({ action: 'takeover', to: 'local' });
+    assert.equal(claim.threadId, threadId);
+    assert.ok(claim.snapshot);
+    assert.equal(requests.length, 1);
+    const result = await local({ action: 'takeover', to: 'local', expected: claim.snapshot, prompt: 'continue' });
     assert.equal(await waitCompleted(2), result.submittedTurnId);
     assert.equal(requests.length, 2);
     assert.ok(requests[1].includes(marker));

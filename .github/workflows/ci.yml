@@ -1,0 +1,27 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck and build
+        run: pnpm build
+      - name: Node unit tests
+        run: |
+          shopt -s globstar
+          node --import tsx --test \
+            backend/{access,agent-builder,sandboxes,skills}/*.test.ts \
+            fe/**/*.test.ts packages/sandbox/src/**/*.test.ts \
+            protocol/*.test.ts util/*.test.ts

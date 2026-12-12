@@ -187,6 +187,7 @@ for proxy in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
 done
 echo "Building ${image} for linux/amd64 with the local Docker cache"
 docker build --platform linux/amd64 "${build_args[@]}" --file "$dockerfile" --tag "$image" .
+bash deploy/scripts/k8s/test-web-startup.sh "$image"
 echo "Publishing ${image} to ${registry_endpoint}"
 digest="$(docker push "$image" | awk -v tag="${image_tag}:" '$1 == tag && $2 == "digest:" {print $3}')"
 if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then

@@ -521,6 +521,44 @@ test('a delayed project detail read cannot overwrite a completed wake', async ({
   await expect(page.locator('.project-entry-status')).toHaveCount(0);
 });
 
+test('composer pastes and drops images and sends their uploaded paths', async ({ page, ui }) => {
+  await ui.complete('paused');
+  await page.route('**/api/sessions/old-session/images', async route => {
+    const form = await new Response(route.request().postDataBuffer(), {
+      headers: { 'Content-Type': route.request().headers()['content-type'] },
+    }).formData();
+    const image = form.get('image');
+    await route.fulfill({ status: 201, json: { name: image.name, path: '/workspace/' + image.name } });
+  });
+  await openSavedWorkspace(page, 'old-session');
+  await expect(page.getByRole('button', { name: '添加图片' })).toBeEnabled();
+  await ui.editor.fill('检查图片');
+  const transfer = name => ui.editor.evaluate(async (editor, name) => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'clipboard text');
+    if (name) {
+      const png = await new Promise(resolve => document.createElement('canvas').toBlob(resolve));
+      data.items.add(new File([png], name, { type: png.type }));
+    }
+    const options = { bubbles: true, cancelable: true };
+    const event = name === 'drop.png'
+      ? new DragEvent('drop', { ...options, dataTransfer: data })
+      : new ClipboardEvent('paste', { ...options, clipboardData: data });
+    editor.dispatchEvent(event);
+    return event.defaultPrevented;
+  }, name);
+  expect(await transfer(null)).toBe(false);
+  for (const name of ['paste.png', 'drop.png']) {
+    expect(await transfer(name)).toBe(true);
+    await expect(page.getByRole('button', { name: '移除 ' + name })).toBeVisible();
+  }
+  await ui.send.click();
+  await expect.poll(() => ui.submissions).toEqual([{
+    prompt: '检查图片', images: ['/workspace/paste.png', '/workspace/drop.png'],
+  }]);
+  await expect(page.locator('.attachments')).toHaveCount(0);
+});
+
 test('uploading a file in a paused session waits for readiness', async ({ page, ui }) => {
   let uploads = 0;
   await page.route('**/api/sessions/old-session/images', async route => {

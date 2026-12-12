@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { randomUUID } from 'node:crypto';
+import { execHelp, runExec } from './project-exec.ts';
+import { projectRuntimeType } from '../util/project-sandbox.ts';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, open, opendir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
@@ -380,7 +382,32 @@ async function runProjectCommand(args: string[]) {
 }
 
 try {
-  if (['takeover', 'takeover-status', 'takeover-kill'].includes(process.argv[2])) {
+  if (process.argv[2] === '--proj') {
+    await runExec(process.argv.slice(3), async server => {
+      if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
+      const origin = serverOrigin(server ?? process.env.COCELL_SERVER_URL ?? (await readIdentity())?.server);
+      return {
+        root: join(configDir, 'exec', createHash('sha256').update(origin).digest('hex')),
+        request: (path, body) => operatorRequest(origin, path, body),
+        async localDirectory(project) {
+          if (project.status && project.status !== 'active') throw new Error('项目未激活');
+          await privateDirectory(configDir);
+          if (projectRuntimeType(project) === 'local' && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname)
+              && isAbsolute(project.workingDirectory)) return directory(project.workingDirectory);
+          const identity = await readIdentity(origin);
+          if (identity && identity.runtimeId === project.runtimeId) {
+            for await (const scope of localScopes(new Set())) {
+              if (scope.projectId === project.id && scope.workspaceId === project.workspaceId && scope.path === project.workingDirectory) {
+                await authorizeExecution(scope, new Set());
+                return scope.path;
+              }
+            }
+          }
+          throw new Error('项目未绑定本机工作区，不支持跨机器执行');
+        },
+      };
+    });
+  } else if (['takeover', 'takeover-status', 'takeover-kill'].includes(process.argv[2])) {
     await runTakeoverCommand(process.argv[2], process.argv.slice(3));
   } else if (process.argv[2] === 'project') {
     await runProjectCommand(process.argv.slice(3));
@@ -388,7 +415,7 @@ try {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
       options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + takeoverHelp);
+    if (values.help) console.log('cocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + takeoverHelp + '\n' + execHelp);
     else if (command === 'register' && path && !extra.length) await register(path, values.name, origin);
     else if (command === 'up' && !path && !values.name) await up(origin);
     else throw new Error('用法：cocell register <path> [--name NAME] [--server URL] 或 cocell up');

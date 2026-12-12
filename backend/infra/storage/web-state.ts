@@ -37,6 +37,7 @@ export interface WebStateStore {
   /** The synchronous mutation runs against the latest project in a short transaction. */
   mutateProject(id: string, mutate: (current: Project) => void): Promise<Project>;
   saveProject(project: Project, previous?: Project): Promise<void>; saveSession(session: Session, previous?: Session, metadataOnly?: boolean): Promise<void>;
+  touchSession(id: string, threadId: string, at: string): Promise<void>;
   replaceSessionTitle?(id: string, threadId: string, expected: string, title: string): Promise<boolean>;
   saveInputRequest?(request: InputRequestRecord): Promise<void>; listInputRequests?(sessionId: string): Promise<InputRequestRecord[]>;
   /** Deduplication, projection, notifications and result reads share one transaction. */
@@ -418,6 +419,11 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     if (previous && previous.id !== session.id) return Promise.reject(new HttpError(409, '不能将记录基线用于其他记录'));
     return this.saveSessionRelational(session, previous, metadataOnly || session.settings.executionMode === 'sandbox');
   }
+  async touchSession(id: string, threadId: string, at: string) {
+    const stamp = date(at);
+    await this.pool.execute('UPDATE sessions SET updated_at=? WHERE id=? AND thread_id=? AND updated_at<?',
+      [stamp, id, threadId, stamp]);
+  }
   async replaceSessionTitle(id: string, threadId: string, expected: string, title: string): Promise<boolean> {
     const [result] = await this.pool.execute<ResultSetHeader>(
       'UPDATE sessions SET title=? WHERE id=? AND thread_id=? AND archived_at IS NULL AND BINARY title=BINARY ?',
@@ -458,6 +464,12 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
         if (activeReplies[0]) throw new HttpError(409, '该问题已有待投递或结果未确认的回答');
       }
       await this.upsertInputRequest(connection, request);
+      const activityAt = request.status === 'accepted' ? request.acceptedAt ?? request.createdAt
+        : request.status === 'queued' && request.type === 'question_reply' ? request.createdAt : undefined;
+      if (activityAt) {
+        const stamp = date(activityAt);
+        await connection.query('UPDATE sessions SET updated_at=? WHERE id=? AND updated_at<?', [stamp, request.sessionId, stamp]);
+      }
       if (request.status === 'accepted' && isMainTurn) {
         const threadId = request.params?.threadId;
         if (typeof threadId === 'string' && threadId.length) {
@@ -579,7 +591,7 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     const values = sessionValues(session);
     const updates = cols.slice(1).filter(column => column !== 'agent_kind'
       && (!metadataOnly || (column !== 'status' && column !== 'turn_count' && !column.startsWith('context_'))))
-      .map(column => column === 'turn_count' ? 'turn_count=GREATEST(turn_count,VALUES(turn_count))' : `${column}=VALUES(${column})`).join(',');
+      .map(column => column === 'turn_count' || column === 'updated_at' ? `${column}=GREATEST(${column},VALUES(${column}))` : `${column}=VALUES(${column})`).join(',');
     await executor.query(`INSERT INTO sessions (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON DUPLICATE KEY UPDATE ${updates}`, values);
   }
   private projectMergeShape(project: Project): Project {

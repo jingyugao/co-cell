@@ -325,7 +325,7 @@ export function applyNativeEvent(session: Session, event: NativeBusinessEvent,
   next.turns.sort((left, right) => left.startedAt.localeCompare(right.startedAt));
   next.status = next.turns.some(value => value.status === 'running') ? 'running'
     : next.turns.at(-1)?.status ?? 'idle';
-  next.updatedAt = event.receivedAt;
+  if (Date.parse(event.receivedAt) > Date.parse(next.updatedAt)) next.updatedAt = event.receivedAt;
   const updatedTurn = next.turns.find(value => value.id === turn!.id)!;
   const shouldNotify = event.kind === 'turn' && terminal(updatedTurn.status)
     && !terminal(previousStatus ?? 'running')

@@ -30,10 +30,10 @@ export function stableHostId(...parts: string[]) {
 }
 
 const history = z.object({ nativeId: z.uuid().nullable(), turns: z.array(z.unknown()), nextCursor: z.string().nullish(), status: z.string().optional(),
-  historyRevision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  updatedAt: z.string().optional(), historyRevision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   questions: z.array(z.object({ turnId: z.string(), request: z.custom<UserInputRequest>() })).optional(), claudeTerminal: claudeTerminalState.optional(), title: z.string().max(100).optional() });
 const candidatePage = z.object({ conversations: z.array(z.object({ nativeId: z.uuid(), title: z.string(), updatedAt: z.string() })), nextCursor: z.string().nullish() });
-const binding = z.object({ nativeId: z.uuid(), title: z.string().optional() });
+const binding = z.object({ updatedAt: z.string().optional(), nativeId: z.uuid(), title: z.string().optional() });
 const acceptedTurn = z.object({ nativeId: z.uuid().optional(), turnId: z.string().min(1) });
 
 function verify<T>(schema: z.ZodType<T>, value: unknown) {
@@ -90,7 +90,7 @@ export class RegisteredHostExecution {
       try { snapshot = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(502, 'Host 历史分片无效'); }
       if (snapshot.threadId !== nativeId) throw new HttpError(502, 'Host 历史分片绑定不一致');
       raw = { nativeId, turns: snapshot.turns, nextCursor: snapshot.nextCursor, claudeTerminal: snapshot.claudeTerminal,
-        title: snapshot.title, historyRevision: snapshot.historyRevision };
+        title: snapshot.title, updatedAt: snapshot.updatedAt, historyRevision: snapshot.historyRevision };
     }
     signal?.throwIfAborted();
     const result = verify(history, raw);

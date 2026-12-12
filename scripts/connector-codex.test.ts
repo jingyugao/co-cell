@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -22,6 +22,7 @@ class AppServer extends EventEmitter {
   requests: Array<{ method: string; params: any }> = [];
   responses: unknown[] = [];
   status = 'notLoaded';
+  updatedAt?: number;
   resumeError?: Error;
   historyError?: Error;
   turnError?: Error;
@@ -34,7 +35,7 @@ class AppServer extends EventEmitter {
       { id: otherId, cwd: '/elsewhere', updatedAt: 1 },
     ], nextCursor: null };
     if (method === 'thread/read') return { thread: { id: params.threadId, cwd: params.threadId === nativeId ? cwd : '/elsewhere',
-      status: { type: this.status }, modelProvider: 'native', model: 'local-model' } };
+      updatedAt: this.updatedAt, status: { type: this.status }, modelProvider: 'native', model: 'local-model' } };
     if (method === 'thread/turns/list') {
       if (this.historyError) throw this.historyError;
       return { data: [{ id: 'turn', status: 'inProgress', items: [] }], nextCursor: null };
@@ -63,8 +64,11 @@ test('Codex import and reads preserve native transcript and enforce cwd while a 
   const codex = Reflect.construct(ConnectorCodex, [client, { exitCode: 0, signalCode: null }]) as ConnectorCodex;
   try {
     assert.deepEqual((await codex.discover(cwd)).conversations.map(item => item.nativeId), [nativeId]);
-    assert.equal((await codex.validateImport(cwd, nativeId)).nativeId, nativeId);
-    await codex.history(cwd, nativeId);
+    client.updatedAt = 1_700_000_000;
+    const imported = await codex.validateImport(cwd, nativeId);
+    assert.equal(imported.nativeId, nativeId);
+    assert.equal(imported.updatedAt, '2023-11-14T22:13:20.000Z');
+    assert.equal((await codex.history(cwd, nativeId)).updatedAt, imported.updatedAt);
     assert.ok(client.requests.every(item => ['thread/read', 'thread/list', 'thread/turns/list'].includes(item.method)));
     await assert.rejects(codex.validateImport(cwd, otherId), { code: 'WORKSPACE_DENIED' });
     client.status = 'active';
@@ -203,6 +207,7 @@ test('Claude history crosses the connector limit in bounded fragments without lo
     const client = new RegisteredHostExecution(gateway);
     const result = await client.history({ id: sessionId, projectId, threadId, agentKind: 'claude-code' } as Session, undefined, 20, signal);
     assert.ok(frames > 1);
+    assert.equal(result.updatedAt, (await stat(join(project, threadId + '.jsonl'), { bigint: true })).mtime.toISOString());
     assert.match(result.historyRevision ?? '', /^[a-f0-9]{64}$/);
     assert.equal(result.turns.length, 1);
     assert.equal(result.turns[0].prompt, prompt);

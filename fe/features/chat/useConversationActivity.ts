@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { SESSION_ACTIVITY_BATCH_LIMIT, type SessionActivity, type SessionActivityEntry, type SessionSummary } from '../../../protocol/types';
 import { api } from '../../lib/api';
 
-export function useConversationActivity(items: SessionSummary[], archivedItems: SessionSummary[] = []) {
+export function useConversationActivity(items: SessionSummary[], archivedItems: SessionSummary[] = [],
+  onActivity: (batch: SessionActivityEntry[]) => void) {
   const list = useRef<HTMLElement>(null);
   const [activities, setActivities] = useState<Map<string, SessionActivity>>(new Map());
   const itemIds = JSON.stringify([items.map(item => item.id).sort(), archivedItems.map(item => item.id).sort()]);
@@ -31,7 +32,9 @@ export function useConversationActivity(items: SessionSummary[], archivedItems: 
           if (!query.has('id')) continue;
           const signal = AbortSignal.any?.([controller.signal, AbortSignal.timeout(10_000)]) ?? controller.signal;
           const batch = await api<SessionActivityEntry[]>(`/api/sessions/activity?${query}`, { signal }).catch(() => undefined);
-          if (!controller.signal.aborted && batch) setActivities(previous => {
+          if (controller.signal.aborted || !batch) continue;
+          onActivity(batch);
+          setActivities(previous => {
             let next = previous;
             for (const { sessionId, status, hasPendingInput } of batch) {
               const current = previous.get(sessionId);
@@ -63,7 +66,7 @@ export function useConversationActivity(items: SessionSummary[], archivedItems: 
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [itemIds]);
+  }, [itemIds, onActivity]);
 
   return { list, activities };
 }

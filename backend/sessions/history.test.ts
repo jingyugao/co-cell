@@ -92,6 +92,7 @@ test('Sandbox Claude GET and SSE expose a cursor and older history preserves ste
     installSessionsRoutes(app, manager, {} as AppConfig);
     const path = `/api/sessions/${id}`;
     const latest = await (await app.request(path)).json();
+    assert.equal(latest.updatedAt, turns.at(-1)!.startedAt);
     assert.equal(latest.historyNextCursor, `before:${turns[1].id}`);
     assert.deepEqual(latest.turns, turns.slice(1));
     assert.equal(latest.turnCount, 21);
@@ -107,6 +108,7 @@ test('Sandbox Claude GET and SSE expose a cursor and older history preserves ste
     const page = await app.request(`${path}/turns?cursor=${encodeURIComponent(latest.historyNextCursor)}`);
     assert.equal(page.status, 200);
     assert.deepEqual(await page.json(), { turns: [steer], nextCursor: null });
+    assert.equal((await manager.listStored())[0].updatedAt, latest.updatedAt);
     const events = await app.request(`${path}/events`);
     const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
     const deadline = setTimeout(() => { void reader.cancel(); }, 8000);

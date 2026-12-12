@@ -13,7 +13,7 @@ type Workspace = z.infer<typeof executionWorkspace>;
 type Kind = HostExecutionOperation['agentKind'];
 type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
 type ErrorData = { status: number; code: string; message: string };
-type NativeBinding = { projectId: string; sessionId: string; kind: Kind; nativeId: string; requestId?: string; title?: string };
+type NativeBinding = { projectId: string; sessionId: string; kind: Kind; nativeId: string; requestId?: string; title?: string; updatedAt?: string };
 type OperationRecord = { digest: string; value?: unknown; error?: ErrorData };
 
 export class HostOperationError extends Error {
@@ -245,7 +245,7 @@ export class ConnectorExecution {
         }
         if (snapshot.fragment !== undefined) return { nativeId: snapshot.threadId, fragment: snapshot.fragment, nextFragment: snapshot.nextFragment };
         return { nativeId: snapshot.threadId, turns: snapshot.turns, nextCursor: snapshot.nextCursor ?? null,
-          claudeTerminal: snapshot.claudeTerminal, title: snapshot.title, historyRevision: snapshot.historyRevision };
+          claudeTerminal: snapshot.claudeTerminal, title: snapshot.title, updatedAt: snapshot.updatedAt, historyRevision: snapshot.historyRevision };
       } catch (error) {
         if (!binding && error instanceof HostOperationError && error.code === 'NATIVE_NOT_FOUND') return { nativeId: null, turns: [], nextCursor: null };
         throw error;
@@ -266,7 +266,7 @@ export class ConnectorExecution {
         const { sourceNativeId, sessionId, requestId } = operation;
         if (binding) {
           if (binding.nativeId !== sourceNativeId || binding.requestId !== requestId) throw conflict();
-          return { nativeId: binding.nativeId, title: binding.title };
+          return { nativeId: binding.nativeId, title: binding.title, updatedAt: binding.updatedAt };
         }
         const claim = await readRecord<NativeBinding>(this.bindingFile(kind, sourceNativeId));
         if (claim && (claim.sessionId !== sessionId || claim.projectId !== workspace.projectId || claim.requestId !== requestId)) throw conflict();
@@ -277,8 +277,8 @@ export class ConnectorExecution {
           : await this.claudeCall(workspace, path + '/import', signal, { sourceNativeId });
         if ('nativeId' in result && result.nativeId !== undefined && result.nativeId !== sourceNativeId) throw conflict();
         await this.bind(directory, { projectId: workspace.projectId, sessionId, kind,
-          nativeId: sourceNativeId, requestId, title: result.title });
-        return { nativeId: sourceNativeId, title: result.title };
+          nativeId: sourceNativeId, requestId, title: result.title, updatedAt: result.updatedAt });
+        return { nativeId: sourceNativeId, title: result.title, updatedAt: result.updatedAt };
       }
       const { claudeConfig, ...receipt } = { claudeConfig: undefined, ...operation };
       const permissionMode = 'claudePermissionMode' in operation ? operation.claudePermissionMode : undefined;

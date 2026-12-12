@@ -44,6 +44,7 @@ class MemoryState implements WebStateStore {
     if (index < 0) this.projects.push(structuredClone(value));
     else this.projects[index] = structuredClone(previous ? mergeRecord(previous, value, this.projects[index]) : value);
   }
+  async touchSession() {}
   async saveSession() {}
   async deleteProject(id: string) { this.projects = this.projects.filter(item => item.id !== id); }
   async deleteSession() {}

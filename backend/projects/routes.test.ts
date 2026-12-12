@@ -538,7 +538,7 @@ test('Cellbox registration receives the runtime type while legacy clients can om
   const calls: unknown[] = [];
   const app = new Hono();
   app.onError((error, c) => c.json({}, error instanceof ZodError ? 400 : 500));
-  installProjectsRoutes(app, { async createProject(input: ProjectInput) {
+  installProjectsRoutes(app, { assertSandboxConfigured() {}, async createProject(input: ProjectInput) {
     calls.push(input);
     return { id: 'project', runtimeType: input.runtimeType, type: input.type } as ProjectSummary;
   } } as unknown as Parameters<typeof installProjectsRoutes>[1]);

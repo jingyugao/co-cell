@@ -20,7 +20,7 @@ import type { ProjectArchiveRequest } from '../../protocol/project-lifecycle.js'
 import type { ProjectResumeObserver } from '../../protocol/resume-types.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 
-import { HttpError, redactCredentials } from '../../util/errors.js';
+import { HttpError, redactCredentials, SandboxNotConfiguredError } from '../../util/errors.js';
 import { workspaceFileResult } from '../workspaces/files.js';
 import { holdResponse } from '../../util/http-stream.js';
 import { ProjectService, type ProjectInput, type ProjectUpdate } from '../projects/service.js';
@@ -148,6 +148,7 @@ export class SessionManager {
     this.notifications = notifications;
     this.projects = new ProjectService(state, lifecycleOptions.requirementInfo, undefined, Boolean(coordinator), lifecycleOptions.onProjectCreate);
     this.projectCoordinator = new ProjectCoordinator(state, (id, prompt, images, requestId) => this.startTurn(id, prompt, images, requestId), {
+      assertWritable: project => { if (project.executionMode === 'sandbox') this.assertSandboxConfigured(); },
       prepare: async id => {
         const project = await this.state.getProject(id);
         if (project && !project.workspaceId && project.executionMode === 'sandbox') await this.ensureProjectAwake(id);
@@ -210,6 +211,10 @@ export class SessionManager {
 
 	get remoteArchives() { return this.sandbox?.remoteArchives; }
   private claude?: ClaudeBoxClient;
+  assertSandboxConfigured() {
+    if (!this.sandbox) throw new SandboxNotConfiguredError();
+  }
+
   setClaudeRuntime(client: ClaudeBoxClient) { this.claude = client; }
   private registeredHost?: RegisteredHostExecution;
   setRegisteredHostExecution(runtime: RegisteredHostExecution) { this.registeredHost = runtime; }
@@ -331,6 +336,11 @@ export class SessionManager {
   }
 
   private async sessionMutation<T>(id: string, action: () => Promise<T>, projectAdmission = true): Promise<T> {
+    if (!this.sandbox) {
+      const current = this.sessions.get(id) ?? await this.readMetadata(id);
+      if (current.settings.executionMode === 'sandbox') this.assertSandboxConfigured();
+      if (!this.registeredHostSession(current)) throw new HttpError(403, '本机会话仅供查看历史，请登记 Host Runtime 工作区');
+    }
     if (this.nativeWebSocketEnabled && !this.coordinator) await this.readMetadata(id);
     if (projectAdmission) {
       const session = this.sessions.get(id) ?? await this.state.getSession(id);
@@ -421,14 +431,19 @@ export class SessionManager {
   }
 
   async init() {
-    await this.state.init();
-    await this.projects.init();
+    await this.state.init(Boolean(this.sandbox));
+    await this.projects.init(Boolean(this.sandbox));
     for (const stored of await this.state.listSessions()) {
       const session = this.externalSession(stored) ? sessionMetadata(stored) : stored;
       this.savedSessions.set(session.id, structuredClone(session));
       // Invalid state is reported rather than silently overwriting someone's history.
       if (!session.id || !Array.isArray(session.turns) || !session.settings) {
         throw new Error(`Invalid session state: ${session.id}`);
+      }
+      if (!this.sandbox && (session.settings.executionMode === 'sandbox'
+        || (session.projectId && this.projects.find(session.projectId)?.executionMode === 'sandbox'))) {
+        this.sessions.set(session.id, session);
+        continue;
       }
       let changed = false;
       // Session archives were introduced after the initial JSON format. Use the
@@ -511,6 +526,7 @@ export class SessionManager {
       if (changed) await this.save(session);
       this.sessions.set(session.id, session);
     }
+    if (!this.sandbox) return;
     const recoverable = [...this.sessions.values()].flatMap(session => {
       if (this.externalSession(session)) return [];
       const turn = session.turns.find(turn => this.canRecover(session, turn));
@@ -783,6 +799,7 @@ export class SessionManager {
 
   async answerUserInput(id: string, turnId: string, requestId: string, answer: string, answers?: string[]): Promise<Session> {
     const metadata = await this.readMetadata(id);
+    if (metadata.settings.executionMode === 'sandbox') this.assertSandboxConfigured();
     if (this.registeredHostSession(metadata)) {
       await this.withRegisteredHostSession(metadata, async session =>
         this.requireRegisteredHost().answer(session, turnId, requestId, answers ?? [answer], await this.hostClaudeSelection(session)));
@@ -1064,6 +1081,11 @@ export class SessionManager {
 
   private storedSessionView(session: Session): Session {
     if (this.active.has(session.id) && !this.isNativeSession(session)) return this.get(session.id);
+    if (!this.sandbox && session.settings.executionMode === 'sandbox') {
+      const view = sessionMetadata(session);
+      if (view.sandbox) view.sandbox = { ...view.sandbox, status: 'unknown' };
+      return view;
+    }
     return this.externalSession(session) ? sessionMetadata(session) : session;
   }
 
@@ -1075,6 +1097,10 @@ export class SessionManager {
     for (const stored of sessions) {
       const { id, threadId, projectId } = stored;
       if (this.deleting.has(id)) continue;
+      if (!this.sandbox && stored.settings.executionMode === 'sandbox') {
+        entries.set(id, { sessionId: id, status: 'unknown', hasPendingInput: false });
+        continue;
+      }
       if (!this.externalSession(stored)) {
         entries.set(id, { sessionId: id, ...sessionActivity(this.active.has(id) ? this.get(id) : stored) });
         continue;
@@ -1456,6 +1482,10 @@ export class SessionManager {
 
   async read(id: string, signal?: AbortSignal, limit = 20): Promise<Session> {
     const session = await this.readMetadata(id);
+    if (!this.sandbox && session.settings.executionMode === 'sandbox') return {
+      ...this.storedSessionView(session),
+      historyNextCursor: null, historyError: '当前 CoCell 未配置 Sandbox，暂时无法加载原生历史。',
+    };
     if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session, undefined, signal, limit);
     if (session.agentKind === 'claude-code') return this.readClaudeSession(session, undefined, signal, true, limit);
     if (this.isNativeSession(session)) return this.readNativeSession(session, limit);
@@ -1502,6 +1532,7 @@ export class SessionManager {
         return { ...snapshot, turns: session.turns.filter(turn => turn.status === 'running'), historyNextCursor: null, historyError };
       }
     }
+    if (!this.sandbox) return session;
     await this.refreshNativeHistory(id);
     return this.get(id);
   }
@@ -1700,6 +1731,7 @@ export class SessionManager {
   }
 
   private async readSandboxHistory(session: Session, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}) {
+    this.assertSandboxConfigured();
     const read = this.projects.beginRead(session.projectId);
     const signal = options.signal ? AbortSignal.any([read.signal, options.signal]) : read.signal;
     try {
@@ -2016,6 +2048,7 @@ export class SessionManager {
   }
 
   async updateProject(id: string, input: ProjectUpdate): Promise<ProjectSummary> {
+    if (!this.sandbox && this.projects.get(id).executionMode === 'sandbox') this.assertSandboxConfigured();
     if (input.status !== undefined) {
       // A restore-to-active request must serialize with automatic archival,
       // including across API replicas. Ordinary metadata edits remain available.
@@ -2040,6 +2073,7 @@ export class SessionManager {
     await this.projects.refreshOne(id);
     const storedProject = this.projects.get(id);
     if (!isCellboxProject(storedProject)) throw new HttpError(400, '此项目不使用 Sandbox');
+    this.assertSandboxConfigured();
     const project = await this.liveProject(storedProject);
     if (project.sandbox?.status === 'paused') throw new HttpError(409, 'Sandbox 已暂停，请恢复运行');
     if (project.sandbox?.status === 'starting' && !project.sandbox.creation) throw new HttpError(409, 'Sandbox 正在切换状态，请稍后重试');
@@ -2054,6 +2088,7 @@ export class SessionManager {
   async createProjectSandbox(id: string): Promise<ProjectSummary> {
     await this.projects.refreshOne(id);
     const project = this.projects.get(id);
+    if (isCellboxProject(project)) this.assertSandboxConfigured();
     if (project.sandbox && !project.sandbox.creation) throw new HttpError(409, '项目已有 Sandbox，请查看当前资源状态。');
     await this.submitProjectSandboxOperation(id, 'create');
     return this.readProject(id);
@@ -2088,6 +2123,7 @@ export class SessionManager {
   async ensureProjectAwake(id: string, signal?: AbortSignal): Promise<ProjectSummary> {
     const read = async (expectedBox?: string) => {
       const project = await this.readProject(id, {}, signal);
+      if (isCellboxProject(project)) this.assertSandboxConfigured();
       if (project.status !== 'active' || project.executionMode !== 'sandbox' || !project.sandbox || project.sandbox.creation)
         throw new HttpError(409, '项目没有可唤醒的运行环境');
       if (expectedBox && project.sandbox.id !== expectedBox) throw new HttpError(409, '项目运行环境已更换，请刷新后再操作');
@@ -2176,7 +2212,7 @@ export class SessionManager {
       const project = this.projects.get(id);
       if (project.removedAt) throw new HttpError(404, '项目不存在');
       if (isCellboxProject(project)) {
-        if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
+        if (!this.sandboxOperations) throw new SandboxNotConfiguredError();
         await this.sandboxOperations.run(id, 'archive', options);
         return;
       }
@@ -2224,7 +2260,7 @@ export class SessionManager {
       if (!isCellboxProject(project)) throw new HttpError(400, '此项目不使用 Sandbox');
       if (options.archivedProject && project.status !== 'archived') throw new HttpError(409, '项目尚未归档');
       if (options.archivedProject && project.archiveCleanupSourceId) throw new HttpError(409, '请先完成归档清理');
-      if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
+      if (!this.sandboxOperations) throw new SandboxNotConfiguredError();
       if (eligible && !eligible(project)) return;
       options.onResumeProgress?.({ stage: 'preparing' });
       await this.sandboxOperations.run(id, kind, options);
@@ -2261,6 +2297,7 @@ export class SessionManager {
   }
 
   async scheduledArchive() {
+    if (!this.sandboxOperations) return;
     if (!this.coordinator) return this.scheduledArchiveLocal();
     const lease = await this.coordinator.tryAcquire('sandbox-lifecycle-scheduler');
     if (!lease) return;
@@ -2320,7 +2357,9 @@ export class SessionManager {
   private async ensureProjectSandbox(id: string): Promise<void> {
     await this.projects.refreshOne(id);
     this.projects.assertAvailable(id);
-    const project = await this.liveProject(this.projects.get(id));
+    const stored = this.projects.get(id);
+    if (isCellboxProject(stored)) this.assertSandboxConfigured();
+    const project = await this.liveProject(stored);
     if (project.status === 'archived') {
       throw new HttpError(409, '项目已归档，请先点击“恢复项目”');
     }
@@ -2360,7 +2399,7 @@ export class SessionManager {
     const current = this.projects.get(id);
     if (current.removedAt) return;
     if (current.executionMode === 'sandbox') {
-      if (!this.sandboxOperations) throw new HttpError(503, 'Sandbox 未配置');
+      if (!this.sandboxOperations) throw new SandboxNotConfiguredError();
       // The operation checks the execution hosts before fencing new sessions in storage.
       await this.sandboxOperations.run(id, 'delete');
       const operation = this.projects.get(id).sandboxOperation!;
@@ -2451,7 +2490,7 @@ export class SessionManager {
 
   private async validateSettings(settings: Settings): Promise<Settings> {
     if (settings.executionMode === 'sandbox') {
-      if (!this.sandbox) throw new HttpError(400, 'Sandbox 尚未配置，请检查服务端连接设置');
+      this.assertSandboxConfigured();
       if (!posix.isAbsolute(settings.workingDirectory) || settings.workingDirectory.includes('\0')) throw new HttpError(400, 'Sandbox 工作目录必须是沙箱内的绝对路径');
       const directory = posix.normalize(settings.workingDirectory);
       if ((directory !== '/home/agent/workspace' && !directory.startsWith('/home/agent/workspace/'))
@@ -2491,6 +2530,7 @@ export class SessionManager {
     if (this.closing) throw new HttpError(503, '服务正在关闭');
     if (input.projectId) await this.projects.refreshOne(input.projectId);
     let project = input.projectId ? this.projects.get(input.projectId) : undefined;
+    if (!project?.workspaceId) this.assertSandboxConfigured();
     let release = this.projects.acquire(project?.id, Boolean(project?.workspaceId && this.registeredHost));
     try {
       if (project && ((input.settings?.executionMode && input.settings.executionMode !== project.executionMode)
@@ -2679,8 +2719,10 @@ export class SessionManager {
     const subscribers = this.subscribers.get(id) ?? new Set<Subscriber>();
     this.subscribers.set(id, subscribers);
     subscribers.add(callback);
-    callback({ type: 'snapshot', session: this.subscriptionPolls.get(id)?.snapshot ?? this.get(id) });
-    if ((this.externalSession(session) || this.coordinator || this.nativeWebSocketEnabled) && !this.subscriptionPolls.has(id)) {
+    const disabled = !this.sandbox && session.settings.executionMode === 'sandbox';
+    const snapshot = disabled ? this.storedSessionView(session) : this.subscriptionPolls.get(id)?.snapshot ?? this.get(id);
+    callback({ type: 'snapshot', session: snapshot });
+    if (!disabled && (this.externalSession(session) || this.coordinator || this.nativeWebSocketEnabled) && !this.subscriptionPolls.has(id)) {
       const poll: SubscriptionWatch = {
         controller: new AbortController(),
         timer: setInterval(() => {
@@ -2892,6 +2934,7 @@ export class SessionManager {
 
   async startTurn(id: string, prompt: string, images: string[] = [], clientRequestId?: string): Promise<string> {
     const metadata = await this.readMetadata(id);
+    if (metadata.settings.executionMode === 'sandbox') this.assertSandboxConfigured();
     if (this.registeredHostSession(metadata)) {
       if (images.length) throw new HttpError(400, 'WSL 会话暂仅支持文字');
       return this.withRegisteredHostSession(metadata, async session => {
@@ -3039,6 +3082,7 @@ export class SessionManager {
 
   async stop(id: string) {
     const session = await this.readMetadata(id);
+    if (session.settings.executionMode === 'sandbox') this.assertSandboxConfigured();
     if (this.registeredHostSession(session)) return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().stop(current, randomUUID()));
     if (session.agentKind === 'claude-code') return this.claudeControl(session, (client, current, box) => client.stop(box, current.id));
     if (this.isNativeSession(session)) {

@@ -1,3 +1,4 @@
+{{- if ne .Values.cellbox.enabled false }}
 {{- with .Values.cellbox.runtimeNamespace }}
 {{- if eq (include "co-cell.serviceAccountName" $) "default" }}
 {{- fail "Configure a dedicated CoCell service account for the Sandbox HTTP proxy" }}
@@ -53,4 +54,5 @@ data:
           auth-provider:
             name: tokenFile
             config: {tokenFile: /var/run/co-cell/proxy/token}
+{{- end }}
 {{- end }}

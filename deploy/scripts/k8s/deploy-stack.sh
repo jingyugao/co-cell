@@ -3,6 +3,10 @@ set -euo pipefail
 
 case "${1:-}" in
   all)
+    if [[ "${COCELL_CELLBOX_ENABLED:-1}" != 1 ]]; then
+      echo "deploy-all requires COCELL_CELLBOX_ENABLED=1. Use deploy-co-cell for Host-only." >&2
+      exit 2
+    fi
     make deploy-cellbox-server
     work="$(mktemp -d)"
     chmod 700 "$work"

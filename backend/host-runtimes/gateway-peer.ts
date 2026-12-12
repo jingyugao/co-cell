@@ -91,6 +91,7 @@ function authenticated(supplied: string | undefined, expected: Buffer) {
 
 export function gatewayUpgrades(gateway: HostGateway, secret: string) {
   const expected = Buffer.from(bearer(secret));
+  if (!gateway.boxesEnabled) return gateway.upgrade.bind(gateway);
   const selected = new WeakMap<IncomingMessage, string>();
   const server = new WebSocketServer({ noServer: true, maxPayload: boxWire.maxNativeBytes, perMessageDeflate: false,
     handleProtocols: (_protocols, request) => selected.get(request) || false });
@@ -178,7 +179,7 @@ export function gatewayApp(gateway: HostGateway, secret: string) {
     gateway.disconnectRevoked(id, throughGeneration);
     return c.body(null, 204);
   });
-  app.post(boxClaudePath, async c => {
+  if (gateway.boxesEnabled) app.post(boxClaudePath, async c => {
     const { route, input } = z.strictObject({ route: routeSchema, input: z.custom<ClaudeTunnelRequest>(validClaudeRequest) }).parse(await c.req.json());
     return c.json(await gateway.requestBoxClaude(route, input, c.req.raw.signal));
   });

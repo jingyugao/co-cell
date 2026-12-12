@@ -1,6 +1,8 @@
 CoCell Service: {{ include "co-cell.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
 Public URL: {{ .Values.publicUrl }}
+{{- if ne .Values.cellbox.enabled false }}
 Cellbox REST service and its Kubernetes operator are installed separately.
+{{- end }}
 The existing runtime Secret must include MYSQL_URL for application startup.
 The data PVC is retained when the Helm release is removed.
 Use --namespace {{ .Release.Namespace }} --create-namespace for installation if the namespace does not exist.

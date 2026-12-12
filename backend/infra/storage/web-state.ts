@@ -29,7 +29,7 @@ export interface StoredSessionBatch {
 }
 
 export interface WebStateStore {
-  init(): Promise<void>; listProjects(): Promise<Project[]>; listSessions(includeNativeStatus?: boolean): Promise<Session[]>;
+  init(managed?: boolean): Promise<void>; listProjects(): Promise<Project[]>; listSessions(includeNativeStatus?: boolean): Promise<Session[]>;
   listProjectSessions(projectId: string, includeNativeStatus?: boolean): Promise<Session[]>;
   getProject(id: string): Promise<Project | undefined>; getSession(id: string): Promise<Session | undefined>;
   getSessionsWithProjects(ids: string[]): Promise<StoredSessionBatch>;
@@ -105,10 +105,12 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
     finally { connection.release(); }
   }
-  async init() {
-    await this.previewGrants.init();
-    await this.pool.query(`CREATE TABLE IF NOT EXISTS managed_images (id CHAR(36) PRIMARY KEY, document JSON NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
-    await this.pool.query(`CREATE TABLE IF NOT EXISTS image_settings (name VARCHAR(100) PRIMARY KEY, document JSON NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
+  async init(managed = true) {
+    if (managed) {
+      await this.previewGrants.init();
+      await this.pool.query(`CREATE TABLE IF NOT EXISTS managed_images (id CHAR(36) PRIMARY KEY, document JSON NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
+      await this.pool.query(`CREATE TABLE IF NOT EXISTS image_settings (name VARCHAR(100) PRIMARY KEY, document JSON NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`);
+    }
     const [existing] = await this.pool.query<Array<RowDataPacket & { TABLE_NAME: string; COLUMN_NAME: string }>>(`SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('projects','sessions') AND COLUMN_NAME='document'`);
     if (existing.length) throw new Error('Legacy projects/sessions document tables must be archived first. Stop the old CoCell instances, then run pnpm metadata:archive-legacy against the same MYSQL_URL. Other tables and archived data are preserved.');
     await this.pool.query(`CREATE TABLE IF NOT EXISTS projects (

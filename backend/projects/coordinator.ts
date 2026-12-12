@@ -6,6 +6,7 @@ import { HttpError } from '../../util/errors.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 
 interface CoordinatorExecution {
+  assertWritable?: (project: Project) => void;
   prepare?: (projectId: string) => Promise<void>;
   createSession?: (projectId: string) => Promise<string>;
   serializeInitialization?: (projectId: string, initialize: () => Promise<void>) => Promise<void>;
@@ -45,6 +46,7 @@ export class ProjectCoordinator {
   private empty(): ProjectCoordinatorState { return { generation: 0, reports: [], messages: [], participants: [] }; }
   private async mutate(id: string, fn: (state: ProjectCoordinatorState, project: Project) => void) {
     return this.state.mutateProject(id, project => {
+      this.execution.assertWritable?.(project);
       requireActive(project);
       project.coordinator ??= this.empty();
       fn(project.coordinator, project);

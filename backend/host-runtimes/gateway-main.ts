@@ -10,7 +10,8 @@ if (!MYSQL_URL || !COCELL_PUBLIC_URL || !COCELL_ACCESS_TOKEN) throw new Error('H
 const pool = createPool({ uri: MYSQL_URL, connectionLimit: 10, charset: 'utf8mb4', timezone: 'Z' });
 const store = new HostRuntimeStore(pool);
 await store.init();
-const gateway = new HostGateway(store, COCELL_PUBLIC_URL, (event, metadata) => console.log(JSON.stringify({ event, ...metadata })));
+const gateway = new HostGateway(store, COCELL_PUBLIC_URL, (event, metadata) => console.log(JSON.stringify({ event, ...metadata })),
+  undefined, process.env.SANDBOX_PROVIDER !== 'none');
 const server = createServer(getRequestListener(gatewayApp(gateway, COCELL_ACCESS_TOKEN).fetch));
 const upgrade = gatewayUpgrades(gateway, COCELL_ACCESS_TOKEN);
 server.on('upgrade', (request, socket, head) => { void upgrade(request, socket, head).catch(() => socket.destroy()); });

@@ -31,7 +31,7 @@ import type { ModelOption } from '../protocol/model-types.js';
 import type { NativeThreadProviderMismatchResponse } from '../protocol/native-app-server.js';
 import { CodexThreadProviderMismatchError } from '../packages/agentcore/src/index.mjs';
 import { SessionManager } from './sessions/manager.js';
-import { HttpError, providerError } from '../util/errors.js';
+import { HttpError, providerError, SandboxNotConfiguredError } from '../util/errors.js';
 import type { SandboxInventoryReader } from './sandboxes/inventory.js';
 import { SharedFiles } from './shared-files/service.js';
 
@@ -62,7 +62,7 @@ import type { AgentBuilder } from './agent-builder/service.js';
 import { installAgentBuilderRoutes } from './agent-builder/routes.js';
 import { installSkillRoutes, skillZipUploadBodyLimit, skillZipUploadPath } from './skills/routes.js';
 
-export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions & { hostGateway?: HostGateway }, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
+export function createApp(manager: SessionManager, config: AppConfig, allowedHosts: string[], sandboxes: SandboxInventoryReader | undefined, sharedFiles = new SharedFiles(), notifications?: NotificationStore, operatorAccess?: OperatorAccessOptions & { hostGateway?: HostGateway }, images?: ImageCatalog, secrets?: SecretService, models?: ModelService, memory?: MemoryService, fileFavorites?: FileFavoriteRepository, knowledge?: KnowledgeService, runtimeLog?: PageLoadLogWriter, reports?: ReportService, apiResources?: ApiResourceStore, agents?: AgentProfiles, projectDefects?: ProjectDefects, agentModels?: AgentModels, skills?: SkillCatalog, skillImports?: SkillImports,
   agentRuntime?: Pick<AgentRuntime, 'installationFor'>, agentBuilder?: AgentBuilder) {
   const app = new Hono();
   if (knowledge?.hooks) app.route('/internal/hindsight', knowledge.hooks.routes());
@@ -121,6 +121,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     if (error instanceof CodexThreadProviderMismatchError) return c.json({ error: error.message, code: error.code,
       threadId: error.threadId, expectedProvider: error.expectedProvider, actualProvider: error.actualProvider,
     } satisfies NativeThreadProviderMismatchResponse, 409);
+    if (error instanceof SandboxNotConfiguredError) return c.json({ code: error.code, error: error.message }, 503);
     if (error instanceof ConnectorError) return c.json({ code: error.code, error: error.message }, error.status as 400);
     const detail = providerError(error);
     if (detail) return c.json({ error: detail.message, code: detail.code, ...(detail.upstreamStatus ? { upstreamStatus: detail.upstreamStatus } : {}) }, detail.status as 400);
@@ -201,11 +202,11 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   installSessionsRoutes(app, manager, config);
   installNotificationRoutes(app, notifications);
   installArchiveRoutes(app, manager);
-  installSandboxesRoutes(app, sandboxes, manager);
+  if (sandboxes) installSandboxesRoutes(app, sandboxes, manager);
   if (secrets) installSecretRoutes(app, secrets, id => manager.listProjects().some(project => project.id === id),
     apiResources && (async () => (await apiResources.list()).map(resource => resource.name)));
   if (secrets?.tools) installToolRoutes(app, secrets.tools, secrets);
-  installImageRoutes(app, images);
+  if (images) installImageRoutes(app, images);
   installSharedFilesRoutes(app, agents ? profileFiles(agents,'default') : sharedFiles);
   if (agents) installAgentRoutes(app,agents);
   if (agentBuilder) installAgentBuilderRoutes(app, agentBuilder);

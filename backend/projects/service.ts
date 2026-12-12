@@ -22,10 +22,15 @@ export class ProjectService {
   private saved = new Map<string, Project>();
   constructor(private state: WebStateStore, private requirementInfo: (url: string) => Promise<{ name: string; status: string | null }> = async () => { throw new HttpError(503, '尚未配置 system 项目的工具执行环境'); }, private now: () => Date = () => new Date(), private shared = false, private onCreate?: (projectId: string) => Promise<void>) {}
 
-  async init() {
+  async init(migrateSandbox = true) {
     for (const project of await this.state.listProjects()) {
       this.saved.set(project.id, structuredClone(project));
       if (!project.id || !project.name || !project.workingDirectory) throw new Error(`Invalid project state: ${project.id}`);
+      if (!migrateSandbox && project.executionMode === 'sandbox') {
+        this.clearSandboxStatus(project);
+        this.records.set(project.id, project);
+        continue;
+      }
       // Older records used archivedAt as a two-state flag. Keep their archive
       // timestamp, but make the new lifecycle durable on first startup.
       let migratedStatus = false;

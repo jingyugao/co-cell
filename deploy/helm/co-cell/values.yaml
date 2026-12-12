@@ -14,7 +14,11 @@ tracing:
 # Optional keys: CODEX_API_KEY, OPENAI_API_KEY, HINDSIGHT_API_KEY.
 existingSecret: ""
 
+sandbox:
+  provider: cellbox
+
 cellbox:
+  enabled: true
   # Setting the runtime namespace enables read-only IP lookup for the Sandbox HTTP proxy.
   runtimeNamespace: ""
   apiUrl: ""

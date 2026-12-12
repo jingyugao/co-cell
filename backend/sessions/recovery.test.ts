@@ -151,7 +151,7 @@ test('closing Web detaches an accepted App Server turn without aborting it', asy
 test('session archive timestamps are persisted and legacy records are backfilled', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'hive-session-archive-'));
   const state = new MemoryWebStateStore();
-  const manager = new SessionManager(directory, defaults, state);
+  const manager = new SessionManager(directory, defaults, state, { ...provisioning, async close() {} } as unknown as SandboxRuntime);
   const restarted = new SessionManager(directory, defaults, state);
   try {
     await manager.init();
@@ -177,4 +177,35 @@ test('session archive timestamps are persisted and legacy records are backfilled
     await manager.close(); await restarted.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('Host-only keeps project bindings, pending operations and standalone Sandbox threads read-only', async t => {
+  const state = new MemoryWebStateStore();
+  const at = '2026-01-01T00:00:00.000Z';
+  const sandbox = { id: 'original', template: 'template', status: 'ready' as const, workingDirectory: defaults.workingDirectory };
+  await state.saveProject({ id: 'managed', name: 'legacy', requirementUrl: null, executionMode: 'sandbox',
+    workingDirectory: sandbox.workingDirectory, createdAt: at, updatedAt: at, sandbox,
+    sandboxOperation: { id: 'pending', kind: 'resume', status: 'running', phase: 'pending', updatedAt: at } });
+  for (const id of ['bound', 'standalone']) await state.saveSession({ id, title: id, settings: defaults, sandbox,
+    ...(id === 'bound' && { projectId: 'managed' }), threadId: 'thread-' + id, turns: [], status: 'idle',
+    startedAt: at, createdAt: at, updatedAt: at, archivedAt: null });
+  const before = await Promise.all([state.listProjects(), state.listSessions()]);
+  const manager = new SessionManager('/unused', { ...defaults, executionMode: 'local' }, state);
+  t.after(() => manager.close());
+  await manager.init();
+  await manager.scheduledArchive();
+  await manager.sweepSandboxLifecycle();
+  assert.equal((await manager.readProject('managed')).sandbox?.status, 'unknown');
+  const disabled = { code: 'SANDBOX_NOT_CONFIGURED' };
+  await assert.rejects(manager.create({ projectId: 'managed' }), disabled);
+  await assert.rejects(manager.updateProject('managed', { name: 'rewrite' }), disabled);
+  await assert.rejects(manager.resumeProjectSandbox('managed'), disabled);
+  await assert.rejects(manager.deleteProject('managed'), disabled);
+  for (const id of ['bound', 'standalone']) {
+    assert.equal((await manager.read(id)).threadId, 'thread-' + id);
+    await assert.rejects(manager.startTurn(id, 'run'), disabled);
+    await assert.rejects(manager.update(id, { archived: true }), disabled);
+    await assert.rejects(manager.delete(id), disabled);
+  }
+  assert.deepEqual(await Promise.all([state.listProjects(), state.listSessions()]), before);
 });

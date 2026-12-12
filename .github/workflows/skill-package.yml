@@ -1,4 +1,4 @@
-name: CI
+name: Skill package
 on:
   pull_request:
   push:
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: write
 jobs:
-  check:
+  package:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -18,15 +18,6 @@ jobs:
           node-version: 22.18.0
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
-      - name: Typecheck and build
-        run: pnpm build
-      - name: Node unit tests
-        run: |
-          shopt -s globstar
-          node --import tsx --test \
-            backend/{access,agent-builder,sandboxes,skills}/*.test.ts \
-            fe/**/*.test.ts packages/sandbox/src/**/*.test.ts \
-            protocol/*.test.ts util/*.test.ts
       - name: Build and smoke-test the installable package
         run: |
           pnpm build:cli

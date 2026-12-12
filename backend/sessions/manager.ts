@@ -84,6 +84,15 @@ type SubscriptionWatch = {
   observation?: { key: string; controller: AbortController; done: Promise<void> };
 };
 
+// Native history may predate the import, arrive out of order or come from a skewed host.
+function nativeActivityAt(page: { turns?: Turn[]; updatedAt?: string }) {
+  // Tolerate small differences between host clocks without pinning the list to a far-future date.
+  const ceiling = Date.now() + 5 * 60_000;
+  const times = [page.updatedAt, latestTurnActivityAt(page.turns ?? [])].map(value => Date.parse(value ?? ''));
+  const latest = Math.max(0, ...times.filter(time => time <= ceiling));
+  return latest ? new Date(latest).toISOString() : undefined;
+}
+
 function stopSubscriptionWatch(watch: SubscriptionWatch | undefined) {
   if (!watch) return;
   clearInterval(watch.timer);
@@ -233,6 +242,7 @@ export class SessionManager {
     let result!: Awaited<ReturnType<typeof execute>>;
     const submit = () => this.writer.run(`native-input:${sessionId}`, async () => {
       result = await this.nativeControl(sessionId, execute);
+      await this.touchActivity(sessionId, result.engine === 'claude-code' ? sessionId : result.threadId, result.observedAt);
     });
     if (this.coordinator) await this.coordinator.run(`session-input:${sessionId}`, submit);
     else await submit();
@@ -444,6 +454,7 @@ export class SessionManager {
               if (!this.canRecover(session, turn)) {
                 if (turn.status === 'running') {
                   turn.status = 'cancelled'; turn.completedAt = new Date().toISOString();
+                  session.updatedAt = turn.completedAt;
                   turn.error = '执行实例已离线，未确认的请求不会自动重发。';
                 }
                 session.status = turn.status;
@@ -514,12 +525,14 @@ export class SessionManager {
           turn.status = 'cancelled';
           turn.error = '旧提交未确认，执行状态以 App Server 为准；未自动重发。';
           turn.completedAt = new Date().toISOString();
+          session.updatedAt = turn.completedAt;
           changed = true;
         }
         if (!this.coordinator && !this.externalSession(session) && turn.status === 'running' && !this.canRecover(session, turn)) {
           turn.status = 'cancelled';
           turn.error = '服务重启时发现本轮没有可恢复的执行任务，已标记为已停止。';
           turn.completedAt = new Date().toISOString();
+          session.updatedAt = turn.completedAt;
           changed = true;
         }
         if (turn.retry !== undefined) {
@@ -548,6 +561,7 @@ export class SessionManager {
           delete turn.phase;
           turn.error = '服务已重启，本轮执行已中断。可以发送消息继续原会话。';
           turn.completedAt = new Date().toISOString();
+          session.updatedAt = turn.completedAt;
         }
         session.status = session.turns.some(turn => turn.status === 'running' || this.canRecover(session, turn))
           ? 'running' : session.turns.at(-1)?.status ?? 'cancelled';
@@ -642,6 +656,7 @@ export class SessionManager {
         throw new HttpError(409, '会话已有原生对话，请刷新后继续');
       const metadata = await this.sandbox!.nativeRequest!(session, 'thread/read', { threadId, includeTurns: false });
       if (metadata.thread?.id !== threadId) throw new HttpError(409, '原生会话不存在');
+      if (!session.threadId) session.updatedAt = new Date().toISOString();
       session.threadId = threadId;
       await this.save(session);
       return this.readMetadata(id);
@@ -654,16 +669,12 @@ export class SessionManager {
     const { method, params } = event.message;
     if (method === 'item/completed' && params?.item?.type === 'userMessage' && typeof params.threadId === 'string') {
       this.generateNativeTitle(event.sessionId, params.threadId);
-      return;
-    }
-    if (!['turn/started', 'turn/completed'].includes(method ?? '')) return;
+    } else if (!['turn/started', 'turn/completed'].includes(method ?? '')) return;
     await this.writer.run(event.sessionId, async () => {
       const session = await this.state.getSession(event.sessionId);
       if (!session || !this.isNativeSession(session) || session.threadId !== event.message.params?.threadId) return;
       if (event.receivedAt <= Date.parse(session.updatedAt)) return;
-      const metadata = sessionMetadata(session);
-      metadata.updatedAt = new Date(event.receivedAt).toISOString();
-      await this.state.saveSession(metadata, sessionMetadata(session), true);
+      await this.touchActivity(session.id, session.threadId, new Date(event.receivedAt).toISOString());
     });
   }
 
@@ -1033,6 +1044,7 @@ export class SessionManager {
     await this.queueInput(id, questionTurn.id, prompt, 'question_reply', { requestId });
     request.answers = values; request.answer = answer; request.status = 'queued';
     request.answeredAt = new Date().toISOString();
+    session.updatedAt = request.answeredAt;
     this.publish(id, { type: 'state', session: this.get(id) });
     await this.startQueuedUserInputLocal(id);
     const snapshot = this.get(id);
@@ -1101,6 +1113,26 @@ export class SessionManager {
     return structuredClone(stored);
   }
 
+  // A projection can arrive late, after another API edited or deleted this binding.
+  // Only advance its timestamp, never save a stale Session or touch on a mere read.
+  private async touchActivity(id: string, threadId: string | null, at = new Date().toISOString()) {
+    if (!threadId) return;
+    try {
+      await this.state.touchSession(id, threadId, at);
+    } catch (error) {
+      void this.logger?.write({ event: 'session.activity_save_failed', sessionId: id, error });
+    }
+  }
+
+  private async projectActivity(session: Session, page: { turns?: Turn[]; updatedAt?: string }) {
+    const at = nativeActivityAt(page);
+    if (session.threadId && at && Date.parse(at) > Date.parse(session.updatedAt)) {
+      session.updatedAt = at;
+      await this.touchActivity(session.id, session.threadId, at);
+    }
+    return at;
+  }
+
   async listStored(): Promise<SessionSummary[]> {
     return (await this.state.listSessions()).map(session => this.storedSessionView(session))
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
@@ -1165,13 +1197,13 @@ export class SessionManager {
         const { stored, boxId } = queue.shift()!;
         if (!boxId) {
           const view = await this.readRegisteredHostSession(stored, undefined, deadline, 1);
-          entries.set(stored.id, { sessionId: stored.id, ...sessionActivity(view) });
+          entries.set(stored.id, { sessionId: stored.id, updatedAt: view.updatedAt, ...sessionActivity(view) });
           continue;
         }
         const observation = await this.readRuntimeActivity(stored, readyBoxes.get(boxId)!, deadline);
         if (!observation) continue;
         const { activity, replyView } = observation;
-        entries.set(stored.id, { sessionId: stored.id, ...activity });
+        entries.set(stored.id, { sessionId: stored.id, updatedAt: stored.updatedAt, ...activity });
         if (replyView) pendingForms.set(stored.id, replyView);
       }
     }));
@@ -1188,7 +1220,7 @@ export class SessionManager {
         }
         for (const [id, view] of pendingForms) {
           this.applyQuestionReplies(view.turns, bySession.get(id) ?? [], true);
-          entries.set(id, { sessionId: id, ...sessionActivity(view) });
+          entries.set(id, { sessionId: id, updatedAt: view.updatedAt, ...sessionActivity(view) });
         }
       }
     }
@@ -1202,6 +1234,7 @@ export class SessionManager {
         const snapshot = await abortable(this.claude?.snapshot(box.id, stored.id, undefined, deadline)
           ?? Promise.resolve(undefined), deadline);
         if (!snapshot) return;
+        await this.projectActivity(stored, snapshot.snapshot);
         const { turns } = snapshot.snapshot;
         return { activity: sessionActivity({ ...stored, turns, status: snapshot.snapshot.status ?? sessionStatusFromTurns(turns) }) };
       }
@@ -1211,7 +1244,10 @@ export class SessionManager {
         this.sandbox.history(session, { limit: 1, signal: deadline }),
         this.sandbox.nativeRequest?.(session, 'thread/read', { threadId: session.threadId, includeTurns: false }, undefined, deadline),
       ]), deadline);
-      const view = this.nativeSessionView(session, page);
+      const updated = new Date(Number(state?.thread?.updatedAt) * 1000);
+      await this.projectActivity(stored, { turns: page.turns,
+        updatedAt: state?.thread?.id === stored.threadId && updated.getTime() > 0 ? updated.toISOString() : undefined });
+      const view = this.nativeSessionView(stored, page);
       const threadStatus = state?.thread?.status;
       if (threadStatus?.type === 'active') view.status = 'running';
       if (!view.archivedAt && threadStatus?.type === 'active' && threadStatus.activeFlags?.some(
@@ -1368,6 +1404,7 @@ export class SessionManager {
         signal, paged ? { limit } : undefined);
       if (!result && watch?.snapshot) return watch.snapshot;
       if (!result) throw new Error('缺少 Claude 会话快照');
+      await this.projectActivity(session, result.snapshot);
       const { turns, nextCursor, historyRevision, turnCount, hasQueuedAnswers } = result.snapshot;
       if (!turns.some(turn => turn.status === 'running') && (hasQueuedAnswers ?? turns.some(turn =>
         turn.userInputRequests?.some(request => request.deliveryStatus === 'queued')))) this.recoverQueuedClaudeAnswers(session);
@@ -1413,6 +1450,7 @@ export class SessionManager {
         ? { ...sessionMetadata(metadata), turns: page.turns, turnCount: page.turns.length, claudeTerminal: page.claudeTerminal,
           status: sessionStatusFromTurns(page.turns), historyNextCursor: page.nextCursor ?? null, historyRevision: page.historyRevision }
         : this.nativeSessionView(metadata, page);
+      await this.projectActivity(view, page);
       if (page.status === 'active') view.status = 'running';
       if (watch) watch.snapshot = view;
       return view;
@@ -1456,6 +1494,7 @@ export class SessionManager {
         // Discovery and import can read different native metadata. Keep the selected label on first import only.
         session = this.newRegisteredHostSession(project, agentKind, id, title?.trim() || imported.title?.trim().slice(0, 100) || '原生会话');
         session.threadId = imported.nativeId;
+        session.updatedAt = nativeActivityAt(imported) ?? session.createdAt;
         await runtime.store.bindConversation(session, imported.nativeId, requestId);
       } catch (error) {
         if (!(error instanceof ConnectorError && error.code === 'BINDING_CONFLICT')) throw error;
@@ -1489,7 +1528,10 @@ export class SessionManager {
         const project = this.projects.get(projectId);
         if (this.closing || session.archivedAt || !project.workspaceId || project.status !== 'active')
           throw new HttpError(409, '项目或会话当前不可执行');
-        return operation(session);
+        const previous = session.updatedAt;
+        const value = await operation(session);
+        if (session.updatedAt === previous) await this.touchActivity(session.id, session.threadId);
+        return value;
       }, false);
     });
     return result;
@@ -1500,6 +1542,7 @@ export class SessionManager {
     if (!session.threadId) return { ...sessionMetadata(session), historyNextCursor: null };
     try {
       const page = await this.readSandboxHistory(session, { limit });
+      await this.projectActivity(session, page);
       const view = this.nativeSessionView(session, page);
       const inputs = await this.applyRecordedReplies(view, true);
       if (inputs.some(input => input.type === 'question_reply' && ['queued', 'sending', 'unknown'].includes(input.status)))
@@ -1554,6 +1597,7 @@ export class SessionManager {
       }
       try {
         const page = await this.readSandboxHistory(session, { limit });
+        await this.projectActivity(snapshot, page);
         this.historyErrors.delete(id);
         const nativeSession = this.isNativeSession(session);
         const turns = page.turns.map(native => {
@@ -1801,6 +1845,7 @@ export class SessionManager {
     const session = this.lookup(id);
     const native = !session.threadId ? { turns: [] }
       : await readNativeHistory(session.threadId, undefined, false, session.startedAt, session.nativeHistoryPath);
+    await this.projectActivity(session, native);
     if (native.path && native.path !== session.nativeHistoryPath) session.nativeHistoryPath = native.path;
     const previous = session.turns;
     // A partial or empty rollout response must never erase the durable UI
@@ -2012,7 +2057,7 @@ export class SessionManager {
           const history = read(session, readSignal);
           const page = history && await abortable(history, readSignal);
           activity.set(session.id, page ? {
-            at: latestTurnActivityAt(page.turns), status: sessionStatusFromTurns(page.turns), observedAt: new Date().toISOString(),
+            at: await this.projectActivity(session, page), status: sessionStatusFromTurns(page.turns), observedAt: new Date().toISOString(),
           } : null);
         } catch {
           activity.set(session.id, null);
@@ -2989,6 +3034,7 @@ export class SessionManager {
     const result = await this.sandbox!.nativeRequest!(session, method, params, beforeInitialTurn);
     const nativeId = result.turn?.id ?? result.turnId ?? running?.id;
     if (!nativeId) throw new HttpError(502, 'App Server 未返回执行标识，接收状态未知，请检查会话');
+    await this.touchActivity(id, session.threadId);
     if (method === 'turn/start' && session.threadId) this.generateNativeTitle(id, session.threadId);
     return nativeId;
   }
@@ -3005,7 +3051,10 @@ export class SessionManager {
         session.threadId = result.nativeId ?? previous?.threadId ?? session.threadId;
         session.updatedAt = new Date().toISOString();
         if (session.title === '新任务') session.title = prompt.slice(0, 50);
-        await this.save(session).catch(() => { void this.logger?.write({ event: 'session.host_metadata_save_failed', sessionId: id }); });
+        await this.save(session).catch(async () => {
+          void this.logger?.write({ event: 'session.host_metadata_save_failed', sessionId: id });
+          await this.touchActivity(id, session.threadId, session.updatedAt);
+        });
         return result.turnId;
       });
     }
@@ -3145,11 +3194,17 @@ export class SessionManager {
     const session = await this.readMetadata(id);
     if (session.settings.executionMode === 'sandbox') this.assertSandboxConfigured();
     if (this.registeredHostSession(session)) return this.withRegisteredHostSession(session, current => this.requireRegisteredHost().stop(current, randomUUID()));
-    if (session.agentKind === 'claude-code') return this.claudeControl(session, (client, current, box) => client.stop(box, current.id));
+    if (session.agentKind === 'claude-code') return this.claudeControl(session, async (client, current, box) => {
+      await client.stop(box, current.id);
+      await this.touchActivity(id, current.threadId);
+    });
     if (this.isNativeSession(session)) {
       const page = await this.sandbox!.history(structuredClone(session), { limit: 1 });
       const turn = page.turns.find(value => value.status === 'running');
-      if (turn) await this.sandbox!.nativeRequest!(session, 'turn/interrupt', { threadId: session.threadId, turnId: turn.id });
+      if (turn) {
+        await this.sandbox!.nativeRequest!(session, 'turn/interrupt', { threadId: session.threadId, turnId: turn.id });
+        await this.touchActivity(id, session.threadId);
+      }
       return;
     }
     return this.sessionMutation(id, () => this.stopLocal(id), false);

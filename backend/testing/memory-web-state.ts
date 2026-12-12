@@ -40,7 +40,14 @@ export class MemoryWebStateStore implements WebStateStore {
     }
     return structuredClone({ sessions, projects });
   }
-  async saveInputRequest(request: InputRequestRecord) { this.inputs.set(request.id, structuredClone(request)); }
+  async saveInputRequest(request: InputRequestRecord) {
+    this.inputs.set(request.id, structuredClone(request));
+    const session = this.sessions.get(request.sessionId);
+    if (session && (request.status === 'accepted' || request.status === 'queued' && request.type === 'question_reply')) {
+      const at = request.acceptedAt ?? request.createdAt;
+      if (session.updatedAt < at) session.updatedAt = at;
+    }
+  }
   async consumeNativeEvents(events: NativeBusinessEvent[]) {
     if (!events.length) return undefined;
     const first = events[0];
@@ -87,6 +94,10 @@ export class MemoryWebStateStore implements WebStateStore {
     if (previous && !latest) throw new HttpError(409, '项目已删除');
     this.projects.set(project.id, structuredClone(previous ? mergeRecord(previous, project, latest!) : project));
   }
+  async touchSession(id: string, threadId: string, at: string) {
+    const session = this.sessions.get(id);
+    if (session?.threadId === threadId && session.updatedAt < at) session.updatedAt = at;
+  }
   async saveSession(session: Session, previous?: Session, metadataOnly = false) {
     const latest = this.sessions.get(session.id);
     const project = session.projectId ? this.projects.get(session.projectId) : undefined;
@@ -95,6 +106,7 @@ export class MemoryWebStateStore implements WebStateStore {
       throw new HttpError(409, '项目正在删除，不能创建会话');
     if (previous && !latest) throw new HttpError(409, '会话已删除');
     const next = previous ? mergeRecord(previous, session, latest!) : session;
+    if (latest && latest.updatedAt > next.updatedAt) next.updatedAt = latest.updatedAt;
     this.sessions.set(session.id, structuredClone(metadataOnly && latest
       ? { ...next, status: latest.status, turnCount: latest.turnCount, contextUsage: latest.contextUsage, turns: latest.turns } : next));
   }

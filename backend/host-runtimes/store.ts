@@ -4,7 +4,7 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import { connectorV1, type HostRuntimeSummary, type PairingCodeGrant, type WorkspaceRegistration, type WorkspaceScope } from '../../protocol/runtime-connector.js';
 import { HttpError } from '../../util/errors.js';
 import type { Session } from '../../protocol/types.js';
-import { PROJECT_COLUMNS, projectValues, SESSION_COLUMNS, sessionFromRow, sessionValues } from '../infra/storage/relational-records.js';
+import { date, PROJECT_COLUMNS, projectValues, SESSION_COLUMNS, sessionFromRow, sessionValues } from '../infra/storage/relational-records.js';
 import { isBoxId, type BoxRoute } from '../../protocol/cellbox-connector.mjs';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -279,8 +279,8 @@ export class HostRuntimeStore {
           const values = sessionValues({ ...session, threadId: nativeId });
           await db.query(`INSERT INTO sessions (${SESSION_COLUMNS}) VALUES (${values.map(() => '?').join(',')})`, values);
         } else {
-          const [result] = await db.query<ResultSetHeader>(`UPDATE sessions SET thread_id=? WHERE id=? AND project_id=? AND agent_kind=?
-            AND (thread_id IS NULL OR thread_id=?)`, [nativeId, session.id, session.projectId, session.agentKind, nativeId]);
+          const [result] = await db.query<ResultSetHeader>(`UPDATE sessions SET thread_id=?, updated_at=GREATEST(updated_at,?) WHERE id=? AND project_id=? AND agent_kind=?
+            AND (thread_id IS NULL OR thread_id=?)`, [nativeId, date(new Date(this.now()).toISOString()), session.id, session.projectId, session.agentKind, nativeId]);
           if (!result.affectedRows) throw new ConnectorError(409, 'BINDING_CONFLICT', '无法保存原生会话绑定');
         }
       });

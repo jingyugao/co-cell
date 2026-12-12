@@ -84,6 +84,7 @@ export async function runTurn(session: Session, turn: Turn, controller: AbortCon
       const durableControl = event.type === 'thread.started' || event.type === 'turn.started'
         || event.type === 'runtime.retry' || asyncQuestion;
       if (durableControl) {
+        if (!dependencies.recovering || asyncQuestion) session.updatedAt = new Date().toISOString();
         await save();
       }
       assertCanPersist();

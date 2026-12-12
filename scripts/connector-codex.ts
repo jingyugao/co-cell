@@ -12,6 +12,11 @@ const threadOptions = (cwd: string) => ({ cwd, sandbox: 'workspace-write', appro
   config: { 'sandbox_workspace_write.writable_roots': [], 'sandbox_workspace_write.network_access': false } });
 
 /** Local App Server and its question socket outlive the gateway connection. */
+function threadTime(seconds: number | undefined) {
+  const time = new Date(Number(seconds) * 1000);
+  return time.getTime() > 0 ? { updatedAt: time.toISOString() } : {};
+}
+
 export class ConnectorCodex {
   private readonly client: CodexAppServerClient;
   private readonly child: ChildProcess;
@@ -107,7 +112,7 @@ export class ConnectorCodex {
 
   async validateImport(cwd: string, nativeId: string) {
     const thread = await this.thread(cwd, nativeId);
-    return { nativeId, title: String(thread.name || thread.preview || 'Codex 对话').slice(0, 100) };
+    return { nativeId, ...threadTime(thread.updatedAt), title: String(thread.name || thread.preview || 'Codex 对话').slice(0, 100) };
   }
 
   async create(cwd: string, beforeDispatch?: () => void) {
@@ -127,7 +132,7 @@ export class ConnectorCodex {
       throw cause;
     });
     if (!Array.isArray(page?.data)) throw new Error('Codex 历史无效');
-    return { turns: page.data, nextCursor: page.nextCursor ?? null, status: thread.status?.type,
+    return { ...threadTime(thread.updatedAt), turns: page.data, nextCursor: page.nextCursor ?? null, status: thread.status?.type,
       questions: [...this.questions.values()].filter(question => question.threadId === nativeId && question.request.status === 'pending')
         .map(question => ({ turnId: question.turnId, request: question.request })) };
   }

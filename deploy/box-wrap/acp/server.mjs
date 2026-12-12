@@ -632,7 +632,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           const title = typeof item.title === 'string' && item.title.trim() && !/^\s*<(?:local-command-|command-name|command-message|command-args)\b/i.test(item.title)
             ? item.title : history.title;
           conversations.push({ nativeId: item.sessionId, title: title.slice(0, 100),
-            updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : history.updatedAt });
+            updatedAt: history.updatedAt });
         } catch { /* Exclude unreadable and unverified native sessions. */ }
       }
       return { conversations, nextCursor: page.nextCursor ?? null };
@@ -789,12 +789,13 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       const terminal = local && state.threadId ? (await observeTerminal(state)).terminal : undefined;
       const version = versions.get(id);
       const etag = native.length || terminal || pageLimit !== null
-        ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify([base, native, terminal, pageLimit, cursor])).digest('hex') + '"'
+        ? version.slice(0, -1) + '-' + createHash('sha256').update(JSON.stringify([base, native, terminal, pageLimit, cursor, local && history?.updatedAt])).digest('hex') + '"'
         : version;
       res.setHeader('etag', etag);
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
       const snapshot = publicState(state, notifications, base, terminal, pageLimit === null);
       snapshot.status = latestForegroundTurn(base)?.status ?? 'idle';
+      if (local && history) snapshot.updatedAt = history.updatedAt;
       if (local && history?.title) snapshot.title = history.title;
       if (pageLimit !== null) {
         const limit = Number(pageLimit);
@@ -861,17 +862,17 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       return locked('native-imports', async () => {
         const existing = sessions.get(id);
         if (existing?.threadId === nativeId && existing.importSource === nativeId)
-          return { nativeId, title: existing.importTitle };
+          return { nativeId, title: existing.importTitle, updatedAt: existing.importUpdatedAt };
         if (existing && (existing.threadId || existing.turns.length)) throw failure(409, '会话已有对话');
         if ([...sessions.values()].some(state => state.id !== id && state.threadId === nativeId)) throw failure(409, '原生会话已绑定');
         if (await realpath(workspace) !== workspace) throw failure(409, '工作目录已变化');
         let history;
         try { history = await readClaudeNativeHistory(configDirectory, workspace, nativeId); }
         catch { throw failure(404, '无法读取此工作目录的原生对话'); }
-        const state = { id, cwd: workspace, threadId: nativeId, turns: [], importSource: nativeId, importTitle: history.title };
+        const state = { id, cwd: workspace, threadId: nativeId, turns: [], importSource: nativeId, importTitle: history.title, importUpdatedAt: history.updatedAt };
         await save(state);
         sessions.set(id, state);
-        return { nativeId, title: history.title };
+        return { nativeId, title: history.title, updatedAt: history.updatedAt };
       });
     }
     if (action === 'import') throw failure(404, '未找到');

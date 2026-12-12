@@ -47,6 +47,7 @@ function database() {
     input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,reasoning_output_tokens,sdk_input_tokens,
     sdk_cached_input_tokens,sdk_cache_write_input_tokens,sdk_output_tokens,sdk_reasoning_output_tokens,started_at,completed_at,error)`);
   // The normal Project DELETE checks for optional tables and detaches dependent rows.
+  db.function('GREATEST', (left, right) => left! > right! ? left : right);
   db.function('DATABASE', () => 'main');
   db.exec(`ATTACH DATABASE ':memory:' AS information_schema;
     CREATE TABLE information_schema.TABLES (TABLE_SCHEMA TEXT, TABLE_NAME TEXT);
@@ -274,11 +275,16 @@ test('imported WSL sessions persist engine-specific settings and submit them ove
         assert.equal(overview.runtime.status, 'online');
         assert.equal(overview.activity, 'not_observed');
         assert.equal(Date.parse(overview.lastActivityAt), Date.parse(completedAt));
+        assert.equal((await f.manager.listStored()).find(item => item.id === session.id)?.updatedAt, completedAt);
         const next = async () => {
           for (;;) {
             const event = await reader.read();
             if (event.done) throw new Error('SSE ended before the terminal update');
-            if (new TextDecoder().decode(event.value).includes('terminal continuation')) return;
+            const text = new TextDecoder().decode(event.value);
+            if (text.includes('terminal continuation')) {
+              assert.ok(text.includes('"updatedAt":"' + completedAt + '"'));
+              return;
+            }
           }
         };
         await Promise.race([next(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 4000))]);
@@ -492,6 +498,7 @@ test('confirmed batch direct import binds both engines, reopens native bindings 
   const other = '22c913e5-df9d-4872-99e7-1d122e44e04b';
   const active = '33c913e5-df9d-4872-99e7-1d122e44e04b';
   const turnId = '66c913e5-df9d-4872-99e7-1d122e44e04b';
+  let terminalAt = '2025-03-01T00:00:00.000Z';
   const actions: string[] = [];
   ws.on('message', raw => {
     const frame = JSON.parse(raw.toString());
@@ -499,9 +506,9 @@ test('confirmed batch direct import binds both engines, reopens native bindings 
     actions.push(operation.action);
     const envelope = { type: 'executionResult', generation, id: frame.id };
     const result = operation.action === 'discover' ? { conversations: [{ nativeId, title: '  ' + '标题'.repeat(65), updatedAt: '2026-12-09' }] }
-      : operation.action === 'import' ? { nativeId: operation.sourceNativeId, title: 'Existing' }
+      : operation.action === 'import' ? { nativeId: operation.sourceNativeId, title: 'Existing', updatedAt: operation.agentKind === 'codex' ? '2025-02-01T00:00:00.000Z' : '2025-01-01T00:00:00.000Z' }
       : operation.action === 'submit' ? { nativeId, turnId }
-      : { nativeId: operation.agentKind === 'claude-code' ? other : nativeId, turns: [], nextCursor: null, status: 'notLoaded' };
+      : { nativeId: operation.agentKind === 'claude-code' ? other : nativeId, updatedAt: terminalAt, turns: [], nextCursor: null, status: 'notLoaded' };
     ws.send(JSON.stringify(operation.sourceNativeId === active
       ? { ...envelope, ok: false, status: 409, code: 'SESSION_ACTIVE', message: '原生会话运行中' }
       : { ...envelope, ok: true, result }));
@@ -540,6 +547,18 @@ test('confirmed batch direct import binds both engines, reopens native bindings 
   assert.deepEqual(actions, ['discover', 'import', 'import', 'import']);
   assert.deepEqual(f.db.prepare('SELECT native_id,import_mode FROM host_conversation_bindings ORDER BY native_id').all().map(row => ({ ...row })),
     [nativeId, other].map(native_id => ({ native_id, import_mode: 'direct' })));
+
+  const list = async () => (await (await f.request('/api/sessions', 'GET', operator)).json()) as Session[];
+  const id = results[1].session.id;
+  assert.deepEqual((await list()).map(item => item.threadId), [nativeId, other]);
+  const activity = await f.request('/api/sessions/activity?id=' + id, 'GET', operator);
+  assert.equal((await activity.json())[0].updatedAt, terminalAt);
+  assert.deepEqual((await list()).map(item => [item.threadId, item.updatedAt]), [[other, terminalAt], [nativeId, '2025-02-01T00:00:00.000Z']]);
+  terminalAt = '2025-01-01T00:00:00.000Z';
+  const detail = await f.request('/api/sessions/' + id, 'GET', operator);
+  assert.equal((await detail.json()).updatedAt, '2025-03-01T00:00:00.000Z');
+  assert.equal((await f.request('/api/sessions/' + id + '/stop', 'POST', operator)).status, 200);
+  assert.ok((await list())[0].updatedAt > '2025-03-01T00:00:00.000Z');
 
   const executed = await f.request(`/api/sessions/${results[0].session.id}/turns`, 'POST', operator, {
     prompt: 'text only', clientRequestId: '55c0c25b-f391-4e2b-81fa-047540ac8a23',

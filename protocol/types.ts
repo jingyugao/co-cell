@@ -343,6 +343,7 @@ export interface SessionActivity {
   hasPendingInput: boolean;
 }
 export interface SessionActivityEntry extends SessionActivity {
+  updatedAt?: string;
   sessionId: string;
 }
 export const SESSION_ACTIVITY_BATCH_LIMIT = 100;

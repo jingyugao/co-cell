@@ -478,3 +478,17 @@ test('Claude tail opens at latest, pages only on top, and keeps reading position
   await expect(page.locator('.tool-card')).toHaveAttribute('open', '');
   await expect(buttonByName('收起')).toBeVisible();
 });
+
+test('visible terminal activity reorders session summaries without a reload', async ({ page, ui, isMobile }) => {
+  ui.sessions.get('old-session').projectId = 'other';
+  const terminal = ui.sessions.get('second-session');
+  Object.assign(terminal, { projectId: 'other', title: '终端会话', updatedAt: '2025-01-01T00:00:00.000Z' });
+  await page.route('**/api/sessions/activity?*', route => route.fulfill({ json: [
+    { sessionId: terminal.id, status: 'completed', hasPendingInput: false, updatedAt: '2026-02-01T00:00:00.000Z' },
+  ] }));
+  await page.goto('/projects/other');
+  if (isMobile) await page.getByRole('button', { name: '打开导航' }).click();
+  const rows = page.locator('.session-list [data-session-id]');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toHaveAttribute('data-session-id', terminal.id);
+});

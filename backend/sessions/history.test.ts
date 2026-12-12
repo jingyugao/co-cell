@@ -12,7 +12,7 @@ import type { SandboxRuntime } from '../execution/container-runtime.js';
 import { SessionManager } from './manager.js';
 import { MemoryWebStateStore } from '../testing/memory-web-state.js';
 import { MemoryCoordinator } from '../infra/storage/coordination.js';
-import { installSessionsRoutes } from './routes.js';
+import { historyWindow, installSessionsRoutes } from './routes.js';
 
 const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'test',
   modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
@@ -95,6 +95,15 @@ test('Sandbox Claude GET and SSE expose a cursor and older history preserves ste
     assert.equal(latest.historyNextCursor, `before:${turns[1].id}`);
     assert.deepEqual(latest.turns, turns.slice(1));
     assert.equal(latest.turnCount, 21);
+    assert.equal(latest.hasMore, true);
+    const displaced = { ...steer, status: 'running' };
+    const projected = historyWindow({ ...latest, turns: [displaced, ...latest.turns] });
+    assert.deepEqual(projected.turns, latest.turns);
+    assert.deepEqual(projected.extraRunningTurns, [displaced]);
+    const small = await (await app.request(path + '?limit=3')).json();
+    assert.deepEqual(small.turns, turns.slice(-3));
+    assert.deepEqual(small.extraRunningTurns, []);
+    assert.equal(small.historyNextCursor, `before:${turns[18].id}`);
     const page = await app.request(`${path}/turns?cursor=${encodeURIComponent(latest.historyNextCursor)}`);
     assert.equal(page.status, 200);
     assert.deepEqual(await page.json(), { turns: [steer], nextCursor: null });

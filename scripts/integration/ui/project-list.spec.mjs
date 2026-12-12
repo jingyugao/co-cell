@@ -391,6 +391,8 @@ test('WSL Claude pagination loads older history after empty SSE and refreshes it
   await expect(ordered).toHaveText(['已检查环境', '改用测试模式', '已完成检查']);
   await expect(page.getByText('迟到的后台任务通知')).toBeVisible();
   await expect(page.getByText('摘要：后台任务已完成')).toBeVisible();
+  await expect(page.getByText('任务详细报告')).toBeHidden();
+  await page.getByText('任务报告', { exact: true }).click();
   await expect(page.getByText('任务详细报告')).toBeVisible();
   await expect(page.getByText('正在查看报告')).toBeVisible();
   await expect(page.getByText('汇报未完成')).toBeVisible();

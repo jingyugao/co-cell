@@ -14,6 +14,8 @@ test('generic dynamic tools authorize every invocation and preserve arguments, o
   const home = join(root, 'home'), binaryRoot = join(root, 'bin');
   await mkdir(join(home, '.ssh'), { recursive: true }); await mkdir(binaryRoot);
   await writeFile(join(home, '.ssh/key'), 'private credential');
+  // The temporary directory can be inside an ESM package.
+  await writeFile(join(binaryRoot, 'package.json'), '{"type":"commonjs"}');
   await writeFile(join(binaryRoot, 'fixture-tool'), `#!${process.execPath}
 const fs=require('node:fs');
 const args=process.argv.slice(2);
@@ -118,9 +120,10 @@ test('unsupported runtime modes fail before authorization or dynamic execution',
 test('CoCell CLI routes native tools and their catalog through the protected Guest command', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-launcher-catalog-'));
   try {
-    const agent = join(root, 'agent'), client = join(root, 'client.mjs');
+    const agent = join(root, 'agent.cjs'), client = join(root, 'client.mjs');
     await writeFile(agent, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)))`, { mode: 0o755 });
     const source = (await readFile(new URL('../../deploy/box-wrap/tool-client.mjs', import.meta.url), 'utf8'))
+      .replace('./tool-credential-bootstrap.mjs', new URL('../../deploy/box-wrap/tool-credential-bootstrap.mjs', import.meta.url).href)
       .replace('../../util/tool-working-directory.mjs', new URL('../../util/tool-working-directory.mjs', import.meta.url).href)
       .replace('/opt/cellbox/bin/cellbox-container-agent', agent);
     await writeFile(client, source);
@@ -140,7 +143,7 @@ test('CoCell CLI routes native tools and their catalog through the protected Gue
 test('CoCell CLI forwards glab API stdin through a private temporary file', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-glab-stdin-'));
   try {
-    const agent = join(root, 'agent'), client = join(root, 'client.mjs');
+    const agent = join(root, 'agent.cjs'), client = join(root, 'client.mjs');
     await writeFile(agent, `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
@@ -153,6 +156,7 @@ console.log(JSON.stringify({ args, file, body: body.toString('base64'), mode: fs
 if (args.includes('--fail-fixture')) process.exit(7);
 `, { mode: 0o755 });
     const source = (await readFile(new URL('../../deploy/box-wrap/tool-client.mjs', import.meta.url), 'utf8'))
+      .replace('./tool-credential-bootstrap.mjs', new URL('../../deploy/box-wrap/tool-credential-bootstrap.mjs', import.meta.url).href)
       .replace('../../util/tool-working-directory.mjs', new URL('../../util/tool-working-directory.mjs', import.meta.url).href)
       .replace('/opt/cellbox/bin/cellbox-container-agent', agent);
     await writeFile(client, source);

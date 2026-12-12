@@ -130,10 +130,9 @@ function importHistory(records, modifiedAt, itemSources, itemRecords) {
   const parents = new Map();
   const localCommands = new Set(), metaRecords = new Set();
   const owners = new Map();
-  let incomplete = false, recordIndex = 0;
+  let recordIndex = 0;
   for (const record of records) {
     const recordId = record.uuid || `native-record-${recordIndex++}`;
-    if (record.isSidechain || record.type === 'attachment' || (record.type === 'system' && record.subtype === 'compact_boundary')) incomplete = true;
     if (record.isMeta && record.uuid && contentParts(record)?.some(part => part?.type === 'text' && typeof part.text === 'string'
       && /^<local-command-caveat>[\s\S]*<\/local-command-caveat>$/i.test(part.text.trim()))) metaRecords.add(record.uuid);
     if (record.isSidechain) continue;
@@ -161,7 +160,7 @@ function importHistory(records, modifiedAt, itemSources, itemRecords) {
         if (!trimmed) continue;
         if (input) input.prompt += '\n' + text;
         else {
-          input = { id: recordId, prompt: text, images: [], status: 'completed', items: [], startedAt: stamp, completedAt: stamp };
+          input = { id: recordId, prompt: text, images: [], status: 'completed', items: [], startedAt: stamp, turnOrigin: 'terminal' };
           owners.set(recordId, input);
           turns.push(input);
         }
@@ -173,8 +172,6 @@ function importHistory(records, modifiedAt, itemSources, itemRecords) {
           if (tool.result === undefined) tool.result = { status, output };
           else if (tool.result && (tool.result.status !== status || tool.result.output !== output)) tool.result = null;
         }
-      } else if (record.type === 'user') {
-        incomplete = true;
       } else if (record.type === 'assistant' && owner) {
         if ((part.type === 'text' || part.type === 'thinking') && typeof (part.text ?? part.thinking) === 'string') {
           const item = { id: recordId + '-' + index, type: part.type === 'text' ? 'agent_message' : 'reasoning', text: part.text ?? part.thinking };
@@ -194,7 +191,8 @@ function importHistory(records, modifiedAt, itemSources, itemRecords) {
         } else if (!['text', 'thinking'].includes(part.type)) {
           owner.items.push({ id: recordId + '-' + index, type: 'agent_message', text: '[此历史内容暂不支持显示]' });
         }
-        owner.completedAt = stamp;
+        if (record.message?.stop_reason === 'end_turn' && validTimestamp(record.timestamp))
+          owner.completedAt = record.timestamp;
       }
     }
   }
@@ -208,7 +206,6 @@ function importHistory(records, modifiedAt, itemSources, itemRecords) {
     else item.result = { content: [{ type: 'text', text: result.output }] };
     item.status = result.status;
   }
-  if (incomplete && turns.length) turns[0].items.unshift({ id: 'native-history-incomplete', type: 'agent_message', text: '[部分附件、子会话或压缩历史暂不支持显示]' });
   return { turns, title: turns[0]?.prompt.slice(0, 100), updatedAt: modifiedAt };
 }
 

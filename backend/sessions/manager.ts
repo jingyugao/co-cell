@@ -1294,7 +1294,7 @@ export class SessionManager {
     void task.finally(() => this.inputTasks.delete(task));
   }
 
-  private async readClaudeSession(metadata: Session, watch?: SubscriptionWatch, signal?: AbortSignal, paged = false): Promise<Session> {
+  private async readClaudeSession(metadata: Session, watch?: SubscriptionWatch, signal?: AbortSignal, paged = false, limit = 20): Promise<Session> {
     const session = await this.refreshSessionSandbox(metadata);
     if (!session.threadId) return { ...session, turns: [], status: 'idle' };
     const box = session.sandbox?.id;
@@ -1306,7 +1306,7 @@ export class SessionManager {
         if (session.sandbox.status !== 'ready') throw new Error('请先恢复项目 Sandbox');
       }
       const result = await client.snapshot(box, session.id, watch?.box === box && watch.snapshot?.updatedAt === session.updatedAt ? watch.etag : undefined,
-        signal, paged ? { limit: 20 } : undefined);
+        signal, paged ? { limit } : undefined);
       if (!result && watch?.snapshot) return watch.snapshot;
       if (!result) throw new Error('缺少 Claude 会话快照');
       const { turns, nextCursor, historyRevision, turnCount, hasQueuedAnswers } = result.snapshot;
@@ -1324,7 +1324,7 @@ export class SessionManager {
   }
 
   private nativeSessionView(session: Session, page: { turns: Turn[]; nextCursor?: string | null }): Session {
-    const turns = page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const turns = page.turns.map(turn => withNativeUserInput(turn));
     const answers: NativeUserInputAnswers = new Map();
     collectNativeUserInputAnswers(turns, answers);
     return { ...sessionMetadata(session), turns: turns.map(turn => withNativeUserInput(turn, answers)),
@@ -1419,11 +1419,11 @@ export class SessionManager {
     return result;
   }
 
-  private async readNativeSession(metadata: Session): Promise<Session> {
+  private async readNativeSession(metadata: Session, limit = 20): Promise<Session> {
     const session = await this.refreshSessionSandbox(metadata);
     if (!session.threadId) return { ...sessionMetadata(session), historyNextCursor: null };
     try {
-      const page = await this.readSandboxHistory(session, { limit: 20 });
+      const page = await this.readSandboxHistory(session, { limit });
       const view = this.nativeSessionView(session, page);
       const inputs = await this.applyRecordedReplies(view, true);
       if (inputs.some(input => input.type === 'question_reply' && ['queued', 'sending', 'unknown'].includes(input.status)))
@@ -1454,11 +1454,11 @@ export class SessionManager {
     return false;
   }
 
-  async read(id: string, signal?: AbortSignal): Promise<Session> {
+  async read(id: string, signal?: AbortSignal, limit = 20): Promise<Session> {
     const session = await this.readMetadata(id);
-    if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session, undefined, signal);
-    if (session.agentKind === 'claude-code') return this.readClaudeSession(session, undefined, signal, true);
-    if (this.isNativeSession(session)) return this.readNativeSession(session);
+    if (this.registeredHostSession(session)) return this.readRegisteredHostSession(session, undefined, signal, limit);
+    if (session.agentKind === 'claude-code') return this.readClaudeSession(session, undefined, signal, true, limit);
+    if (this.isNativeSession(session)) return this.readNativeSession(session, limit);
     if (session.settings.executionMode === 'sandbox') {
       const snapshot = await this.snapshot(id);
       if (!session.threadId) {
@@ -1473,7 +1473,7 @@ export class SessionManager {
           historyError };
       }
       try {
-        const page = await this.readSandboxHistory(session, { limit: 20 });
+        const page = await this.readSandboxHistory(session, { limit });
         this.historyErrors.delete(id);
         const nativeSession = this.isNativeSession(session);
         const turns = page.turns.map(native => {
@@ -1488,11 +1488,10 @@ export class SessionManager {
             ...(current.userInputRequests ? { userInputRequests: current.userInputRequests } : {}) } : native);
         });
         const live = session.turns.filter(turn => turn.status === 'running');
-        for (const turn of live) if (!turns.some(candidate => candidate.id === turn.id)) turns.push(turn);
-        turns.sort((left, right) => left.startedAt.localeCompare(right.startedAt));
+        const extraRunningTurns = live.filter(turn => !turns.some(candidate => candidate.id === turn.id));
         const result = { ...snapshot,
           ...(this.isNativeSession(session) ? { status: turns.some(turn => turn.status === 'running') ? 'running' as const : turns.at(-1)?.status ?? 'idle' as const } : {}),
-          turns: this.withUserInputHistory(session, turns), historyNextCursor: page.nextCursor ?? null, historyError: undefined };
+          extraRunningTurns, turns: this.withUserInputHistory(session, turns), historyNextCursor: page.nextCursor ?? null, historyError: undefined };
         await this.applyRecordedReplies(result);
         return result;
       } catch (error) {
@@ -1512,7 +1511,13 @@ export class SessionManager {
     signal?.throwIfAborted();
     if (this.registeredHostSession(session)) {
       const page = await this.requireRegisteredHost().history(session, cursor, 20, signal);
-      return { turns: this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
+      return { turns: session.agentKind === 'claude-code' ? page.turns : this.nativeSessionView(session, page).turns, nextCursor: page.nextCursor ?? null };
+    }
+    if (session.settings.executionMode === 'local' && session.agentKind !== 'claude-code' && cursor.startsWith('before:')) {
+      const end = session.turns.findIndex(turn => turn.id === cursor.slice(7));
+      if (end < 0) throw new HttpError(409, '历史分页位置已变化，请重新加载');
+      const start = Math.max(0, end - 20);
+      return { turns: session.turns.slice(start, end), nextCursor: start ? 'before:' + session.turns[start].id : null };
     }
     if (session.settings.executionMode !== 'sandbox' || !session.threadId) throw new HttpError(400, '此会话没有可分页的 Sandbox 历史');
     if (session.agentKind === 'claude-code') {
@@ -1527,13 +1532,13 @@ export class SessionManager {
     }
     const page = await this.readSandboxHistory(session, { cursor, limit: 20, signal });
     if (this.isNativeSession(session)) {
-      const result = { turns: page.turns.map(turn => withNativeUserInput(turn)).sort((a, b) => a.startedAt.localeCompare(b.startedAt)), nextCursor: page.nextCursor ?? null };
+      const result = { turns: page.turns.map(turn => withNativeUserInput(turn)), nextCursor: page.nextCursor ?? null };
       await this.applyRecordedReplies({ id, turns: result.turns }, true);
       return result;
     }
     const result = { turns: this.withUserInputHistory(session, page.turns.map(turn => withNativeUserInput({ ...turn,
       userInputRequests: session.turns.find(old => old.id === turn.id || old.nativeTurnId === turn.id)?.userInputRequests ?? turn.userInputRequests,
-    })).sort((left, right) => left.startedAt.localeCompare(right.startedAt))), nextCursor: page.nextCursor ?? null };
+    }))), nextCursor: page.nextCursor ?? null };
     await this.applyRecordedReplies({ id, turns: result.turns });
     return result;
   }

@@ -782,9 +782,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
             snapshot.hasQueuedAnswers = allTurns.some(turn => turn.userInputRequests?.some(request => request.deliveryStatus === 'queued'));
           }
           snapshot.historyRevision = createHash('sha256').update(JSON.stringify(allTurns.slice(0, start))).digest('hex');
-          const ids = new Set(snapshot.turns.map(turn => turn.id));
-          for (const turn of allTurns) if (turn.status === 'running' && !ids.has(turn.id)) snapshot.turns.push(turn);
-          snapshot.turns.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+          snapshot.turns = allTurns.slice(0, start).filter(turn => turn.status === 'running').concat(snapshot.turns);
         }
         const bytes = Buffer.from(JSON.stringify(snapshot));
         if (bytes.length > 1024 * 1024) {

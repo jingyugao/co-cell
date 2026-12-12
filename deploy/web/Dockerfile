@@ -22,6 +22,9 @@ COPY packages ./packages
 RUN --mount=type=cache,id=swarm-hive-pnpm-store,target=/pnpm/store,sharing=locked \
   pnpm install --offline --frozen-lockfile
 
+# Cached packages can be root-only. Fix the image after unmounting the pnpm store.
+RUN find node_modules ! -perm -004 -exec chmod a+rX {} +
+
 # The API and Gateway run as UID 1000. Source files can have mode 0600.
 COPY --chown=1000:1000 . .
 RUN pnpm build

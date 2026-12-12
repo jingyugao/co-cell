@@ -88,9 +88,14 @@ for (const [phase, outcome, label] of [
     assert.deepEqual(after.notifications.map(n => [n.id, n.taskNotification.result, n.taskNotification.report, n.taskNotification.reporting, n.items.map(i => i.text)]),
       [[before[0].id, 'Native result', 'Native report\n', 'incomplete', ['Partial progress']]]);
     assert.equal(after.turns.length, 1);
+    assert.equal(after.turns[0].turnOrigin, 'terminal');
+    assert.equal(after.turns[0].completedAt, phase === 'running' ? undefined : foreground.timestamp);
+    assert.equal(after.turns[0].items.some(item => item.id === 'native-history-incomplete'), false);
     if (phase === 'running') {
       await append({ ...foreground, timestamp: '2026-01-01T00:00:08Z', parentUuid: reply.uuid });
       const completed = await createClaudeHistoryReader(root)(cwd, sessionId);
+      assert.equal(completed.turns[0].completedAt, '2026-01-01T00:00:08Z');
+      assert.equal(completed.turns[0].items.some(item => item.id === 'native-history-incomplete'), false);
       const visible = unmappedClaudeNotifications(completed.turns, completed.notifications);
       assert.ok(completed.turns[0].items.some(item => item.text === 'Foreground answer'));
       assert.equal(visible[0].taskNotification.reporting, 'incomplete');

@@ -111,8 +111,7 @@ export function useNativeSession({ selected, enabled, session, setSession, onErr
       const local = new Map(current.turns.map(turn => [turn.nativeTurnId ?? turn.id, turn]));
       const turns = merged.turns.map(turn => liveTurns.has(turn.nativeTurnId ?? turn.id)
         ? { ...turn, ...local.get(turn.nativeTurnId ?? turn.id) } : turn);
-      const latestLocal = [...local.values()].filter(turn => liveTurns.has(turn.nativeTurnId ?? turn.id))
-        .sort((left, right) => right.startedAt.localeCompare(left.startedAt))[0];
+      const latestLocal = [...local.values()].reverse().find(turn => liveTurns.has(turn.nativeTurnId ?? turn.id));
       const keepTerminalStatus = latestLocal && latestLocal.status !== 'running'
         && turns.some(turn => turn.id === latestLocal.id && turn.status !== 'running');
       return withNativeQuestions({ ...merged, ...(keepTerminalStatus ? { status: current.status } : {}), turns });

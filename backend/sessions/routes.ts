@@ -2,11 +2,26 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { HttpError } from '../../util/errors.js';
 import { streamSSE } from 'hono/streaming';
-import { claudeEffortLevels, SESSION_ACTIVITY_BATCH_LIMIT, type AppConfig, type StreamMessage, type SubmitTurnResponse } from '../../protocol/types.js';
+import { claudeEffortLevels, SESSION_ACTIVITY_BATCH_LIMIT, type AppConfig, type Session, type StreamMessage, type SubmitTurnResponse } from '../../protocol/types.js';
 import type { SessionManager } from './manager.js';
 import { claudeReattach } from '../../protocol/runtime-connector.js';
 import { claudeBackgroundLogQuery, claudeBackgroundTaskId } from '../../protocol/claude-background-tasks.js';
 import { normalizePermissionMode } from '../../protocol/permission-modes.js';
+
+// ACP v1 includes older running turns before its exclusive paging anchor.
+export function historyWindow(session: Session, limit = 20): Session {
+  let cursor = session.historyNextCursor;
+  if (cursor === undefined) {
+    // Local read-only transcripts have no upstream pagination.
+    if (session.settings.executionMode !== 'local' || !session.turns.length || session.historyError) return session;
+    cursor = session.turns.length > limit ? 'before:' + session.turns[session.turns.length - limit].id : null;
+  }
+  const anchor = cursor?.startsWith('before:') ? cursor.slice(7) : undefined;
+  const start = anchor ? session.turns.findIndex(turn => turn.id === anchor || turn.nativeTurnId === anchor) : 0;
+  const extraRunningTurns = start > 0 ? session.turns.slice(0, start).filter(turn => turn.status === 'running')
+    : session.extraRunningTurns ?? [];
+  return { ...session, historyNextCursor: cursor, turns: start > 0 ? session.turns.slice(start) : session.turns, hasMore: !!cursor, extraRunningTurns };
+}
 
 const settingsSchema = z.object({
   executionMode: z.enum(['local', 'sandbox']),
@@ -54,7 +69,8 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
   });
   app.get('/api/sessions/:id', async c => {
     c.header('Cache-Control', 'no-store');
-    return c.json(await manager.read(c.req.param('id'), c.req.raw.signal));
+    const limit = z.coerce.number().int().min(1).max(20).default(20).parse(c.req.query('limit'));
+    return c.json(historyWindow(await manager.read(c.req.param('id'), c.req.raw.signal, limit), limit));
   });
   app.get('/api/sessions/:id/subagents', async c => c.json(await manager.subagents(c.req.param('id'))));
   app.get('/api/sessions/:id/background-tasks', async c => {
@@ -128,7 +144,7 @@ export function installSessionsRoutes(app: Hono, manager: SessionManager, config
       const send = (message: StreamMessage) => {
         queue = queue.then(async () => {
           if (closed) return;
-          if (!closed) await stream.writeSSE({ data: JSON.stringify(message) });
+          if (!closed) await stream.writeSSE({ data: JSON.stringify('session' in message ? { ...message, session: historyWindow(message.session) } : message) });
         }).catch(() => { closed = true; finish(); });
       };
       const unsubscribe = manager.subscribe(id, send);

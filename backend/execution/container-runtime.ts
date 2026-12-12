@@ -764,7 +764,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       const response = await client.request('thread/turns/list', { threadId: session.threadId,
         itemsView: 'full', sortDirection: 'desc', limit: options.limit ?? 20,
         ...(options.cursor ? { cursor: options.cursor } : {}) });
-      return { turns: (response.data ?? []).map((rawTurn: any) => this.mapAppServerTurn(rawTurn)), nextCursor: response.nextCursor ?? null };
+      return { turns: (response.data ?? []).map((rawTurn: any) => this.mapAppServerTurn(rawTurn)).reverse(), nextCursor: response.nextCursor ?? null };
     }, options.signal).catch(error => { throw this.safeError(error); });
   }
 

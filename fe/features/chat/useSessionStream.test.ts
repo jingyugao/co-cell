@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Session, SessionTurnPage, Turn } from '../../../protocol/types.js';
-import { HostHistoryCoordinator, mergeSession, reconcileHostHistory } from './useSessionStream.js';
+import { HostHistoryCoordinator, mergeOrder, mergeSession, reconcileHostHistory } from './useSessionStream.js';
 import { applySdkEvent } from '../../../util/session-events.js';
 
 const now = '2026-09-24T00:00:00.000Z';
@@ -739,4 +739,70 @@ test('reconnect catches up multiple pages and resolves displaced running turns a
     assert.equal(result.turns[0].userInputRequests?.[0].status, 'answered');
     assert.equal(result.historyNextCursor, 'before:1');
   }
+});
+
+test('same timestamp older page stays before the tail across repeated snapshots', async () => {
+  const tail = { ...base, turns: [turn('B', now)], historyNextCursor: 'before:B' };
+  let current: Session | null = null;
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; },
+    async () => ({ turns: [turn('A', now)], nextCursor: null }), error => assert.fail(String(error)));
+  coordinator.accept(tail);
+  await coordinator.loadOlder();
+  const ids = () => current?.turns.map(value => value.id);
+  assert.deepEqual(ids(), ['A', 'B']);
+  coordinator.accept(tail);
+  assert.deepEqual(ids(), ['A', 'B']);
+  coordinator.close();
+});
+
+test('terminal Claude history advances completion evidence along with late text', async () => {
+  const previous: Session = { ...base, agentKind: 'claude-code', turns: [{ ...turn('A', now), items: [] }] };
+  const result = await reconcileHostHistory(previous, { ...previous, turns: [{ ...turn('A', now), completedAt: now }] }, assert.fail);
+  assert.equal(result.turns[0].completedAt, now);
+});
+
+test('overlapping server order wins over timestamps and contradictory refreshes cannot reorder displayed IDs', () => {
+  const a = turn('A', '2026-02-01T09:00:00+08:00');
+  const b = turn('B', '2026-02-01T02:00:00Z');
+  const c = turn('C', '');
+  const current = { ...base, turns: [a, c] };
+  const merged = mergeSession(current, { ...base, turns: [a, b, b, c] });
+  assert.deepEqual(merged.turns.map(t => t.id), ['A', 'B', 'C']);
+  assert.deepEqual(mergeSession(merged, { ...base, turns: [c, b, a] }).turns.map(t => t.id), ['A', 'B', 'C']);
+});
+
+test('a tail revision never chases a page, even during a manual read with a concurrent append', async () => {
+  const entries = Array.from({ length: 54 }, (_, i) => turn(String(i), now));
+  const older = deferred<SessionTurnPage>();
+  let requests = 0;
+  let current: Session = { ...base, agentKind: 'claude-code', turns: entries.slice(33, 53), hasMore: true,
+    historyNextCursor: 'before:33', historyRevision: 'initial' };
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; },
+    async cursor => { requests++; assert.equal(cursor, 'before:33'); return older.promise; }, error => assert.fail(String(error)));
+  coordinator.accept(current);
+  const loading = coordinator.loadOlder();
+  coordinator.accept({ ...current, turns: entries.slice(34), historyNextCursor: 'before:34', historyRevision: 'updated' });
+  older.resolve({ turns: entries.slice(13, 33), nextCursor: 'before:13' });
+  assert.equal(await loading, true);
+  assert.deepEqual(current.turns.map(t => t.id), entries.slice(13).map(t => t.id));
+  assert.equal(current.historyNextCursor, 'before:13');
+  assert.equal(requests, 1);
+  coordinator.close();
+});
+
+test('independent runs between common anchors use stable IDs without sorting either run', () => {
+  const first = ['A', 'Z', 'B', 'D'], second = ['A', 'C', 'D'];
+  for (const [left, right] of [[first, second], [second, first]])
+    assert.deepEqual(mergeOrder(left, right, false), ['A', 'C', 'Z', 'B', 'D']);
+});
+
+test('a wider refresh does not reveal older turns ahead of the confirmed cursor', () => {
+  let current: Session = { ...base, turns: [turn('B', now), turn('C', now)], historyNextCursor: 'before:B', hasMore: true };
+  const coordinator = new HostHistoryCoordinator(() => current, value => { current = value; }, assert.fail, error => assert.fail(String(error)));
+  coordinator.accept(current);
+  coordinator.accept({ ...current, turns: [turn('A', now), ...current.turns], historyNextCursor: null, hasMore: false });
+  assert.deepEqual(current.turns.map(t => t.id), ['B', 'C']);
+  assert.equal(current.historyNextCursor, 'before:B');
+  assert.equal(current.hasMore, true);
+  coordinator.close();
 });

@@ -87,7 +87,7 @@ export interface CompactionContent { itemId?: string; segment: number; timestamp
 export interface Turn {
   /** Kind of the submission that started this native execution. */
   type?: InputRequestType;
-  turnOrigin?: 'task_notification';
+  turnOrigin?: 'task_notification' | 'terminal';
   /** Independent native task outcome and whether Claude finished reporting it. */
   taskNotification?: { reporting: 'incomplete' | 'completed'; summary?: string; result?: string; report?: string };
   segment?: number;
@@ -315,7 +315,11 @@ export interface Session {
   createdAt: string;
   updatedAt: string;
   turns: Turn[];
-  /** Cursor for older App Server turns in a session-detail response. Never persisted. */
+  /** Window metadata for detail and event responses only. */
+  hasMore?: boolean;
+  /** Running controls outside the visible window, in source order. */
+  extraRunningTurns?: Turn[];
+  /** Opaque cursor for the next older page. Never persisted. */
   historyNextCursor?: string | null;
   /** Fingerprint of the projected WSL Claude turns before the first page. Never persisted. */
   historyRevision?: string;

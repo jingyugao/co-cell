@@ -96,7 +96,7 @@ export class RegisteredHostExecution {
     const result = verify(history, raw);
     if (session.threadId && session.threadId !== result.nativeId) throw new HttpError(409, 'Host 原生会话绑定与保存记录不符');
     if (!session.threadId && result.nativeId) await this.store.bindConversation(session, result.nativeId);
-    const turns = kind === 'codex' ? result.turns.map(mapAppServerTurn) : result.turns as Turn[];
+    const turns = kind === 'codex' ? result.turns.map(mapAppServerTurn).reverse() : result.turns as Turn[];
     for (const question of result.questions ?? []) {
       const turn = turns.find(value => value.id === question.turnId || value.nativeTurnId === question.turnId);
       if (turn) (turn.userInputRequests ??= []).push(question.request);

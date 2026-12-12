@@ -30,20 +30,47 @@ function preserveClientFailures(canonical: Session, current: Session | null): Se
     && !turns.some(other => other.id === turn.id
       || (turn.nativeTurnId && (other.id === turn.nativeTurnId || other.nativeTurnId === turn.nativeTurnId))));
   if (!missing.length && turns.every((turn, index) => turn === canonical.turns[index])) return canonical;
-  return { ...canonical, turns: [...turns, ...missing].sort((a, b) => a.startedAt.localeCompare(b.startedAt)) };
+  return { ...canonical, turns: [...turns, ...missing] };
 }
 
-export function mergeSession(current: Session | null, incoming: Session, hostHistory = false): Session {
-  if (!current || current.id !== incoming.id || (incoming.settings.executionMode !== 'sandbox' && !hostHistory)) return preserveClientFailures(incoming, current);
+// Merge two server-ordered subsequences. Never move displayed keys. When a
+// snapshot contradicts their order, only accept updates to known identities.
+export function mergeOrder(existing: string[], incoming: string[], older: boolean): string[] {
+  const positions = new Map(existing.map((id, i) => [id, i]));
+  const result: string[] = [];
+  let start = 0;
+  let pending: string[] = [];
+  for (const id of new Set(incoming)) {
+    const index = positions.get(id);
+    if (index === undefined) { pending.push(id); continue; }
+    if (index < start) return existing;
+    // Two independent runs between the same anchors have no server-defined
+    // order relative to one another. Break that tie by stable ID only.
+    const gap = existing.slice(start, index);
+    if (start > 0 && pending.length && gap.length && pending[0] < gap[0]) result.push(...pending, ...gap, id);
+    else result.push(...gap, ...pending, id);
+    pending = [];
+    start = index + 1;
+  }
+  const rest = existing.slice(start);
+  return older ? result.concat(pending, rest) : result.concat(rest, pending);
+}
+
+export function mergeSession(current: Session | null, incoming: Session, hostHistory = false, older = false): Session {
+  if (!current || current.id !== incoming.id || (incoming.settings.executionMode !== 'sandbox' && !hostHistory && incoming.hasMore === undefined)) return preserveClientFailures(incoming, current);
   if (current.threadId && current.threadId !== incoming.threadId) return incoming;
   const key = (turn: Turn) => turn.nativeTurnId ?? turn.id;
   const turns = new Map(current.turns.map(turn => [key(turn), turn]));
-  const turnIds = new Map(current.turns.map(turn => [turn.id, key(turn)]));
+  const order = [...turns.keys()];
+  const aliases = new Map(current.turns.flatMap(turn => [[turn.id, key(turn)], [key(turn), key(turn)]] as const));
+  const received: string[] = [];
+  const absorbed = new Set<string>();
   for (const turn of incoming.turns) {
-    // Acceptance adds a native ID to an existing CoCell turn. Match either
-    // identity and remove the old key before reindexing the merged turn.
-    const previousKey = turnIds.get(turn.id) ?? key(turn);
-    const previous = turns.get(previousKey) ?? turns.get(key(turn));
+    const slot = aliases.get(key(turn)) ?? aliases.get(turn.id) ?? key(turn);
+    const old = aliases.get(turn.id);
+    if (old && old !== slot) absorbed.add(old);
+    received.push(slot);
+    const previous = turns.get(slot);
     const previousInputs = previous?.additionalUserInputs;
     const incomingInputs = turn.additionalUserInputs;
     const additionalUserInputs = !previousInputs ? incomingInputs : !incomingInputs ? previousInputs
@@ -51,21 +78,22 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
         : incomingInputs.every((value, index) => previousInputs[index] === value) ? previousInputs : incomingInputs;
     const items = turn.items.length ? turn.items : previous?.items ?? turn.items;
     const merged = previous ? { ...previous, ...turn,
+      ...(previous.turnOrigin === 'terminal' && turn.nativeTurnId && { turnOrigin: turn.turnOrigin }),
       prompt: turn.prompt || previous.prompt,
       ...(incoming.agentKind === 'claude-code' ? mergeClaudeSteers(previous, turn, items) : {
         additionalUserInputs,
         additionalUserInputPositions: additionalUserInputs === incomingInputs
           ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
       }), items } : turn;
-    turns.delete(previousKey);
-    turns.delete(key(turn));
-    turns.set(key(merged), merged);
-    turnIds.set(merged.id, key(merged));
+    turns.set(slot, merged);
+    aliases.set(merged.id, slot);
+    aliases.set(key(merged), slot);
   }
+  const ordered = mergeOrder(order.filter(id => !absorbed.has(id)), received.filter(id => !absorbed.has(id)), older).map(id => turns.get(id)!);
   const steers = new Set(incoming.agentKind === 'claude-code'
     ? [...turns.values()].flatMap(turn => turn.additionalUserInputPositions?.map(position => position.itemId) ?? []) : []);
-  const merged: Session = { ...incoming, turns: [...turns.values()].filter(turn => turn.nativeTurnId || !steers.has(turn.id))
-    .sort((left, right) => left.startedAt.localeCompare(right.startedAt)),
+  const merged: Session = { ...incoming, turns: ordered.filter(turn => turn.nativeTurnId || !steers.has(turn.id)),
+    hasMore: current.turns.length ? current.hasMore ?? incoming.hasMore : incoming.hasMore,
     ...(incoming.threadId === current.threadId && !incoming.contextUsage && current.contextUsage
       ? { contextUsage: current.contextUsage } : {}),
     historyRevision: incoming.historyRevision ?? current.historyRevision,
@@ -211,7 +239,9 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
       report: incomingNotice.report ?? currentNotice.report,
     } : incomingNotice ?? currentNotice;
     const steers = nativeCopy ? mergeClaudeSteers(current, current, items) : mergeClaudeSteers(current, turn, items);
-    return { ...current, items, ...steers, userInputRequests, taskNotification };
+    return { ...current, items, ...steers, userInputRequests, taskNotification,
+      ...(!nativeCopy && turn.status === current.status && turn.completedAt && (!current.completedAt ||
+        Date.parse(turn.completedAt) > Date.parse(current.completedAt)) && { completedAt: turn.completedAt }) };
   }
   if (!isTerminal(turn.status)) return live ? turn : current;
 
@@ -274,10 +304,10 @@ function withinLoadedHistory(anchor: Session, incoming: Session, displayed: Sess
   return { ...incoming, turns: keepHistoryRange(incoming.turns, bottom, running) };
 }
 
-function mergeHostHistory(current: Session | null, incoming: Session, live = false): Session {
+function mergeHostHistory(current: Session | null, incoming: Session, live = false, older = false): Session {
   return mergeSession(current, current?.id === incoming.id && current.threadId === incoming.threadId
     && incoming.agentKind === 'claude-code'
-    ? { ...incoming, turns: reconcileHistoryPageTurns(current, incoming.turns, live) } : incoming, true);
+    ? { ...incoming, turns: reconcileHistoryPageTurns(current, incoming.turns, live) } : incoming, true, older);
 }
 
 export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>,
@@ -314,7 +344,7 @@ export async function reconcileHostHistory(current: Session, incoming: Session, 
   if ((incoming.historyNextCursor && !connected) || (refreshOlder && bottom && !reachedBottom))
     throw new Error('历史分页位置已变化，请重新加载');
   let result = current;
-  for (const turns of pages.reverse()) result = mergeHostHistory(result, { ...incoming, turns });
+  if (pages.length) result = mergeHostHistory(result, { ...incoming, turns: pages.reverse().flat() }, false, true);
   return mergeHostHistory(result, withinLoadedHistory(current, incoming, displayed), true);
 }
 
@@ -347,6 +377,20 @@ export class HostHistoryCoordinator {
 
   accept(incoming: Session) {
     if (this.closed) return;
+    if (incoming.hasMore !== undefined || this.anchor?.hasMore !== undefined) {
+      const current = this.get();
+      const same = current && current.id === incoming.id && current.threadId === incoming.threadId;
+      // A disconnected tail cannot establish continuity. Restart at its
+      // cursor instead of joining disjoint windows or chasing earlier pages.
+      const reset = same && !incoming.historyError && incoming.hasMore && current.turns.length &&
+        !incoming.turns.some(turn => current.turns.some(old => sameTurn(old, turn)));
+      if (!same || reset) { this.manual?.abort(); this.manual = null; ++this.bindingRevision; }
+      const previous = same && !reset && current.turns.length ? current : null;
+      const snapshot = previous ? withinLoadedHistory(previous, incoming, previous) : incoming;
+      this.anchor = mergeHostHistory(previous, snapshot, true);
+      this.publish(this.anchor);
+      return;
+    }
     const key = JSON.stringify([incoming.id, incoming.threadId, incoming.historyNextCursor, incoming.historyRevision, incoming.historyError, incoming.turns]);
     this.latest = incoming;
     if (key === this.historyKey) {
@@ -407,12 +451,13 @@ export class HostHistoryCoordinator {
   async loadOlder(beforeMerge?: () => void) {
     const initial = this.get();
     const cursor = initial?.historyNextCursor;
-    if (!cursor || this.manual || this.closed) return false;
+    if (initial?.hasMore === false || !cursor || this.manual || this.closed) return false;
     const startedAtBottom = sameHistoryCursor(initial.turns, cursor, this.anchor?.historyNextCursor);
     const controller = new AbortController();
     this.manual = controller;
     try {
       const page = await this.fetchPage(cursor, controller.signal);
+      if (initial?.hasMore && page.nextCursor === cursor) throw new Error('历史分页位置重复，请重试');
       if (this.closed || controller.signal.aborted) return false;
       const current = this.get();
       if (!current || current.id !== initial?.id || current.threadId !== initial.threadId) return false;
@@ -431,14 +476,16 @@ export class HostHistoryCoordinator {
       else if (!atBottom && bottom >= 0)
         turns = keepHistoryRange(turns, bottom, current.turns.filter(turn => turn.status === 'running'));
       beforeMerge?.();
-      const merged = mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, turns) }, true);
+      const merged = mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, turns) }, true, true);
       const newest = anchor?.turns.at(-1);
       const closesGap = !atBottom && atVisibleCursor && newest && turns.some(turn => coversHistoryTurn(turn, newest));
       if (anchor && atBottom)
-        this.anchor = { ...mergeHostHistory(anchor, { ...anchor, turns }), historyNextCursor: page.nextCursor };
+        this.anchor = { ...mergeHostHistory(anchor, { ...anchor, turns }, false, true), historyNextCursor: page.nextCursor };
       else if (anchor && closesGap) this.anchor = { ...merged, historyNextCursor: anchor.historyNextCursor };
-      this.publish({ ...merged, historyNextCursor: atVisibleCursor
-        ? closesGap ? anchor?.historyNextCursor : page.nextCursor : current.historyNextCursor });
+      const historyNextCursor = atVisibleCursor
+        ? closesGap ? anchor?.historyNextCursor : page.nextCursor : current.historyNextCursor;
+      this.publish({ ...merged, historyNextCursor,
+        hasMore: initial?.hasMore === undefined ? current.hasMore : !!historyNextCursor });
       return true;
     } catch (error) { if (!this.closed && !controller.signal.aborted) this.onError(error); return false; }
     finally { if (this.manual === controller) this.manual = null; }
@@ -570,19 +617,21 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
   const loadOlder = async (beforeMerge?: () => void) => {
     const cursor = session?.historyNextCursor;
     const id = selected;
-    if (!id || !cursor || loadingOlderRef.current) return false;
+    if (!id || !cursor || session?.hasMore === false || loadingOlderRef.current) return false;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
       if (pagedHistory && historyCoordinator.current) return await historyCoordinator.current.loadOlder(beforeMerge);
       const page = await api<SessionTurnPage>(
-        `/api/sessions/${encodeURIComponent(id)}/turns?cursor=${encodeURIComponent(cursor)}`);
+        `/api/sessions/${encodeURIComponent(id)}/turns?cursor=${encodeURIComponent(cursor)}`, { signal: AbortSignal.timeout(30000) });
       if (native) page.turns = page.turns.map(turn => turn.nativeTurnId ? { ...turn, id: turn.nativeTurnId } : turn);
-      if (selectedRef.current !== id) return false;
+      if (selectedRef.current !== id || sessionRef.current?.threadId !== session.threadId ||
+        sessionRef.current?.historyNextCursor !== cursor) return false;
+      if (page.nextCursor === cursor) throw new Error('历史分页位置重复，请重试');
       beforeMerge?.();
       setSession(current => {
         if (current?.id !== id) return current;
-        return { ...mergeSession(current, { ...current, turns: page.turns }, pagedHistory), historyNextCursor: page.nextCursor };
+        return { ...mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, page.turns) }, true, true), hasMore: !!page.nextCursor, historyNextCursor: page.nextCursor };
       });
       return true;
     } catch (error) { if (selectedRef.current === id) onErrorRef.current(errorMessage(error)); return false; }

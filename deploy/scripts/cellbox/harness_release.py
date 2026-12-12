@@ -131,12 +131,13 @@ def product_assets(root, assets):
         with (root / "agent.yaml").open("xb") as target:
             target.write(manifest_data)
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs", "cellbox-connector.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs", "cellbox-connector.mjs", "tool-credential-bootstrap.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
     (root / "protocol").mkdir()
-    shutil.copyfile(PRODUCT.parents[1] / "protocol/cellbox-connector.mjs", root / "protocol/cellbox-connector.mjs")
+    for name in ("cellbox-connector.mjs", "tool-credential-bootstrap.mjs"):
+        shutil.copyfile(PRODUCT.parents[1] / "protocol" / name, root / "protocol" / name)
     for name in ("tool-working-directory.mjs", "tool-runtime-identity.mjs", "dynamic-tool-config.mjs"):
         dest = root / "util" / name
         dest.parent.mkdir(exist_ok=True)

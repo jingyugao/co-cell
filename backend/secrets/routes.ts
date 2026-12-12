@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import type { SecretService } from './service.js';
+import { toolCredentialBootstrap } from '../../protocol/tool-credential-bootstrap.mjs';
 import { TOOL_NAME_PATTERN } from '../../util/tool-secrets.js';
 import { HttpError } from '../../util/errors.js';
 import { RESOURCE_NAME } from '../../protocol/api-resource-types.js';
@@ -29,6 +30,12 @@ export function installSecretRoutes(app: Hono, secrets: SecretService, projectEx
     const input = z.object({ boxId }).strict().parse(await c.req.json());
     const token = c.req.header('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? '';
     return c.json(await secrets.runtimeToolCatalog(input.boxId, token));
+  });
+  app.post(toolCredentialBootstrap.path, async c => {
+    c.header('Cache-Control', 'no-store');
+    const input = z.object({ boxId }).strict().parse(await c.req.json());
+    const token = c.req.header('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? '';
+    return c.json(await secrets.bootstrapCredentials(input.boxId, token));
   });
   app.post('/api/tool-runtime/authorize', async c => {
     const input = z.object({ boxId, tool, args: z.array(z.string().max(8192)).max(32) }).strict().parse(await c.req.json());

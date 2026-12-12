@@ -29,7 +29,7 @@ async function selectedAssets() {
   return join(release, 'assets');
 }
 
-export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential }) {
+export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential, bootstrapToolCredentials }) {
   const shutdown = new AbortController();
   const abort = () => shutdown.abort();
   process.on('SIGTERM', abort);
@@ -56,6 +56,8 @@ export async function runHarness({ runBoxConnector, hasBoxConnector, readBoxCred
     process.env.COCELL_HARNESS_BIN = join(release, 'bin');
     process.env.PATH = [process.env.PATH, process.env.COCELL_HARNESS_BIN, join(release, 'codex/bin'),
       join(release, 'codex/codex-path'), join(release, 'claude')].filter(Boolean).join(':');
+    await bootstrapToolCredentials({ home, assignedBoxId, signal: shutdown.signal, log });
+    if (shutdown.signal.aborted) return 0;
     await installReleaseShell(home, release);
     await attachReleaseSkills({ release, assets, home, workspace });
 

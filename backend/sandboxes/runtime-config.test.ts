@@ -42,7 +42,7 @@ function fixture(batch = false) {
   } } as unknown as CellboxSandboxProvider;
   const secrets = { repository, homes: {}, publishHome: async () => { publications++; }, registerRuntime: async (_id: string, projectId: string, gen: number) => {
     assert.equal(projectId, 'project-one'); registeredGeneration = gen; return `runtime-${gen}`;
-  }, runtimeCatalogToken: () => undefined } as unknown as SecretService;
+  }, runtimeCatalogToken: () => undefined, runtimeBootstrapToken: (boxId: string) => 'bootstrap-' + boxId } as unknown as SecretService;
   const options = { provider, secrets, toolBrokerUrl: 'http://broker.example.test' };
   const lifecycle = () => new SandboxLifecycle([new SandboxRuntimeConfig(options).extension]);
   const reconcile = (host = lifecycle()) => host.run({ action: 'reconcile', resourceKey: 'project:project-one', sandboxId: 'box-one' }, async () => {});
@@ -308,6 +308,7 @@ test('Connector rollout provisions staged Boxes before activation and rotates th
   await lifecycle.run({ ...context, action: 'reconcile', sandboxId: 'box-existing' }, async () => {});
   assert.equal(issued.size, 0);
   assert.equal(JSON.parse(fake.writes[0].bytes).connector, undefined);
+  assert.equal(JSON.parse(fake.writes[0].bytes).bootstrapToken, undefined);
   phase = 'staged';
   const sandboxId = 'box-new';
   const source = join(sharedDataRoot, 'runtime', 'tool-configs', sandboxId + '.json');
@@ -316,7 +317,9 @@ test('Connector rollout provisions staged Boxes before activation and rotates th
   assert.equal((await stat(source)).mode & 0o777, 0o600);
   assert.equal(await readFile(marker, 'utf8'), '');
   await lifecycle.run({ ...context, action: 'activate', sandboxId }, async () => {
-    assert.equal(JSON.parse(await readFile(source, 'utf8')).connector.boxGeneration, 1);
+    const descriptor = JSON.parse(await readFile(source, 'utf8'));
+    assert.equal(descriptor.connector.boxGeneration, 1);
+    assert.equal(descriptor.bootstrapToken, 'bootstrap-' + sandboxId);
     assert.equal(JSON.parse(fake.writes.at(-1)!.bytes).connector.boxId, sandboxId);
   });
   assert.equal(fake.writes.length, 2, 'Activation did not reissue the same generation');
@@ -324,7 +327,9 @@ test('Connector rollout provisions staged Boxes before activation and rotates th
     fake.setGeneration(++generation);
     phase = 'running';
   });
-  assert.equal(JSON.parse(await readFile(source, 'utf8')).connector.boxGeneration, 2);
+  const resumed = JSON.parse(await readFile(source, 'utf8'));
+  assert.equal(resumed.connector.boxGeneration, 2);
+  assert.equal(resumed.bootstrapToken, 'bootstrap-' + sandboxId);
   assert.equal(JSON.parse(fake.writes.at(-1)!.bytes).connector.credential, '2'.repeat(43));
   await lifecycle.run({ ...context, action: 'destroy', sandboxId }, async () => {});
   assert.deepEqual(revoked, [sandboxId]);

@@ -4,6 +4,11 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Hono } from 'hono';
+import { installOperatorAccess } from '../access/operator.js';
+import { toolCredentialBootstrap } from '../../protocol/tool-credential-bootstrap.mjs';
+import { HttpError } from '../../util/errors.js';
+import { installSecretRoutes } from './routes.js';
 import type { DynamicTool, DynamicToolInput } from '../../protocol/tool-types.js';
 import type { ToolScript, ToolScriptInput } from '../../protocol/tool-script-types.js';
 import { MemoryRoleRepository } from './role-repository.js';
@@ -156,4 +161,38 @@ test('named credentials are discovered by Load hooks and checked against project
     await service.roles.assign(projectId, null);
     await assert.rejects(service.authorize('ssh-box', 'ssh', ['prod', 'uptime']), /未授权/);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('bootstrap accepts only the bound Box identity and returns only native Git/MySQL files without role grants', async t => {
+  const { service, repository, projectId, toolRoot } = fixture([]);
+  t.after(() => rm(toolRoot, { recursive: true, force: true }));
+  await service.mountHomes(toolRoot);
+  const home = join(toolRoot, 'runtime', 'debug-homes');
+  const git = Buffer.from('https://test:fixture@git.example.test\n');
+  const mysql = Buffer.from([0, 0, 0, 0, 1, 2, 255]);
+  await Promise.all([
+    writeFile(join(home, '.git-credentials'), git),
+    writeFile(join(home, '.mylogin.cnf'), mysql),
+    writeFile(join(home, 'unrelated'), 'excluded'),
+  ]);
+  const box = 'bootstrap-box';
+  const identity = { projectId, generation: 7 };
+  await service.registerRuntime(box, projectId, identity.generation);
+  const token = service.runtimeBootstrapToken(box, identity)!;
+  const app = new Hono();
+  app.onError((error, c) => error instanceof HttpError ? c.json({ error: error.message }, error.status as 403) : c.text('Unexpected error', 500));
+  installOperatorAccess(app, { publicUrl: 'https://web.example.test', token: 'x'.repeat(32), projects: () => [] });
+  installSecretRoutes(app, service, () => true);
+  const request = (credential: string) => app.request('http://broker.example.test' + toolCredentialBootstrap.path, {
+    method: 'POST', headers: { authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ boxId: box }),
+  });
+  assert.equal((await request(service.runtimeCatalogToken(box)!)).status, 403);
+  assert.equal((await request(service.runtimeBootstrapToken('another-box', identity)!)).status, 403);
+  const response = await request(token);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), { '.git-credentials': git.toString('base64'), '.mylogin.cnf': mysql.toString('base64') });
+  await repository.forgetRuntime(box);
+  assert.equal((await request(token)).status, 403);
 });

@@ -60,7 +60,10 @@ class PackagedServeTest(unittest.TestCase):
             fixture = '/fixture/serve.test.mjs'
             for mode in ('codex', 'acp'):
                 release.script(root / mode, 'exec /release/bin/node ' + fixture + ' ' + mode + ' "$@"')
-            release.script(root / 'guest', 'if [ "$3" = "@connector" ]; then exec cat /home/agent/credential; fi\nprintf "%s\\n" "$@"')
+            release.script(root / 'guest', 'case "$3" in\n'
+                           '@connector) exec cat /home/agent/credential;;\n'
+                           '@bootstrap-identity) exec cat /home/agent/bootstrap-identity;;\n'
+                           'esac\nprintf "%s\\n" "$@"')
             result = subprocess.run(sandbox + [
                 '--die-with-parent', '--unshare-pid', '--proc', '/proc', '--dev', '/dev',
                 '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin:/release/bin',

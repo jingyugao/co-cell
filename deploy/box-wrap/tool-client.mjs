@@ -3,6 +3,8 @@ import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, write
 import { join } from 'node:path';
 import { encodeWorkingDirectory } from '../../util/tool-working-directory.mjs';
 
+import { bootstrapToolCredentials, nativeToolPath } from './tool-credential-bootstrap.mjs';
+
 const [name, ...input] = process.argv.slice(2);
 function readCatalog() {
   try {
@@ -22,13 +24,20 @@ if (builtin === 'serve') {
     try {
       const { runHarness } = await import(process.env.COCELL_HARNESS_BIN ? '../../harness-entry.mjs' : './harness-entry.mjs');
       const { runBoxConnector, hasBoxConnector, readBoxCredential } = await import('./cellbox-connector.mjs');
-      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential });
+      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential, bootstrapToolCredentials });
     } catch {
       // Startup errors may include native arguments, provider settings or credentials.
       console.error('co-cell serve: Harness startup or shutdown failed');
       process.exitCode = 1;
     }
   }
+} else if (builtin === 'git' || builtin === 'mysql') {
+  const result = spawnSync(builtin, name === 'help' ? ['--help'] : input, {
+    stdio: 'inherit', env: { ...process.env, PATH: nativeToolPath() },
+  });
+  if (result.error) console.error(`Native ${builtin} is unavailable: ${result.error.code}`);
+  if (result.signal) process.kill(process.pid, result.signal);
+  else process.exitCode = result.status ?? 1;
 } else if (builtin === 'api' || builtin === 'project' || builtin === 'codex-worker') {
   try {
     const args = name === 'help' ? ['--help'] : input;

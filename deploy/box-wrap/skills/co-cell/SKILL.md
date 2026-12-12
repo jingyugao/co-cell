@@ -1,6 +1,6 @@
 ---
 name: co-cell
-description: Use CoCell project coordination and project-authorized GitLab, Kubernetes, MySQL, and API resources.
+description: Use CoCell project coordination and project-authorized GitLab, Kubernetes, and API resources, plus native Git and MySQL.
 ---
 
 # CoCell
@@ -11,7 +11,7 @@ Run `co-cell tool list` to see the tools and credential targets available to the
 
 - GitLab. From the Git checkout, run `co-cell glab mr view 123` to read a merge request. Use normal `glab` arguments for issues and pipelines.
 - Kubernetes. Run `co-cell kubectl -n NAMESPACE get deployment NAME` to inspect a deployment. Set the context when the request specifies one.
-- MySQL. Use the project's configured login path for read-only queries, for example `co-cell mysql --login-path=NAME -e 'SELECT 1'`.
+- Git and MySQL. Use native `git` with HTTPS remotes and use the Sandbox's named MySQL login path for read-only queries, for example `mysql --login-path=NAME -e 'SELECT 1'`.
 
 ## API resources
 

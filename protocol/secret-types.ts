@@ -1,7 +1,7 @@
 import type { DynamicToolExecution } from './tool-types.js';
 export type ProxyTool = string;
 /** Stored in the Guest's private credential slot and stable across resume. */
-export interface ToolHomeRuntimeConfig { mode: 'home'; boxId: string; url: string; catalogToken?: string;
+export interface ToolHomeRuntimeConfig { mode: 'home'; boxId: string; url: string; catalogToken?: string; bootstrapToken?: string;
   connector?: import('./cellbox-connector.mjs').BoxCredential }
 /** Generic tools use their native HOME defaults when no path override is configured. */
 export interface ToolAuthorization {

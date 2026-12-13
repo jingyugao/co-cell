@@ -492,3 +492,79 @@ test('visible terminal activity reorders session summaries without a reload', as
   await expect(rows).toHaveCount(2);
   await expect(rows.first()).toHaveAttribute('data-session-id', terminal.id);
 });
+
+test('notification folds remember user choices and keep failures and unfinished reports visible', async ({ page, ui }) => {
+  await ui.complete('paused');
+  const session = ui.sessions.get('old-session');
+  const notice = { id: 'notice', turnOrigin: 'task_notification', prompt: '后台任务通知 · task1 · 已完成',
+    images: [], status: 'completed', startedAt: session.createdAt,
+    taskNotification: { reporting: 'completed', summary: '检查完成'.repeat(90), result: '检查结果', report: '检查报告' },
+    items: [{ id: 'reply', type: 'agent_message', text: '后台回复' }] };
+  session.turns = [notice,
+    { ...notice, id: 'failed', prompt: '后台任务通知 · task2 · 失败' },
+    { ...notice, id: 'pending', taskNotification: { ...notice.taskNotification, reporting: 'incomplete' } },
+    { ...notice, id: 'error', status: 'failed', error: '执行异常' }];
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor() { window.pushStateFrame = session => this.onmessage({ data: JSON.stringify({ type: 'state', session }) }); }
+      close() {}
+    };
+  });
+  await page.goto('/sessions/old-session');
+  const entry = page.locator('#turn-notice');
+  const title = entry.locator('summary');
+  await expect(title).toContainText('检查完成');
+  await expect(title).toContainText('已完成');
+  expect(await title.evaluate(el => el.offsetHeight)).toBeLessThan(40);
+  expect(await title.locator('strong').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(page.locator('#turn-error .assistant-header')).toContainText('执行失败');
+  for (const id of ['failed', 'pending', 'error']) {
+    await expect(page.locator('#turn-' + id).getByText('检查报告')).toBeVisible();
+    await expect(page.locator('#turn-' + id).locator('details')).toHaveCount(0);
+  }
+  for (const text of ['检查结果', '检查报告', '后台回复']) await expect(entry.getByText(text)).toBeHidden();
+  await title.click();
+  for (const text of ['检查结果', '检查报告', '后台回复']) await expect(entry.getByText(text)).toBeVisible();
+  notice.taskNotification.report = '更新后的报告';
+  await page.evaluate(state => window.pushStateFrame(state), session);
+  await expect(entry.getByText('更新后的报告')).toBeVisible();
+  await page.reload();
+  await expect(entry.getByText('更新后的报告')).toBeVisible();
+  await title.click();
+  await page.reload();
+  await expect(title).toBeVisible();
+  await expect(entry.getByText('更新后的报告')).toBeHidden();
+});
+
+test('coordinator messages show their latest progress and leave actionable reports open', async ({ page, ui }) => {
+  await ui.complete('paused');
+  const session = ui.sessions.get('old-session');
+  const progress = { sessionId: session.id, generation: 1, requestId: 'req1', activity: 'milestone',
+    summary: '最新进展', blockers: [], reportedAt: session.createdAt };
+  ui.projects.get('paused').coordinator = { coordinatorSessionId: session.id, generation: 1, latestProgress: progress };
+  const turn = { id: 'coord', prompt: 'CoCell 项目 paused，当前协调者 Session old-session，代际 1，requestId req1。操作说明\n\nworker 汇报',
+    startedAt: session.createdAt, images: [], status: 'completed', items: [{ id: 'reply', type: 'agent_message', text: '详细回复' }] };
+  const recorded = { ...turn, id: 'recorded', prompt: 'worker 历史汇报', items: [
+    { type: 'command_execution', id: 'report', status: 'completed', command: 'cocell project report paused --json',
+      aggregated_output: JSON.stringify({ ...progress, requestId: 'older', summary: '历史里程碑' }) },
+    { type: 'agent_message', id: 'long', text: '历史汇报'.repeat(400) + '汇报末尾' },
+  ] };
+  session.turns = [recorded, turn, { ...turn, id: 'normal', prompt: '普通问题' }];
+  await page.goto('/sessions/old-session');
+  const history = page.locator('#turn-recorded');
+  const heading = history.locator('.notification-fold > summary');
+  await expect(heading).toContainText('历史里程碑');
+  await heading.click();
+  await expect(history.getByText(/汇报末尾$/)).toBeVisible();
+  const entry = page.locator('#turn-coord');
+  await expect(entry.locator('summary')).toContainText('最新进展');
+  await expect(entry.getByText('详细回复')).toBeHidden();
+  await expect(page.locator('#turn-normal').getByText('详细回复')).toBeVisible();
+  await entry.locator('summary').click();
+  await expect(entry.getByText('详细回复')).toBeVisible();
+  await entry.locator('summary').click();
+  progress.activity = 'waiting_user';
+  await page.reload();
+  await expect(entry.getByText('详细回复')).toBeVisible();
+  await expect(entry.locator('details')).toHaveCount(0);
+});

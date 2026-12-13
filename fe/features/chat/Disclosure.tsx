@@ -39,11 +39,15 @@ export function Disclosure({ idKey, inherit = [], children, ...props }: Componen
   }}>{children}</details>;
 }
 
+export const FullMessageText = createContext(false);
+
 export function LongText({ idKey, text, children, reveal }: { idKey: string; text: string; children: ReactNode; reveal?: boolean }) {
   const scope = useContext(FoldScope);
   const key = foldKey(scope, idKey);
   const [open, setOpen] = useState(() => !!scope && preferences.get(key) === true);
   useLayoutEffect(() => { if (reveal) setOpen(true); }, [reveal]);
+  const full = useContext(FullMessageText);
+  if (full && (idKey === 'prompt' || idKey.startsWith('item:'))) return children;
   const lines = text.split(/\r?\n/, 25);
   let fence = '', codeLines = 0;
   const longCode = lines.some(line => {

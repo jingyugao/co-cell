@@ -4,7 +4,10 @@ import { createConnection } from 'mysql2/promise';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { traced } from '@co-cell/sandbox';
 
+const mysqlQuery = Symbol('mysqlQuery');
+
 export interface SharedLease {
+  readonly [mysqlQuery]?: QueryConnection['query'];
   readonly signal: AbortSignal;
   assertHeld(): void;
   release(): Promise<void>;
@@ -24,12 +27,18 @@ type QueryConnection = {
 };
 export type CoordinatorConnectionFactory = () => Promise<QueryConnection>;
 
-type ActiveLease = {
+/** Submit a single statement on the connection owning the named lock.
+ * Never expose the connection itself: it can be reused after release. */
+export async function executeOnLease(lease: SharedLease, sql: string, values: unknown[]) {
+  lease.assertHeld();
+  const query = lease[mysqlQuery];
+  if (!query) throw new Error('A MySQL coordination lease is required');
+  await query(sql, values);
+}
+
+type ActiveLease = SharedLease & {
   key: string;
-  signal: AbortSignal;
   controller: AbortController;
-  assertHeld(): void;
-  release(): Promise<void>;
 };
 type RunContext = Map<string, ActiveLease>;
 
@@ -190,6 +199,7 @@ export class MySqlCoordinator implements SharedCoordinator {
       void context.with(ROOT_CONTEXT, () => lease.release());
     };
     lease = {
+      [mysqlQuery]: connection.query.bind(connection),
       key,
       signal: controller.signal,
       controller,

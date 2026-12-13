@@ -20,6 +20,7 @@ import { applyNativeEvent, type NativeBusinessEvent } from '../../sessions/nativ
 import { collectNativeUserInputAnswers, withNativeUserInput, type NativeUserInputAnswers } from '../../../util/user-input.js';
 import { HttpError } from '../../../util/errors.js';
 import { sessionMetadata } from '../../../util/session-metadata.js';
+import { executeOnLease, type SharedLease } from './coordination.js';
 import { mergeRecord } from './record-merge.js';
 import { date, fromJson, iso, inputRequestFromRow, mainTurnValues, projectFromRow, projectValues, PROJECT_COLUMNS, requestTurnValues, SESSION_COLUMNS, sessionFromRow, sessionValues, turnFromRow, type SessionTurnRow } from './relational-records.js';
 
@@ -95,16 +96,10 @@ export class MySqlWebStateStore implements WebStateStore, ImageCatalogStore {
     const [rows] = await this.pool.query<Array<RowDataPacket & { document: DefaultImageSelection | string }>>("SELECT document FROM image_settings WHERE name='default'");
     return rows[0] ? this.document<DefaultImageSelection>(rows[0].document) : undefined;
   }
-  async saveDefaultImage(selection: DefaultImageSelection | undefined, image?: ImageRecord) {
-    const connection = await this.pool.getConnection();
-    try {
-      await connection.beginTransaction();
-      if (selection) await connection.query("INSERT INTO image_settings (name,document) VALUES ('default',CAST(? AS JSON)) ON DUPLICATE KEY UPDATE document=VALUES(document)", [JSON.stringify(selection)]);
-      else await connection.query("DELETE FROM image_settings WHERE name='default'");
-      if (image) await connection.query('INSERT INTO managed_images (id,document) VALUES (?,CAST(? AS JSON)) ON DUPLICATE KEY UPDATE document=VALUES(document)', [image.id, JSON.stringify(image)]);
-      await connection.commit();
-    } catch (error) { await connection.rollback().catch(() => undefined); throw error; }
-    finally { connection.release(); }
+  async saveDefaultImage(selection: DefaultImageSelection, lease: SharedLease) {
+    // A separate pool checkout could finish after this request lost the lock.
+    await executeOnLease(lease, "INSERT INTO image_settings (name,document) VALUES ('default',CAST(? AS JSON)) ON DUPLICATE KEY UPDATE document=VALUES(document)",
+      [JSON.stringify(selection)]);
   }
   async init(managed = true) {
     if (managed) {

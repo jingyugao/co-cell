@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Project, Session } from '../../../protocol/types.js';
+import { MySqlCoordinator } from './coordination.js';
 import { createWebStateStore, MySqlWebStateStore } from './web-state.js';
 import { PROJECT_COLUMNS, projectFromRow, projectValues, SESSION_COLUMNS, sessionFromRow, sessionValues } from './relational-records.js';
 
@@ -193,4 +194,41 @@ test('project mutation uses the latest locked row, skips no-op writes, and rolls
   assert.equal(commits, 2);
   assert.equal(releases, 3, 'each transaction releases its dedicated connection');
   assert.equal(statements.at(-1), 'rollback');
+});
+
+test('a delayed default write cannot use a lease after the lock connection is reused', async () => {
+  const writes: unknown[] = [];
+  let connections = 0;
+  const coordinator = new MySqlCoordinator('mysql://user@db.invalid/cocell', {
+    connectionFactory: async () => {
+      connections++;
+      return {
+        async query(sql, values) {
+          if (sql.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+          if (sql.includes('RELEASE_LOCK')) return [[{ released: 1 }], []];
+          assert.match(sql, /INSERT INTO image_settings/);
+          writes.push(JSON.parse(String(values?.[0])));
+          return [[], []];
+        },
+        async end() {},
+      };
+    },
+  });
+  const store = Object.create(MySqlWebStateStore.prototype) as MySqlWebStateStore;
+  const selection = { templateId: 'template', revisionId: 'A' };
+  try {
+    const first = await coordinator.tryAcquire('images:default-revision');
+    assert.ok(first);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const delayed = gate.then(() => store.saveDefaultImage({ ...selection, revisionId: 'B' }, first));
+    await first.release();
+    const next = await coordinator.tryAcquire('images:default-revision');
+    assert.ok(next);
+    assert.equal(connections, 1);
+    resume();
+    await assert.rejects(delayed, /lease is no longer held/);
+    await store.saveDefaultImage(selection, next);
+    assert.deepEqual(writes, [selection]);
+  } finally { await coordinator.close(); }
 });

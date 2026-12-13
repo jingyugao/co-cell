@@ -871,3 +871,44 @@ test('a user can submit a complete command-shaped example without provenance', a
     assert.equal((await readClaudeNativeHistory(config, workspace, nativeId)).turns[0].prompt, text);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('ACP patches finish the owning tool across prompts without confusing reused IDs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cocell-acp-tools-'));
+  const directory = join(root, 'state'), adapter = join(root, 'adapter.mjs');
+  const call = (toolCallId, command) => ({ sessionUpdate: 'tool_call', toolCallId, kind: 'execute', rawInput: { command } });
+  const result = (toolCallId, rawOutput, status = 'completed') => ({ sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput });
+  const frames = [
+    [call('late', 'pwd'), call('shared', 'first command'), result('shared', 'first result')],
+    [result('late', '/tmp'), result('late', '/t'), result('late', 'conflict', 'failed'),
+      call('shared', 'second command'), result('shared', 'ambiguous')],
+  ];
+  await writeFile(adapter, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const sessionId = '${randomUUID()}', frames = ${JSON.stringify(frames)};
+const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }));
+createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/prompt') {
+    for (const update of frames.shift()) send({ method: 'session/update', params: { sessionId, update } });
+    return send({ id: m.id, result: { stopReason: 'end_turn' } });
+  }
+  send({ id: m.id, result: m.method === 'session/new' ? { sessionId } : {} });
+});
+`, { mode: 0o700 });
+  const host = await startClaudeAcpHost({ directory, workspace: root, command: adapter, port: 0 });
+  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
+  const session = randomUUID(), url = `http://127.0.0.1:${host.port}/sessions/${session}`;
+  const saved = async () => JSON.parse(await readFile(join(directory, session + '.json'), 'utf8'));
+  for (const prompt of ['first', 'second']) {
+    const id = randomUUID();
+    assert.equal((await fetch(url + '/turns', { method: 'POST', body: JSON.stringify({ id, prompt, cwd: root }) })).status, 200);
+    const read = async () => (await saved()).turns.find(turn => turn.id === id);
+    for (let i = 0; i < 100 && (await read()).status === 'running'; i++) await delay(10);
+    assert.equal((await read()).status, 'completed');
+  }
+  const { turns } = await saved();
+  assert.deepEqual(turns.map(turn => turn.items.map(item => [item.command, item.status, item.aggregated_output])), [
+    [['pwd', 'completed', '/tmp'], ['first command', 'completed', 'first result']],
+    [['second command', 'in_progress', '']],
+  ]);
+});

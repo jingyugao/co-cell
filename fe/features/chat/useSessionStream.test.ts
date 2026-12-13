@@ -806,3 +806,41 @@ test('a wider refresh does not reveal older turns ahead of the confirmed cursor'
   assert.equal(current.hasMore, true);
   coordinator.close();
 });
+
+test('Claude reconnects preserve tool progress independently of prompt completion', () => {
+  const snapshot = (output: string, status: Turn['status'] = 'running', pending = false): Session => ({
+    ...base, agentKind: 'claude-code', hasMore: false, status, turns: [{ ...turn('web', now), status, items: [
+      { id: 'T', type: 'command_execution', command: 'pwd', aggregated_output: output, status: pending ? 'in_progress' : 'completed' },
+    ] }],
+  });
+  const first = snapshot('/tmp'), last = snapshot('/tmp/new', 'completed');
+  let visible = first, direct = first;
+  const coordinator = new HostHistoryCoordinator(() => visible, next => { visible = next; },
+    async () => assert.fail('unexpected page'), error => assert.fail(String(error)));
+  for (const [page, expected] of [[first, first], [snapshot(''), first], [snapshot('/t'), first],
+    [snapshot('', 'running', true), first], [last, last], [first, last]]) {
+    coordinator.accept(page);
+    direct = mergeSession(direct, page);
+    for (const session of [direct, visible]) {
+      assert.deepEqual(session.turns[0].items, expected.turns[0].items);
+      assert.equal(session.turns[0].status, expected.status);
+      assert.equal(session.status, expected.status);
+    }
+  }
+  coordinator.close();
+  for (const next of [{ ...snapshot(''), id: 'other' }, { ...snapshot(''), threadId: 'other' }])
+    assert.deepEqual(mergeSession(visible, next), next);
+});
+
+test('a late ACP result can replace a preview without reopening its prompt', () => {
+  const tool = { type: 'command_execution' as const, id: 'T', command: 'pwd', status: 'in_progress' as const, aggregated_output: 'preview' };
+  const final = { ...tool, status: 'completed' as const, aggregated_output: '/tmp' };
+  for (const status of ['failed', 'cancelled', 'completed'] as const) {
+    const prompt = { ...turn('web', now), status, items: [tool] };
+    const current: Session = { ...base, agentKind: 'claude-code', status, turns: [prompt] };
+    const next = mergeSession(current, { ...current, turns: [{ ...prompt, items: [final] }] });
+    assert.deepEqual(next.turns[0].items, [final]);
+    assert.equal(next.turns[0].status, status);
+    assert.deepEqual(mergeSession(next, current).turns[0].items, [final]);
+  }
+});

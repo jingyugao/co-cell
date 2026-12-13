@@ -19,7 +19,6 @@ tar -xzf "$archive" -C "$pkg/scripts" --strip-components=2 \
   package/dist/claude-stop-hook.js package/dist/codex-stop-hook.js
 cp hindsight-apm/stop.mjs "$pkg/scripts/"
 echo '{"type":"module"}' > "$pkg/scripts/package.json"
-echo '{}' > "$pkg/scripts/empty.json"
 cat > "$pkg/apm.yml" <<'YAML'
 name: co-cell-hindsight
 description: Optional project-scoped Hindsight Stop hooks

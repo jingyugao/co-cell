@@ -422,7 +422,26 @@ test('creation with an explicitly chosen version pins that revision instead of t
     assert.equal(options.metadata?.cellboxRevisionId, 'python-r3');
     return sandbox;
   };
+  const info = await provider.getInfo(sandbox.sandboxId);
+  provider.getInfo = async () => ({ ...info, templateIdentity: { ...info.templateIdentity!, revisionId: 'python-r3' } });
   await projects.acquire(target, { create: true, save: async () => {} });
+});
+
+test('pinned creation rejects a conflicting pending request or observed Box revision', async () => {
+  const { provider, target, sandbox, record, projects, counts } = fixture();
+  target.imageSelection = { imageId: 'python', imageName: 'Python', category: '开发', versionId: 'r1', version: 'v1',
+    templateId: 'python-template', revisionId: 'r1', image: 'registry/python' };
+  const acquire = () => projects.acquire(target, { create: true, save: async state => {
+    assert.notEqual(state.status, 'ready');
+  } });
+  target.sandbox = { ...record, status: 'starting', creation: { metadata: { cellboxRevisionId: 'r2' } } };
+  await assert.rejects(acquire(), /r1.*r2/);
+  assert.equal(counts.create, 0);
+  target.sandbox = undefined;
+  const info = await provider.getInfo(sandbox.sandboxId);
+  provider.getInfo = async () => ({ ...info, templateIdentity: { ...info.templateIdentity!, revisionId: 'r2' } });
+  await assert.rejects(acquire(), /r1.*r2/);
+  assert.equal(counts.create, 1);
 });
 
 test('creation without a saved image selection uses the configured template rather than its pinned bootstrap revision', async () => {

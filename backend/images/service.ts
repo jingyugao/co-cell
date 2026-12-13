@@ -61,7 +61,7 @@ export class ImageCatalog {
   private async defaultSelection(): Promise<DefaultImageSelection | undefined> {
     if (this.options.defaultRevisionId) {
       const revision = await this.configuredRevision(this.options.defaultRevisionId);
-      return revision && { templateId: revision.templateId, revisionId: revision.id };
+      return revision?.id === this.options.defaultRevisionId ? { templateId: revision.templateId, revisionId: revision.id } : undefined;
     }
     const saved = await this.store.loadDefaultImage();
     if (saved?.templateId && saved.revisionId) return saved;
@@ -260,6 +260,8 @@ export class ImageCatalog {
     if (version.deprecatedAt) throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
     if (version.projectReady === false) throw new HttpError(409, '此 Cellbox revision 尚未配置 CoCell 启动器，不能用于 CoCell 项目');
     const remote = await this.client.getTemplateRevision(version.revisionId);
+    if (remote.id !== version.revisionId || remote.templateId !== version.templateId)
+      throw new HttpError(502, `Cellbox 版本不匹配，期望 ${version.templateId}/${version.revisionId}，实际 ${remote.templateId}/${remote.id}`);
     if (remote.status !== 'active') throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
     if (!isMountedImageRevision(remote, this.profileId)) throw new HttpError(409, '请选择使用挂载式 Guest 的基础镜像版本');
     return { imageId: image.id, imageName: image.name, category: image.category, versionId: version.id,

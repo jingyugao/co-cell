@@ -69,6 +69,12 @@ export class ProjectSandboxes {
     if (!target.sandbox && target.imageSelection && !target.imageSelection.templateId)
       throw new Error('项目仍引用旧导入镜像，请先迁移为 Cellbox template。');
     const creating = !target.sandbox || Boolean(options.create && target.sandbox.creation);
+    const saved = target.imageSelection;
+    const pinned = saved?.revisionId && saved.selectionPolicy !== 'latest' ? saved : undefined;
+    const checkPin = (actual?: string) => {
+      if (pinned && actual !== pinned.revisionId)
+        throw new HttpError(409, `Sandbox 版本不匹配，期望 ${pinned.revisionId}，实际 ${actual ?? '未知'}`);
+    };
     const context: SandboxLifecycleContext = { action: creating ? 'create' : 'connect', resourceKey: resourceKey(target),
       sandboxId: target.sandbox?.id, signal: options.signal,
       metadata: { runtimeType: 'cellbox', ...(target.projectId ? { projectId: target.projectId } : {}), sessionId: target.id } };
@@ -76,11 +82,10 @@ export class ProjectSandboxes {
       let sandbox: SandboxHandle;
       if (creating) {
         let metadata = target.sandbox?.creation?.metadata;
-        if (!metadata) {
+        if (metadata) checkPin(metadata.cellboxRevisionId);
+        else {
           // Resolve once per creation attempt, before persisting its immutable parameters.
-          const saved = target.imageSelection;
-          const selection = saved?.revisionId && saved.selectionPolicy !== 'latest'
-            ? saved : await this.latestImage?.(target) ?? saved;
+          const selection = pinned ?? await this.latestImage?.(target) ?? saved;
           if (selection && (!selection.templateId || !selection.revisionId)) throw new Error('最新镜像缺少 Cellbox revision');
           const templateId = target.imageSelection?.templateId ?? this.defaultTemplateId;
           metadata = { ...context.metadata, app: 'codex-web', workingDirectory: target.settings.workingDirectory,
@@ -91,6 +96,7 @@ export class ProjectSandboxes {
               : templateId ? { cellboxTemplateId: templateId } : {}) };
           if (this.provider.prepareCreate) {
             metadata = await this.provider.prepareCreate(this.template, metadata);
+            checkPin(metadata.cellboxRevisionId);
             const initial: SandboxState = { id: `box-${randomUUID()}`, template: this.template, status: 'starting',
               workingDirectory: target.settings.workingDirectory, ownerKey: metadata.cellboxOwnerKey,
               ...(target.sandboxMounts?.length ? { mounts: structuredClone(target.sandboxMounts) } : {}),
@@ -140,6 +146,7 @@ export class ProjectSandboxes {
         sandbox = await this.provider.connect(target.sandbox!.id, { timeoutMs: 120_000, signal: options.signal });
       }
       const info = await this.provider.getInfo(sandbox.sandboxId);
+      if (creating) checkPin(info.templateIdentity?.revisionId);
       options.signal?.throwIfAborted();
       const state = this.project(target, info, new Date().toISOString());
       if (!creating) {
@@ -154,6 +161,7 @@ export class ProjectSandboxes {
     if (!creating) return opened;
     const info = opened.info.metadata?.phase === 'staged' ? await this.provider.getInfo(opened.sandbox.sandboxId) : opened.info;
     options.signal?.throwIfAborted();
+    if (info !== opened.info) checkPin(info.templateIdentity?.revisionId);
     if (this.stagedCreate && info.state !== 'running') throw new Error('Sandbox 未完成启动');
     const state = this.project(target, info, new Date().toISOString());
     await options.save!(state);

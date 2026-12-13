@@ -43,7 +43,7 @@ export interface ManagedImage {
   repository?: string;
   buildCommand?: string;
   registryAuthRequired?: boolean;
-  /** Cellbox's current stable revision; CoCell resolves latest for new Boxes by default. */
+  /** Cellbox's current stable revision, independent of the CoCell deployment pin. */
   defaultVersionId?: string;
   versions: ImageVersion[];
   migrationRequired?: boolean;
@@ -51,11 +51,11 @@ export interface ManagedImage {
   error?: string;
 }
 export interface ImageVersionUsage { deletable: boolean; blockers: string[]; manifestShared: boolean }
-/** New projects follow the selected template's latest successful active revision.
+/** A deployment revision pins the default for new projects.
  * Creation also accepts imageVersionId='latest' to defer version selection.
  * Version fields retain the selection snapshot and are refreshed from the actual Box. */
 export interface ProjectImageSelection {
-  /** Legacy marker; new Boxes resolve latest even when absent. Existing Boxes keep their concrete revision. */
+  /** Only latest re-resolves the template on creation. Otherwise revisionId pins the new Box. */
   selectionPolicy?: 'latest';
   imageId: string;
   imageName: string;

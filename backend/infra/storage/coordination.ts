@@ -4,7 +4,10 @@ import { createConnection } from 'mysql2/promise';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { traced } from '@co-cell/sandbox';
 
+const mysqlQuery = Symbol('mysqlQuery');
+
 export interface SharedLease {
+  readonly [mysqlQuery]?: QueryConnection['query'];
   readonly signal: AbortSignal;
   assertHeld(): void;
   release(): Promise<void>;
@@ -24,12 +27,18 @@ type QueryConnection = {
 };
 export type CoordinatorConnectionFactory = () => Promise<QueryConnection>;
 
-type ActiveLease = {
+/** Submit a single statement on the connection owning the named lock.
+ * Never expose the connection itself: it can be reused after release. */
+export async function executeOnLease(lease: SharedLease, sql: string, values: unknown[]) {
+  lease.assertHeld();
+  const query = lease[mysqlQuery];
+  if (!query) throw new Error('A MySQL coordination lease is required');
+  await query(sql, values);
+}
+
+type ActiveLease = SharedLease & {
   key: string;
-  signal: AbortSignal;
   controller: AbortController;
-  assertHeld(): void;
-  release(): Promise<void>;
 };
 type RunContext = Map<string, ActiveLease>;
 
@@ -190,6 +199,22 @@ export class MySqlCoordinator implements SharedCoordinator {
       void context.with(ROOT_CONTEXT, () => lease.release());
     };
     lease = {
+      async [mysqlQuery](sql, values) {
+        // mysql2 may leave a pending command unresolved even after destroy().
+        // A shutdown must also skip RELEASE_LOCK queued behind that command.
+        const { signal } = controller;
+        signal.throwIfAborted();
+        let abort!: () => void;
+        const lost = new Promise<never>((_, reject) => {
+          abort = () => {
+            connectionLost = true;
+            reject(new Error('Write outcome is unknown because the coordination lease was lost'));
+          };
+        });
+        signal.addEventListener('abort', abort, { once: true });
+        try { return await Promise.race([connection.query(sql, values), lost]); }
+        finally { signal.removeEventListener('abort', abort); }
+      },
       key,
       signal: controller.signal,
       controller,

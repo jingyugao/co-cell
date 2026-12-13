@@ -357,7 +357,7 @@ export class ImageCatalog {
     if (!image || !version) throw new HttpError(404, '镜像或版本不存在');
     const selection = await this.resolveVersion(image, version);
     lease.assertHeld();
-    await this.store.saveDefaultImage({ templateId: selection.templateId!, revisionId: selection.revisionId! });
+    await this.store.saveDefaultImage({ templateId: selection.templateId!, revisionId: selection.revisionId! }, lease);
   }
   async setDeprecated(imageId: string, versionId: string, deprecated: boolean): Promise<ManagedImage> {
     return this.changeRevision(imageId, lease => this.updateDeprecated(imageId, versionId, deprecated, lease));

@@ -1,3 +1,4 @@
+import type { SharedLease } from '../infra/storage/coordination.js';
 import type { ManagedImage, ImageVersion, DefaultImageSelection } from '../../protocol/image-types.js';
 
 export interface ImageVersionRecord extends ImageVersion {
@@ -17,5 +18,5 @@ export interface ImageCatalogStore {
   listImages(): Promise<ImageRecord[]>;
   saveImage(image: ImageRecord): Promise<void>;
   loadDefaultImage(): Promise<DefaultImageSelection | undefined>;
-  saveDefaultImage(selection: DefaultImageSelection | undefined, image?: ImageRecord): Promise<void>;
+  saveDefaultImage(selection: DefaultImageSelection, lease: SharedLease): Promise<void>;
 }

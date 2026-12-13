@@ -24,10 +24,9 @@ function fixture(seed: ImageRecord[] = []) {
     listImages: async () => structuredClone([...documents.values()]),
     saveImage: async (record: ImageRecord) => { documents.set(record.id, structuredClone(record)); },
     loadDefaultImage: async () => structuredClone(defaultSelection),
-    saveDefaultImage: async (selection: DefaultImageSelection | undefined, record?: ImageRecord) => {
+    saveDefaultImage: async (selection: DefaultImageSelection) => {
       defaultSelection = structuredClone(selection);
       defaultWrites.push(structuredClone(selection));
-      if (record) documents.set(record.id, structuredClone(record));
     },
   };
   const client = {

@@ -23,21 +23,57 @@ jobs:
           pnpm build:cli
           node dist/cocell.mjs --help
           tar -czf co-cell-skill.tar.gz skill/SKILL.md skill/install.sh dist/cocell.mjs
+          unset CLAUDE_CONFIG_DIR
           export HOME="$(mktemp -d)"
           tar -xzf co-cell-skill.tar.gz -C "$HOME"
-          sh "$HOME/skill/install.sh"
+          sh "$HOME/skill/install.sh" --cli-only
+          test ! -e "$HOME/.claude/skills/co-cell"
           "$HOME/.local/bin/cocell" --help
+          sh "$HOME/skill/install.sh"
+          installed="$HOME/.claude/skills/co-cell/SKILL.md"
+          cmp skill/SKILL.md "$installed"
+          echo custom > "$installed"
+          sh "$HOME/skill/install.sh" --cli-only
+          grep -qx custom "$installed"
+          "$HOME/.local/bin/cocell" --help
+      - name: Package the standalone APM directory
+        run: |
+          version="$(node -p "require('./package.json').version")-git.g${GITHUB_SHA:0:12}"
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/co-cell/skills/co-cell"
+          cp skill/SKILL.md "$stage/co-cell/skills/co-cell/"
+          cat > "$stage/co-cell/apm.yml" <<EOF
+          name: co-cell
+          version: $version
+          description: CoCell operator skill for the standalone cocell CLI
+          targets: [claude, codex]
+          dependencies: {}
+          EOF
+          tar -czf co-cell-apm.tar.gz -C "$stage" co-cell
+          tar -xOf co-cell-apm.tar.gz co-cell/skills/co-cell/SKILL.md | cmp skill/SKILL.md -
       - name: Publish and print install command
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_SHA:0:12}"
+          notes="$(mktemp)"
+          cat > "$notes" <<'EOF'
+          Use Node.js 22.18+ on the operator host. Choose one installation method.
+
+          - **CLI and Claude Skill** — Extract `co-cell-skill.tar.gz` and run `sh skill/install.sh`. This replaces the Claude Skill.
+          - **APM (Claude and Codex)** — Extract the same archive and run `sh skill/install.sh --cli-only`. Extract `co-cell-apm.tar.gz` into a persistent directory and run `apm install -g --target claude,codex "$PWD/co-cell"` there. Remove the Skill with `apm uninstall -g "$PWD/co-cell"`. The CLI stays installed.
+
+          Back up and move any unmanaged `co-cell` Skill out of the target directories before using APM. APM may adopt identical files and delete them on uninstall.
+          EOF
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" co-cell-skill.tar.gz --clobber
+            gh release upload "$tag" co-cell-skill.tar.gz co-cell-apm.tar.gz --clobber
           else
-            gh release create "$tag" co-cell-skill.tar.gz --target "$GITHUB_SHA" --title "CoCell skill $tag" --notes "Built from $GITHUB_SHA"
+            gh release create "$tag" co-cell-skill.tar.gz co-cell-apm.tar.gz --target "$GITHUB_SHA" --title "CoCell skill $tag" --notes-file "$notes"
           fi
+          cat "$notes" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo "CLI and Claude Skill only" >> "$GITHUB_STEP_SUMMARY"
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/co-cell-skill.tar.gz"
           sed "s|INSTALL_URL|$url|" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
           ```sh

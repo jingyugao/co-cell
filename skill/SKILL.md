@@ -1,35 +1,13 @@
 ---
 name: co-cell
-description: Use the CoCell operator CLI to check connectivity, inspect or take over a session, stop a dedicated Claude worker, or run Claude, Codex and commands in a CoCell project.
+description: Use the CoCell operator CLI to check connectivity or run Claude, Codex and commands in a CoCell project.
 ---
 
 # CoCell
 
 ## Connect
 
-Run `cocell connect` to verify access using `COCELL_SERVER_URL` (HTTPS origin) and the operator's `COCELL_ACCESS_TOKEN`. Use `~/.local/bin/cocell` if the CLI is outside PATH. The check saves no credentials. If either variable is missing, ask the operator to set it in the environment that launches Claude Code. Never print the token or ask for it in chat.
-
-## Take over a session
-
-Use the exact CoCell project and session IDs. Check the current writer before continuing a conversation in its original Box.
-
-```sh
-cocell takeover-status "$PROJECT_ID" "$SESSION_ID"
-```
-
-Proceed only when `occupancy` is `idle` and the human has yielded. Use the returned `snapshot` as `SNAPSHOT`. On a conflict, read status again and reassess. For a busy writer, ask the original client to finish its turn.
-
-```sh
-cocell takeover "$PROJECT_ID" "$SESSION_ID" --to client --expected "$SNAPSHOT" --prompt "$PROMPT"
-```
-
-Use `--to local` without a prompt for a human to enter one continuation in an interactive terminal. Execution stays in the Box.
-
-Only on explicit authorization to terminate the dedicated Claude worker, verify `killable: true` and use a fresh snapshot and the operator's reason. Killing does not transfer control. Check status again.
-
-```sh
-cocell takeover-kill "$PROJECT_ID" "$SESSION_ID" --force --expected "$SNAPSHOT" --reason "$REASON"
-```
+Use only on the operator host. The standalone `cocell` CLI is required. Run `cocell connect` to verify access using `COCELL_SERVER_URL` (HTTPS origin) and the operator's `COCELL_ACCESS_TOKEN`. Use `~/.local/bin/cocell` if the CLI is outside PATH. The check saves no credentials. If either variable is missing, ask the operator to set it in the environment that launches the agent. Never print the token or ask for it in chat.
 
 ## Run in a project
 

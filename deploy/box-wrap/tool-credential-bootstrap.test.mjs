@@ -128,7 +128,7 @@ test('missing Git leaves local authentication intact and does not re-fetch MySQL
   assert.deepEqual(requests.at(-1).files, ['.ssh/id_ed25519', '.ssh/known_hosts']);
 });
 
-test('upgrades a partial marker, preserves user SSH keys and configures both Git rewrites once', async t => {
+test('upgrades a partial marker, preserves user SSH keys and rewrites only GitHub URLs to SSH', async t => {
   const home = await mkdtemp(join(tmpdir(), 'cocell-ssh-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config') };
@@ -194,12 +194,12 @@ test('upgrades a partial marker, preserves user SSH keys and configures both Git
   assert.equal((await exec('git', ['config', '--global', '--get-all', 'core.sshCommand'], { env })).stdout, '/usr/bin/ssh\n');
   assert.ok(userKey.equals(await readFile(key)));
   assert.equal(requests.length, 3);
-  for (const domain of domains) {
-    const url = 'https://' + domain + '/group/repo.git';
-    assert.equal((await exec('git', ['ls-remote', '--get-url', url], { env })).stdout, 'git@' + domain + ':group/repo.git\n');
-    assert.equal((await exec('git', ['config', '--global', '--get-all', 'url.git@' + domain + ':.insteadOf'], { env })).stdout,
-      'https://' + domain + '/\n');
-  }
+  const githubUrl = 'https://github.com/group/repo.git';
+  const gitlabUrl = 'https://lab.yuebai.site/group/repo.git';
+  assert.equal((await exec('git', ['ls-remote', '--get-url', githubUrl], { env })).stdout, 'git@github.com:group/repo.git\n');
+  assert.equal((await exec('git', ['ls-remote', '--get-url', gitlabUrl], { env })).stdout, gitlabUrl + '\n');
+  assert.equal((await exec('git', ['config', '--global', '--get-all', 'url.git@github.com:.insteadOf'], { env })).stdout,
+    'https://github.com/\n');
   await rm(key);
   await writeFile(hosts, 'other.example ' + publicKey);
   await writeFile(marker, JSON.stringify(previous));

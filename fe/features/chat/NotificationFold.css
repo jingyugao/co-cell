@@ -1,0 +1,21 @@
+.notification-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #f3f4ee;
+  color: #59624c;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.notification-fold > summary::before { content: '▸'; }
+.notification-fold[open] > summary::before { transform: rotate(90deg); }
+.notification-fold > summary > strong { flex: none; max-width: 65%; overflow: hidden; text-overflow: ellipsis; }
+.notification-fold > summary > span {
+  color: #687457;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notification-text, .notification-text pre { white-space: pre-wrap; overflow-wrap: anywhere; }

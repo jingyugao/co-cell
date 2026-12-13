@@ -1,3 +1,4 @@
+import NotificationFold from './NotificationFold';
 import { Disclosure, FoldScope, LongText } from './Disclosure';
 import UserInputCard from './UserInputCard';
 import { memo } from 'react';
@@ -17,8 +18,9 @@ const basename = (path: string) => path.replace(/[\\/]$/, '').split(/[\\/]/).pop
 type BillingSelection = { blockId: string; turnId: string; itemIds?: string[] } | null;
 
 /** Keep prompt-only state updates out of the expensive Markdown and tool-call tree. */
-export function ConversationHistory({ session, billingSelection, projectReadOnly, subagents, onUserInputAnswered, onNativeAnswer, onOpenFile }: {
+export function ConversationHistory({ session, latestProgress, billingSelection, projectReadOnly, subagents, onUserInputAnswered, onNativeAnswer, onOpenFile }: {
   session: Session;
+  latestProgress?: import('../../../protocol/project-coordinator').CoordinatorProgress;
   billingSelection: BillingSelection;
   projectReadOnly: boolean;
   subagents: SubagentConversation[];
@@ -43,17 +45,18 @@ export function ConversationHistory({ session, billingSelection, projectReadOnly
             readOnly={projectReadOnly} onAnswered={onUserInputAnswered} onNativeAnswer={onNativeAnswer} />)}
       </aside>)}
     {session.turns.map(turn => <FoldScope.Provider key={turn.id} value={JSON.stringify([scope, turn.id])}><article id={`turn-${turn.id}`} className="turn">
-    {turn.turnOrigin === 'task_notification' ? <div className="muted turn-note" role="note">
+    <NotificationFold turn={turn} sessionId={session.id} latest={latestProgress} selected={billingSelection?.turnId === turn.id}>
+    {turn.turnOrigin === 'task_notification' ? <div className="muted turn-note notification-text" role="note">
       {turn.prompt} <time className="message-time" dateTime={turn.startedAt}>{dateTime(turn.startedAt)}</time>
       {turn.taskNotification?.summary && <p>摘要：{turn.taskNotification.summary}</p>}
-      {turn.taskNotification?.result && <Disclosure idKey="result"><summary>处理结果</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.taskNotification.result}</pre></Disclosure>}
-      {turn.taskNotification?.report && <Disclosure idKey="report"><summary>任务报告</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.taskNotification.report}</pre></Disclosure>}
+      {turn.taskNotification?.result && <><strong>处理结果</strong><pre>{turn.taskNotification.result}</pre></>}
+      {turn.taskNotification?.report && <><strong>任务报告</strong><pre>{turn.taskNotification.report}</pre></>}
     </div> : <div id={`turn-${turn.id}-item-user-input`} className={`user-message${billingSelection?.turnId === turn.id && billingSelection.itemIds?.includes('user-input') ? ' billing-item-selected' : ''}`}>
       <LongText idKey="prompt" reveal={billingSelection?.turnId === turn.id && billingSelection.itemIds?.includes('user-input')} text={turn.prompt}><p>{userInputReplyDisplayText(turn.prompt)}</p></LongText><TurnContextStatus turn={turn} agentKind={session.agentKind} />
       <time className="message-time user-time" dateTime={turn.startedAt}>{dateTime(turn.startedAt)}</time>
       {turn.images.length > 0 && <div className="sent-images">{turn.images.map((path, index) => <span key={index}><Icon name="attach" size={13} />{basename(path)}</span>)}</div>}
     </div>}
-    <div className="assistant-header"><Mark small /><strong>CoCell</strong><span>{turn.taskNotification ? (turn.taskNotification.reporting === 'completed' ? '汇报已完成' : '汇报未完成') : turn.clientFailure ? '发送未确认' : turn.status === 'running' ? '正在处理你的任务' : turn.turnOrigin === 'terminal' && !turn.completedAt ? '完成状态未知' : statusLabels[turn.status]}</span>{turn.completedAt && <time className="message-time" dateTime={turn.completedAt}>{dateTime(turn.completedAt)}</time>}</div>
+    <div className="assistant-header"><Mark small /><strong>CoCell</strong><span>{turn.taskNotification && turn.status === 'completed' ? (turn.taskNotification.reporting === 'completed' ? '汇报已完成' : '汇报未完成') : turn.clientFailure ? '发送未确认' : turn.status === 'running' ? '正在处理你的任务' : turn.turnOrigin === 'terminal' && !turn.completedAt ? '完成状态未知' : statusLabels[turn.status]}</span>{turn.completedAt && <time className="message-time" dateTime={turn.completedAt}>{dateTime(turn.completedAt)}</time>}</div>
     <div className="turn-items">
       <TurnItems sessionId={session.id} readOnly={projectReadOnly} onUserInputAnswered={onUserInputAnswered} onNativeAnswer={onNativeAnswer}
         highlightedItemIds={billingSelection?.turnId === turn.id ? billingSelection.itemIds : undefined}
@@ -64,6 +67,7 @@ export function ConversationHistory({ session, billingSelection, projectReadOnly
       {turn.status === 'cancelled' && <div className="muted turn-note">任务已停止，可以继续发送消息。</div>}
     </div>
     {turn.usage && <div className="usage">输入 {turn.usage.input_tokens.toLocaleString()} · 输出 {turn.usage.output_tokens.toLocaleString()} tokens · 缓存 {turn.usage.cached_input_tokens.toLocaleString()}</div>}
+    </NotificationFold>
   </article></FoldScope.Provider>)}</div></FoldScope.Provider>;
 }
 

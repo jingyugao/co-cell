@@ -20,6 +20,7 @@ export default function ItemView({ item, highlighted, turnStatus, timestamp, ses
   switch (item.type) {
     case 'context_compaction': return <CompactionMessage itemId={item.id} status={item.status} turnEnded={turnEnded}
       timestamp={timestamp} sessionId={sessionId} threadId={threadId} {...resources} />;
+    case 'user_message': return <div className="user-message"><LongText idKey={`item:${item.id}`} text={item.text}><p>{item.text}</p></LongText></div>;
     case 'agent_message': return <div className="agent-message">{withTime(<LongText reveal={highlighted} idKey={`item:${item.id}`} text={item.text}><Markdown text={item.text} {...resources} /></LongText>)}</div>;
     case 'plan': return <div className="agent-message"><small>计划</small>{withTime(<LongText reveal={highlighted} idKey={`item:${item.id}`} text={item.text}><Markdown text={item.text} {...resources} /></LongText>)}</div>;
     case 'reasoning': return <ReasoningSummary entries={[{ item, timestamp }]} pending={turnStatus === 'running'} {...resources} />;

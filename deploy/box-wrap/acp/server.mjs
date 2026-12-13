@@ -1,3 +1,4 @@
+import { reduceAcpUpdate, updateOwner } from './reducer.mjs';
 import { claudeEnvironment } from '../agent-cli.mjs';
 import { sharedToolPath } from '../release-shell.mjs';
 import { spawn } from 'node:child_process';
@@ -298,12 +299,18 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         if (message.error) entry.reject(new Error(String(message.error.message ?? 'Claude ACP 请求失败')));
         else entry.resolve(message.result);
       } else if (message.method === 'session/update' && message.params?.sessionId === worker.sessionId) {
-        const update = message.params.update;
-        if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
-          void locked(state.id, () => {
-            if (!worker.retiring && applyUpdate(state, update)) scheduleFlush(state, worker);
-          }).catch(() => { terminateWorker(worker); });
-        }
+        const { update } = message.params;
+        const prompt = worker.promptTurn;
+        void locked(state.id, () => {
+          if (worker.retiring || workers.get(state.id) !== worker) return;
+          const owner = updateOwner(state.turns, prompt, update);
+          if (!owner) return;
+          const next = reduceAcpUpdate(owner, update);
+          if (next === owner) return;
+          // Prompt completion and pending RPCs retain the original turn object.
+          owner.items = next.items;
+          scheduleFlush(state, worker);
+        }).catch(() => { terminateWorker(worker); });
       } else if (message.method === '$/cancel_request') {
         const entry = [...worker.questions.entries()].find(([, value]) => value.rpcId === message.params?.id);
         if (entry) {
@@ -318,53 +325,6 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     workers.set(state.id, worker);
     allWorkers.add(worker);
     return worker;
-  }
-  function applyUpdate(state, update) {
-    const turn = [...state.turns].reverse().find(value => value.status === 'running');
-    if (!turn || !update) return false;
-    const kind = update.sessionUpdate;
-    if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && update.content?.type === 'text') {
-      const text = update.content.text;
-      if (typeof text !== 'string' || !text) return false;
-      // Claude can reuse one native message ID for thought and visible text.
-      const id = `${kind}:${update.messageId ?? turn.id}`;
-      let item = turn.items.find(value => value.id === id);
-      if (!item) { item = { id, type: kind === 'agent_message_chunk' ? 'agent_message' : 'reasoning', text: '' }; turn.items.push(item); }
-      item.text += text;
-      return true;
-    }
-    if (kind !== 'tool_call' && kind !== 'tool_call_update') return false;
-    const id = String(update.toolCallId ?? '');
-    if (!id) return false;
-    const tool = update._meta?.claudeCode?.toolName ?? update.name;
-    let item = turn.items.find(value => value.id === id);
-    let changed = false;
-    if (!item) {
-      if (tool === 'Bash' || update.kind === 'execute') item = { id, type: 'command_execution', command: '', aggregated_output: '', status: 'in_progress' };
-      else item = { id, type: 'mcp_tool_call', server: 'claude', tool: String(tool ?? update.title ?? 'tool'), arguments: {}, status: 'in_progress' };
-      turn.items.push(item);
-      changed = true;
-    }
-    if (item.type === 'command_execution') {
-      if (typeof update.rawInput?.command === 'string' && item.command !== update.rawInput.command) {
-        item.command = update.rawInput.command; changed = true;
-      }
-      if (typeof update.rawOutput === 'string' && item.aggregated_output !== update.rawOutput) {
-        item.aggregated_output = update.rawOutput; changed = true;
-      }
-    } else if (item.type === 'mcp_tool_call') {
-      if (update.rawInput !== undefined && JSON.stringify(item.arguments) !== JSON.stringify(update.rawInput)) {
-        item.arguments = update.rawInput; changed = true;
-      }
-      if (update.rawOutput !== undefined) {
-        const text = typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput);
-        if (item.result?.content?.[0]?.text !== text) { item.result = { content: [{ type: 'text', text }] }; changed = true; }
-      }
-    }
-    if (['completed', 'failed'].includes(update.status) && item.status !== update.status) {
-      item.status = update.status; changed = true;
-    }
-    return changed;
   }
   async function handleRequest(state, worker, message) {
     if (message.method === 'elicitation/create') {

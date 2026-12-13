@@ -806,3 +806,30 @@ test('a wider refresh does not reveal older turns ahead of the confirmed cursor'
   assert.equal(current.hasMore, true);
   coordinator.close();
 });
+
+test('Claude direct, SSE and replay agree and stale snapshots cannot truncate a running message', () => {
+  const running: Turn = { ...turn('web', now), status: 'running' };
+  const session: Session = { ...base, agentKind: 'claude-code', turns: [running], hasMore: false };
+  const newer: Session = { ...session, turns: [{ ...running, items: [
+    { id: 'web-answer', type: 'agent_message', text: 'web reply' },
+    { id: 'T', type: 'command_execution', command: 'pwd', aggregated_output: '/tmp', status: 'completed' },
+  ] }] };
+  let visible = session;
+  const coordinator = new HostHistoryCoordinator(() => visible, next => { visible = next; },
+    async () => assert.fail('unexpected page'), error => assert.fail(String(error)));
+  for (const page of [newer, session, newer, newer]) {
+    coordinator.accept(page);
+    assert.deepEqual(visible.turns[0].items, newer.turns[0].items);
+    assert.deepEqual(mergeSession(newer, page).turns, visible.turns);
+  }
+  coordinator.close();
+  const closed = { ...newer, turns: [{ ...newer.turns[0], status: 'completed' as const }] };
+  assert.equal(mergeSession(closed, session).turns[0].status, 'completed');
+});
+
+test('Claude does not absorb a mismatched native input on snapshot replay', () => {
+  const web = { ...turn('web', now), nativeTurnId: 'root', additionalUserInputs: ['same'],
+    additionalUserInputPositions: [{ itemId: 'input', beforeItemIndex: 1 }] };
+  const snapshot: Session = { ...base, agentKind: 'claude-code', turns: [web, turn('input', now)] };
+  assert.deepEqual(mergeSession(snapshot, snapshot).turns.map(t => t.id), ['web', 'input']);
+});

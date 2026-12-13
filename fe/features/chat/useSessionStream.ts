@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ThreadItem } from '../../../protocol/agent-protocol';
+import { coversHistoryTurn, mergeSession, sameTurn } from './sessionReducer';
+export { mergeOrder, mergeSession } from './sessionReducer';
 import type { Session, SessionTurnPage, StreamMessage, Turn } from '../../../protocol/types';
 import { applySdkEvent } from '../../../util/session-events';
 import { api, errorMessage } from '../../lib/api';
 import { markPageLoad, pageLoadFailure } from '../../lib/page-load';
-import { collectNativeUserInputAnswers, withNativeUserInput, type NativeUserInputAnswers } from '../../../util/user-input';
 
 function applyStream(current: Session | null, data: StreamMessage): Session | null {
   if (data.type === 'snapshot' || data.type === 'state') return data.session;
@@ -15,261 +15,6 @@ function applyStream(current: Session | null, data: StreamMessage): Session | nu
   if (data.event.type !== 'turn.failed') return next;
   return { ...next, turns: next.turns.map(turn => turn.id === data.turnId && !turn.codexAccepted
     ? { ...turn, clientFailure: true as const } : turn) };
-}
-
-/** Keep only a failed submission created by this still-open browser page. */
-function preserveClientFailures(canonical: Session, current: Session | null): Session {
-  if (!current || current.id !== canonical.id) return canonical;
-  const turns = canonical.turns.map(turn => {
-    const previous = current.turns.find(candidate => candidate.id === turn.id || (turn.nativeTurnId && candidate.nativeTurnId === turn.nativeTurnId));
-    // Covers failures where the runtime exits before it can emit `turn.failed`.
-    return turn.status === 'failed' && !turn.codexAccepted && previous?.status === 'running'
-      ? { ...turn, clientFailure: true as const } : turn;
-  });
-  const missing = current.turns.filter(turn => turn.clientFailure
-    && !turns.some(other => other.id === turn.id
-      || (turn.nativeTurnId && (other.id === turn.nativeTurnId || other.nativeTurnId === turn.nativeTurnId))));
-  if (!missing.length && turns.every((turn, index) => turn === canonical.turns[index])) return canonical;
-  return { ...canonical, turns: [...turns, ...missing] };
-}
-
-// Merge two server-ordered subsequences. Never move displayed keys. When a
-// snapshot contradicts their order, only accept updates to known identities.
-export function mergeOrder(existing: string[], incoming: string[], older: boolean): string[] {
-  const positions = new Map(existing.map((id, i) => [id, i]));
-  const result: string[] = [];
-  let start = 0;
-  let pending: string[] = [];
-  for (const id of new Set(incoming)) {
-    const index = positions.get(id);
-    if (index === undefined) { pending.push(id); continue; }
-    if (index < start) return existing;
-    // Two independent runs between the same anchors have no server-defined
-    // order relative to one another. Break that tie by stable ID only.
-    const gap = existing.slice(start, index);
-    if (start > 0 && pending.length && gap.length && pending[0] < gap[0]) result.push(...pending, ...gap, id);
-    else result.push(...gap, ...pending, id);
-    pending = [];
-    start = index + 1;
-  }
-  const rest = existing.slice(start);
-  return older ? result.concat(pending, rest) : result.concat(rest, pending);
-}
-
-export function mergeSession(current: Session | null, incoming: Session, hostHistory = false, older = false): Session {
-  if (!current || current.id !== incoming.id || (incoming.settings.executionMode !== 'sandbox' && !hostHistory && incoming.hasMore === undefined)) return preserveClientFailures(incoming, current);
-  if (current.threadId && current.threadId !== incoming.threadId) return incoming;
-  const key = (turn: Turn) => turn.nativeTurnId ?? turn.id;
-  const turns = new Map(current.turns.map(turn => [key(turn), turn]));
-  const order = [...turns.keys()];
-  const aliases = new Map(current.turns.flatMap(turn => [[turn.id, key(turn)], [key(turn), key(turn)]] as const));
-  const received: string[] = [];
-  const absorbed = new Set<string>();
-  for (const turn of incoming.turns) {
-    const slot = aliases.get(key(turn)) ?? aliases.get(turn.id) ?? key(turn);
-    const old = aliases.get(turn.id);
-    if (old && old !== slot) absorbed.add(old);
-    received.push(slot);
-    const previous = turns.get(slot);
-    const previousInputs = previous?.additionalUserInputs;
-    const incomingInputs = turn.additionalUserInputs;
-    const additionalUserInputs = !previousInputs ? incomingInputs : !incomingInputs ? previousInputs
-      : previousInputs.every((value, index) => incomingInputs[index] === value) ? incomingInputs
-        : incomingInputs.every((value, index) => previousInputs[index] === value) ? previousInputs : incomingInputs;
-    const items = turn.items.length ? turn.items : previous?.items ?? turn.items;
-    const merged = previous ? { ...previous, ...turn,
-      ...(previous.turnOrigin === 'terminal' && turn.nativeTurnId && { turnOrigin: turn.turnOrigin }),
-      prompt: turn.prompt || previous.prompt,
-      ...(incoming.agentKind === 'claude-code' ? mergeClaudeSteers(previous, turn, items) : {
-        additionalUserInputs,
-        additionalUserInputPositions: additionalUserInputs === incomingInputs
-          ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
-      }), items } : turn;
-    turns.set(slot, merged);
-    aliases.set(merged.id, slot);
-    aliases.set(key(merged), slot);
-  }
-  const ordered = mergeOrder(order.filter(id => !absorbed.has(id)), received.filter(id => !absorbed.has(id)), older).map(id => turns.get(id)!);
-  const steers = new Set(incoming.agentKind === 'claude-code'
-    ? [...turns.values()].flatMap(turn => turn.additionalUserInputPositions?.map(position => position.itemId) ?? []) : []);
-  const merged: Session = { ...incoming, turns: ordered.filter(turn => turn.nativeTurnId || !steers.has(turn.id)),
-    hasMore: current.turns.length ? current.hasMore ?? incoming.hasMore : incoming.hasMore,
-    ...(incoming.threadId === current.threadId && !incoming.contextUsage && current.contextUsage
-      ? { contextUsage: current.contextUsage } : {}),
-    historyRevision: incoming.historyRevision ?? current.historyRevision,
-    historyNextCursor: current.historyNextCursor !== undefined && (current.historyNextCursor !== null || current.turns.length > 0)
-      ? current.historyNextCursor : incoming.historyNextCursor };
-  const answers: NativeUserInputAnswers = new Map();
-  collectNativeUserInputAnswers(merged.turns, answers);
-  merged.turns = merged.turns.map(turn => withNativeUserInput(turn, answers));
-  return preserveClientFailures(merged, current);
-}
-
-function sameTurn(a: Turn, b: Turn): boolean {
-  return a.id === b.id || Boolean(a.nativeTurnId && (a.nativeTurnId === b.id || a.nativeTurnId === b.nativeTurnId))
-    || Boolean(b.nativeTurnId && b.nativeTurnId === a.id);
-}
-
-function coversHistoryTurn(turn: Turn, previous: Turn): boolean {
-  return sameTurn(turn, previous) || Boolean(turn.additionalUserInputPositions?.some(position => position.itemId === previous.id));
-}
-
-function isTerminal(status: Turn['status']): boolean {
-  return status === 'completed' || status === 'failed' || status === 'cancelled';
-}
-
-function mergeClaudeSteers(current: Turn, incoming: Turn, items: ThreadItem[]): Pick<Turn, 'additionalUserInputs' | 'additionalUserInputPositions'> {
-  const previous = current.additionalUserInputs, next = incoming.additionalUserInputs;
-  const hasPrefix = (values: string[], prefix: string[]) => prefix.every((text, index) => values[index] === text);
-  const additionalUserInputs = previous && (!next || hasPrefix(previous, next)) ? previous : next;
-  if (!additionalUserInputs?.length || (!current.additionalUserInputPositions && !incoming.additionalUserInputPositions))
-    return { additionalUserInputs };
-
-  const indexes = new Map<string, number>();
-  items.forEach((item, index) => indexes.set(item.id, indexes.has(item.id) ? -1 : index));
-  const remap = (source: Turn, position: NonNullable<Turn['additionalUserInputPositions']>[number] | undefined) => {
-    if (!position || items === source.items) return position;
-    const boundary = position.beforeItemIndex;
-    const right = Boolean(position.itemId && boundary < source.items.length);
-    if (!right && boundary === 0) return position;
-    const anchor = source.items[right ? boundary : boundary - 1];
-    const index = anchor && indexes.get(anchor.id);
-    if (index !== undefined && index >= 0 && items[index].type === anchor.type)
-      return { ...position, beforeItemIndex: right ? index : index + 1 };
-  };
-  const previousMatches = previous && (hasPrefix(additionalUserInputs, previous) || hasPrefix(previous, additionalUserInputs));
-  const nextMatches = next && (hasPrefix(additionalUserInputs, next) || hasPrefix(next, additionalUserInputs));
-  const additionalUserInputPositions = additionalUserInputs.map((_, index) => {
-    const old = previousMatches && index < previous.length ? remap(current, current.additionalUserInputPositions?.[index]) : undefined;
-    const update = nextMatches && index < next.length ? remap(incoming, incoming.additionalUserInputPositions?.[index]) : undefined;
-    if (old?.itemId) return update?.itemId === old.itemId && items.length === incoming.items.length ? update : old;
-    return update ?? old ?? { beforeItemIndex: items.length };
-  });
-  return { additionalUserInputs, additionalUserInputPositions };
-}
-
-function extendClaudeHistoryItem(current: ThreadItem, item: ThreadItem): ThreadItem {
-  if ((current.type === 'agent_message' || current.type === 'reasoning') && item.type === current.type
-    && item.text.length > current.text.length && item.text.startsWith(current.text)) return { ...current, text: item.text };
-  if (current.type === 'command_execution' && item.type === 'command_execution' && current.command === item.command
-    && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
-    && (!item.aggregated_output || item.aggregated_output.startsWith(current.aggregated_output))) {
-    return { ...current, status: item.status, aggregated_output: item.aggregated_output || current.aggregated_output };
-  }
-  if (current.type === 'mcp_tool_call' && item.type === 'mcp_tool_call' && current.server === item.server && current.tool === item.tool
-    && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
-    && (!current.result || !item.result || JSON.stringify(current.result) === JSON.stringify(item.result)))
-    return { ...current, status: item.status, result: current.result ?? item.result };
-  return current;
-}
-
-function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
-  const nativeId = turn.nativeTurnId ?? turn.id;
-  // Claude projects the user record as completed before all assistant records
-  // arrive. IDs synthesized from record indexes cannot prove continuity.
-  const terminalWebPage = turn.nativeTurnId && turn.id === current.id && isTerminal(turn.status) && turn.status === current.status;
-  if ((turn.status !== 'completed' && !terminalWebPage) || nativeId !== (current.nativeTurnId ?? current.id)
-    || nativeId.startsWith('native-record-')) return current.items;
-
-  const items: ThreadItem[] = [];
-  const seen = new Set<string>();
-  let index = 0;
-  for (const item of turn.items) {
-    if (!item.id || item.id.startsWith('native-record-') || seen.has(item.id)) return current.items;
-    seen.add(item.id);
-    const displayed = current.items[index];
-    if (displayed?.id === item.id) {
-      if (displayed.type !== item.type) return current.items;
-      items.push(extendClaudeHistoryItem(displayed, item));
-      index++;
-    } else {
-      items.push(item);
-    }
-  }
-  // The page must account for every displayed item in its existing order.
-  return index === current.items.length ? items : current.items;
-}
-
-function remapClaudeQuestion(request: NonNullable<Turn['userInputRequests']>[number], source: ThreadItem[], items: ThreadItem[]) {
-  if (!request.beforeItemIndex || source === items) return request;
-  const anchor = source[request.beforeItemIndex - 1];
-  const index = anchor ? items.findIndex(item => item.id === anchor.id && item.type === anchor.type) : -1;
-  return index < 0 || index + 1 === request.beforeItemIndex ? request : { ...request, beforeItemIndex: index + 1 };
-}
-
-function advanceClaudeHistoryAnswers(current: Turn, turn: Turn, items: ThreadItem[]): Turn['userInputRequests'] {
-  const requests = current.userInputRequests;
-  if (!requests?.length) return requests;
-  const answered = new Map(turn.userInputRequests?.filter(request => request.status === 'answered')
-    .map(request => [request.id, request]));
-  const merged = requests.map(request => {
-    const positioned = remapClaudeQuestion(request, current.items, items);
-    if (request.status === 'answered') return positioned;
-    const answer = answered.get(request.id);
-    if (!answer) return positioned;
-    return { ...positioned, ...remapClaudeQuestion(answer, turn.items, items),
-      ...(positioned.beforeItemIndex !== undefined && { beforeItemIndex: positioned.beforeItemIndex }) };
-  });
-  return merged.some((request, index) => request !== requests[index]) ? merged : requests;
-}
-
-function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boolean, live: boolean): Turn {
-  if (!current) return turn;
-  if (claude && turn.nativeTurnId === current.id && !current.nativeTurnId && turn.id !== current.id) {
-    // The native projection can mark a turn completed while the web writer
-    // still owns it. Adopt the web identity and controls once they arrive.
-    const items = extendClaudeHistoryItems(turn, current);
-    return { ...turn, items, ...mergeClaudeSteers(turn, current, items),
-      userInputRequests: advanceClaudeHistoryAnswers(turn, current, items) };
-  }
-  if (claude && current.id === turn.id && !current.nativeTurnId && turn.nativeTurnId)
-    current = { ...current, nativeTurnId: turn.nativeTurnId };
-  const nativeCopy = claude && current.nativeTurnId === turn.id && current.id !== turn.id && !turn.nativeTurnId;
-  if (isTerminal(current.status) || nativeCopy) {
-    if (!claude) return current;
-    // An async reply can be delivered by a later turn after this one ends.
-    const items = extendClaudeHistoryItems(current, turn);
-    const userInputRequests = advanceClaudeHistoryAnswers(current, turn, items);
-    const incomingNotice = turn.taskNotification, currentNotice = current.taskNotification;
-    const taskNotification = incomingNotice && currentNotice ? {
-      ...currentNotice, ...incomingNotice,
-      reporting: currentNotice.reporting === 'completed' ? 'completed' as const : incomingNotice.reporting,
-      summary: incomingNotice.summary ?? currentNotice.summary,
-      result: incomingNotice.result ?? currentNotice.result,
-      report: incomingNotice.report ?? currentNotice.report,
-    } : incomingNotice ?? currentNotice;
-    const steers = nativeCopy ? mergeClaudeSteers(current, current, items) : mergeClaudeSteers(current, turn, items);
-    return { ...current, items, ...steers, userInputRequests, taskNotification,
-      ...(!nativeCopy && turn.status === current.status && turn.completedAt && (!current.completedAt ||
-        Date.parse(turn.completedAt) > Date.parse(current.completedAt)) && { completedAt: turn.completedAt }) };
-  }
-  if (!isTerminal(turn.status)) return live ? turn : current;
-
-  const requests = new Map(current.userInputRequests?.filter(request => !request.blocking || request.status !== 'pending')
-    .map(request => [request.id, claude ? remapClaudeQuestion(request, current.items, turn.items) : request]));
-  for (const request of turn.userInputRequests ?? []) {
-    if (request.status === 'pending') continue;
-    const previous = requests.get(request.id);
-    if (!previous || previous.status === 'pending' || (previous.status === 'queued' && request.status === 'answered'))
-      requests.set(request.id, request);
-  }
-  return { ...turn, id: current.id, nativeTurnId: current.nativeTurnId ?? turn.nativeTurnId,
-    userInputRequests: requests.size ? [...requests.values()] : undefined };
-}
-
-function reconcileHistoryPageTurns(current: Session, turns: Turn[], live = false): Turn[] {
-  const turnIndexes = new Map<string, number>();
-  current.turns.forEach((turn, index) => {
-    if (!turnIndexes.has(turn.id)) turnIndexes.set(turn.id, index);
-    if (turn.nativeTurnId && !turnIndexes.has(turn.nativeTurnId)) turnIndexes.set(turn.nativeTurnId, index);
-  });
-  const claude = current.agentKind === 'claude-code';
-  return turns.map(turn => {
-    const idMatch = turnIndexes.get(turn.id);
-    const nativeMatch = turn.nativeTurnId ? turnIndexes.get(turn.nativeTurnId) : undefined;
-    const index = idMatch ?? nativeMatch;
-    return reconcileHistoryTurn(turn, index === undefined ? undefined : current.turns[index], claude, live);
-  });
 }
 
 function historyBoundary(turns: Turn[], cursor: Session['historyNextCursor']): number {
@@ -305,9 +50,7 @@ function withinLoadedHistory(anchor: Session, incoming: Session, displayed: Sess
 }
 
 function mergeHostHistory(current: Session | null, incoming: Session, live = false, older = false): Session {
-  return mergeSession(current, current?.id === incoming.id && current.threadId === incoming.threadId
-    && incoming.agentKind === 'claude-code'
-    ? { ...incoming, turns: reconcileHistoryPageTurns(current, incoming.turns, live) } : incoming, true, older);
+  return mergeSession(current, incoming, true, older, live ? 'live' : 'catchup');
 }
 
 export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>,
@@ -476,7 +219,7 @@ export class HostHistoryCoordinator {
       else if (!atBottom && bottom >= 0)
         turns = keepHistoryRange(turns, bottom, current.turns.filter(turn => turn.status === 'running'));
       beforeMerge?.();
-      const merged = mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, turns) }, true, true);
+      const merged = mergeSession(current, { ...current, turns }, true, true);
       const newest = anchor?.turns.at(-1);
       const closesGap = !atBottom && atVisibleCursor && newest && turns.some(turn => coversHistoryTurn(turn, newest));
       if (anchor && atBottom)
@@ -631,7 +374,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       beforeMerge?.();
       setSession(current => {
         if (current?.id !== id) return current;
-        return { ...mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, page.turns) }, true, true), hasMore: !!page.nextCursor, historyNextCursor: page.nextCursor };
+        return { ...mergeSession(current, { ...current, turns: page.turns }, true, true), hasMore: !!page.nextCursor, historyNextCursor: page.nextCursor };
       });
       return true;
     } catch (error) { if (selectedRef.current === id) onErrorRef.current(errorMessage(error)); return false; }

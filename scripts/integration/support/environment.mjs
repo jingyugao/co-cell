@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
@@ -223,15 +224,24 @@ export class LiveEnvironment {
     // Cleanup has its own deadline, independent of the failed test's cancellation.
     const signal = AbortSignal.timeout(this.config.operationTimeout + 30_000);
     const errors = [];
+    let listed;
     try {
       // Also recover a create whose response was lost after server acceptance.
-      for (const project of await this.json('/api/projects', { signal })) {
+      let projects = await this.json('/api/projects', { signal });
+      if (this.singleProjectName) {
+        projects = projects.filter(project => project.name === this.singleProjectName);
+        assert(this.singleProjectName.startsWith(this.prefix + ' ') && projects.length <= 1
+          && [...this.projects].every(([id, name]) => id === projects[0]?.id && name === this.singleProjectName),
+          'Single-project ownership is ambiguous');
+        listed = projects[0];
+      }
+      for (const project of projects) {
         if (project.name.startsWith(`${this.prefix} `)) this.projects.set(project.id, project.name);
       }
     } catch (error) { errors.push(this.redact(error.message)); }
     if (this.config.keepProjects) {
       this.report.cleanup.push({ status: 'retained', projectIds: [...this.projects.keys()] });
-    } else for (const [id, name] of [...this.projects].reverse()) {
+    } else if (!this.singleProjectName || listed) for (const [id, name] of [...this.projects].reverse()) {
       try {
         const deadline = Date.now() + this.config.operationTimeout;
         const stoppedSessions = new Set();
@@ -241,6 +251,26 @@ export class LiveEnvironment {
           if (response.status === 404) break;
           assert.equal(project.name, name, 'Project ownership changed; refusing cleanup');
           if (project.sandbox?.id) this.boxes.add(project.sandbox.id);
+          // Only the isolated, empty project may be removed after a definitive create failure.
+          // Compare the listing with detail and recheck immediately before DELETE.
+          const op = project.sandboxOperation;
+          if (listed) assert(['running', 'failed', 'succeeded'].includes(op?.status), 'Unknown project operation');
+          const failedCreate = listed && op?.status === 'failed';
+          if (listed && (failedCreate || ['failed', 'unknown'].includes(listed.sandboxOperation?.status))) {
+            assert(failedCreate && op.kind === 'create' && op.id && project.id === id
+              && listed.sandboxOperation?.id === op.id && listed.sandboxOperation.kind === 'create'
+              && ['running', 'failed'].includes(listed.sandboxOperation.status)
+              && (listed.sandboxOperation.status === 'running' || listed.updatedAt === project.updatedAt)
+              && project.sandbox?.id && listed.sandbox?.id === project.sandbox.id
+              && [listed, project].every(p => p.sessionCount === 0 && p.activeSessionId === null
+                && !p.sandbox?.creation?.uncertain && !p.sandboxBackup && !p.latestBackup && !p.remoteArchives?.length),
+              'Unsafe failed project creation; refusing cleanup');
+            const sessions = await this.json('/api/sessions', { signal });
+            assert(!sessions.some(session => session.projectId === id), 'Failed project has sessions');
+            const current = await this.json('/api/projects/' + id, { signal });
+            assert(isDeepStrictEqual(current, project), 'Failed project changed before cleanup');
+            this.report.failedCreation = { projectId: id, operationId: op.id, error: this.redact(op.error ?? 'Creation failed') };
+          }
           if (project.activeSessionId && !stoppedSessions.has(project.activeSessionId)) {
             const sessions = await this.json('/api/sessions', { signal });
             assert(sessions.some(session => session.id === project.activeSessionId && session.projectId === id), 'Active session ownership is unknown');
@@ -255,7 +285,7 @@ export class LiveEnvironment {
             assert(Date.now() < deadline, `Timed out waiting for project ${id} operations and disk backup before DELETE`);
             await delay(250, undefined, { signal }); continue;
           }
-          assert(!['unknown', 'failed'].includes(project.sandboxOperation?.status),
+          assert(failedCreate || !['unknown', 'failed'].includes(project.sandboxOperation?.status),
             `Project ${id} has a ${project.sandboxOperation?.status ?? 'unknown'} sandbox operation; cleanup will not replay it`);
           assert(!['failed', 'unknown'].includes(project.sandboxBackup?.status),
             `Project ${id} disk backup result is ${project.sandboxBackup?.status ?? 'unknown'}; cleanup will not replay it`);
@@ -304,7 +334,7 @@ export class LiveEnvironment {
         assert(!sessions.some(session => this.sessions.has(session.id)), 'A test session remains after project deletion');
       } catch (error) { errors.push(this.redact(error.message)); }
     }
-    if (!this.config.keepProjects) {
+    if (!this.config.keepProjects && !this.singleProjectName) {
       try {
         const catalog = await this.json('/api/tool-roles', { signal });
         for (const role of catalog.roles) {

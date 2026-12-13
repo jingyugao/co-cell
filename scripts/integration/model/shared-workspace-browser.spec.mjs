@@ -14,12 +14,12 @@ test('core: Codex and Claude Code share a browser project but keep independent h
   page.on('websocket', socket => {
     const id = /^\/api\/sessions\/([^/]+)\/app-server$/.exec(new URL(socket.url()).pathname)?.[1];
     if (id) socket.on('framesent', frame => {
-      if (JSON.parse(String(frame.payload)).method === 'turn/start') submissions.push(id);
+      if (JSON.parse(String(frame.payload)).method === 'turn/start') submissions.push({ id, transport: 'WebSocket' });
     });
   });
   page.on('request', request => {
     const id = /^\/api\/sessions\/([^/]+)\/turns$/.exec(new URL(request.url()).pathname)?.[1];
-    if (id && request.method() === 'POST') submissions.push(id);
+    if (id && request.method() === 'POST') submissions.push({ id, transport: 'HTTP' });
   });
 
   async function createdBy(path, submit) {
@@ -34,10 +34,12 @@ test('core: Codex and Claude Code share a browser project but keep independent h
 
   await page.goto('/#projects');
   const name = env.name('browser-handoff');
+  env.singleProjectName = name;
   const { id: projectId } = await createdBy('/api/projects', () => createThroughUI(page, name));
   assert.equal(env.projects.get(projectId), name);
   await expect(page).toHaveURL(url => url.pathname === `/projects/${projectId}` && !url.hash);
   const project = await env.waitProject(projectId, { kind: 'create', status: 'ready' });
+  const { capabilities } = await env.json(`/api/config?projectId=${encodeURIComponent(projectId)}`);
   const engine = page.getByRole('combobox', { name: '执行引擎', exact: true });
   await expect(engine.locator('option')).toContainText(['Codex', 'Claude Code']);
 
@@ -50,6 +52,7 @@ test('core: Codex and Claude Code share a browser project but keep independent h
   }
 
   async function send(agentKind, prompt, reply) {
+    if (agentKind === 'claude-code') assert(!prompt.includes(value));
     await engine.selectOption(agentKind);
     await expect(engine).toHaveValue(agentKind);
     await page.getByRole('textbox', { name: '任务描述', exact: true }).fill(prompt);
@@ -94,9 +97,24 @@ test('core: Codex and Claude Code share a browser project but keep independent h
       assert.equal(session.agentKind, history.agentKind);
       assert.equal(session.threadId, history.threadId);
       assert.deepEqual(session.turns.map(turn => turn.prompt), [history.prompt]);
+      const [turn] = session.turns;
+      assert.equal(turn.status, 'completed');
+      const answer = turn.items.findLast(item => item.type === 'agent_message');
+      assert(answer?.text.includes(history.reply), 'Persisted answer differs from the visible result');
+      if (history === claude) {
+        // ACP retains the tool input and output for both Read and shell commands.
+        assert(turn.items.some(item => item.status === 'completed' && (
+          item.type === 'mcp_tool_call' && JSON.stringify(item.arguments)?.includes(filename)
+            && JSON.stringify(item.result)?.includes(value)
+          || item.type === 'command_execution' && item.command.includes(filename) && item.aggregated_output.includes(value)
+        )), 'Missing completed file read with the expected content');
+      }
     }
     assert.equal(env.sessions.size, 2);
-    assert.deepEqual(submissions, [codex.id, claude.id]);
+    assert.deepEqual(submissions, [
+      { id: codex.id, transport: capabilities.nativeWebSocket ? 'WebSocket' : 'HTTP' },
+      { id: claude.id, transport: 'HTTP' },
+    ]);
     return { projectId, submissions };
   });
 });

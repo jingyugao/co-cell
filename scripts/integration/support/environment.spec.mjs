@@ -231,3 +231,47 @@ test('failure evidence keeps task and command details with a redacted original s
   expect(turn.items[0]).toMatchObject({ command: 'node read.js [redacted]', aggregated_output: 'content [redacted]', exit_code: 0 });
   expect(turn.items[1].text).toBe('reply [redacted]');
 });
+
+test('only a stable, uniquely owned failed creation can be cleaned up after a lost response', async () => {
+  for (const scenario of ['owned', 'duplicate', 'different id', 'changed operation', 'changed box', 'concurrent edit', 'hidden session',
+    'uncertain', 'active', 'backup', 'unknown', 'checkpoint', 'unrelated', 'not opted in']) {
+    const env = new LiveEnvironment({ operationTimeout: 1000, publicURL: new URL('http://localhost') });
+    const name = env.name('isolated');
+    if (scenario !== 'not opted in') env.singleProjectName = name;
+    const project = { id: 'owned', name, updatedAt: 't1', sessionCount: 0, activeSessionId: null,
+      sandbox: { id: 'box' }, sandboxOperation: { id: 'create-1', kind: 'create', status: 'failed', error: 'Runtime failed' } };
+    if (scenario === 'unknown') project.sandboxOperation.status = 'unknown';
+    if (scenario === 'uncertain') project.sandbox.creation = { uncertain: true };
+    if (scenario === 'checkpoint') project.sandboxOperation.kind = 'checkpoint';
+    if (scenario === 'active') project.activeSessionId = 'busy';
+    if (scenario === 'backup') project.sandboxBackup = { status: 'unknown' };
+    if (scenario === 'unrelated') project.name = env.name('different');
+    if (scenario === 'different id') env.projects.set('another', name);
+    const mutations = [];
+    let verified = false, reads = 0;
+    env.request = async (path, { method = 'GET' } = {}) => {
+      if (method !== 'GET') mutations.push([method, path]);
+      if (path === '/api/sessions' && scenario === 'hidden session') return { data: [{ projectId: 'owned' }] };
+      if (path === '/api/projects') return { data: scenario === 'duplicate' ? [project, { ...project, id: 'other' }] : [project] };
+      if (path === '/api/projects/owned' && method === 'GET') {
+        if (mutations.length) { verified = true; return { response: { status: 404 } }; }
+        const data = structuredClone(project);
+        if (++reads === 2 && scenario === 'concurrent edit') data.updatedAt = 't2';
+        if (scenario === 'changed operation') data.sandboxOperation.id = 'other';
+        if (scenario === 'changed box') data.sandbox.id = 'other';
+        return { data, response: { status: 200 } };
+      }
+      return { data: path === '/api/tool-roles' ? { roles: [] } : path === '/api/sandboxes' ? { sandboxes: [] } : [] };
+    };
+    if (scenario === 'owned') {
+      await env.cleanup();
+      expect(mutations).toEqual([['DELETE', '/api/projects/owned']]);
+      expect(verified).toBe(true);
+      expect(env.report.failedCreation.error).toBe('Runtime failed');
+    } else {
+      if (scenario === 'unrelated') await env.cleanup();
+      else await expect(env.cleanup(), scenario).rejects.toThrow();
+      expect(mutations, scenario).toEqual([]);
+    }
+  }
+});

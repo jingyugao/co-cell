@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runSession, sessionHelp } from './host-session.ts';
 import { execHelp, runExec } from './project-exec.ts';
 import { projectRuntimeType } from '../util/project-sandbox.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -311,9 +312,10 @@ async function up(server?: string) {
   } finally { process.off('SIGINT', abort); process.off('SIGTERM', abort); await execution.close(); }
 }
 
-async function operatorRequest(origin: string, path: string, body?: unknown): Promise<any> {
+async function operatorRequest(origin: string, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   const token = process.env.COCELL_ACCESS_TOKEN;
-  const response = await fetch(origin + path, { redirect: 'error', signal: AbortSignal.timeout(30_000),
+  const deadline = AbortSignal.timeout(30_000);
+  const response = await fetch(origin + path, { redirect: 'error', signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
     headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}) } });
   if (!response.ok) {
@@ -375,13 +377,19 @@ try {
         },
       };
     });
+  } else if (process.argv[2] === 'session') {
+    await runSession(process.argv.slice(3), (server, signal) => {
+      if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
+      const origin = serverOrigin(server ?? process.env.COCELL_SERVER_URL);
+      return (path, body) => operatorRequest(origin, path, body, signal);
+    });
   } else if (process.argv[2] === 'project') {
     await runProjectCommand(process.argv.slice(3));
   } else {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
       options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp);
+    if (values.help) console.log('cocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp + '\n' + sessionHelp);
     else if (command === 'connect' && !path && !values.name) {
       if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
       const server = serverOrigin(origin);

@@ -9,6 +9,17 @@ description: Use the CoCell operator CLI to check connectivity or run Claude, Co
 
 Use only on the operator host. The standalone `cocell` CLI is required. Run `cocell connect` to verify access using `COCELL_SERVER_URL` (HTTPS origin) and the operator's `COCELL_ACCESS_TOKEN`. Use `~/.local/bin/cocell` if the CLI is outside PATH. The check saves no credentials. If either variable is missing, ask the operator to set it in the environment that launches the agent. Never print the token or ask for it in chat.
 
+## Run a task on a remote Host
+
+On the authorized operator host, use `cocell project list --json` to identify the exact Host project UUID. Each run creates a fresh web session with the selected engine and prints only the reply to stdout. Keep the operator token on the controller.
+
+```sh
+cocell session run "$PROJECT_A" --engine codex --message 'Return a synthetic test value' |
+  cocell session run "$PROJECT_B" --engine claude-code --stdin
+```
+
+Only pipe trusted output intended as the next prompt. Empty input stops before submission. Save the session and turn IDs from stderr. A timeout does not stop the remote task. Use `cocell session result "$SESSION_ID" --turn-id "$TURN_ID"` to read its reply. If no turn ID arrived, inspect the session in the panel before taking any further action. Do not repeat `run` to recover a reply.
+
 ## Run in a project
 
 Select a unique project name or exact ID. Choose one non-interactive command. These start separate processes. Local projects run with the current user's permissions.

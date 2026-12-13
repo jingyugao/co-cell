@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Project, Session } from '../../../protocol/types.js';
@@ -230,5 +231,39 @@ test('a delayed default write cannot use a lease after the lock connection is re
     await assert.rejects(delayed, /lease is no longer held/);
     await store.saveDefaultImage(selection, next);
     assert.deepEqual(writes, [selection]);
+    assert.equal(getEventListeners(next.signal, 'abort').length, 0);
   } finally { await coordinator.close(); }
 });
+
+for (const cause of ['heartbeat timeout', 'shutdown']) {
+  test(`default write reports unknown outcome on ${cause} even when the driver never settles`, async t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+    let writes = 0;
+    let disposed = false;
+    const coordinator = new MySqlCoordinator('mysql://user@db.invalid/cocell', {
+      heartbeatMs: 10, heartbeatTimeoutMs: 20,
+      connectionFactory: async () => ({
+        async query(sql) {
+          if (sql.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+          if (sql.includes('INSERT INTO image_settings')) writes++;
+          return new Promise(() => {}); // The write and all later commands on this connection stall.
+        },
+        destroy() { disposed = true; },
+        async end() {},
+      }),
+    });
+    const store = Object.create(MySqlWebStateStore.prototype) as MySqlWebStateStore;
+    const lease = await coordinator.tryAcquire('images:default-revision');
+    assert.ok(lease);
+    const pending = store.saveDefaultImage({ templateId: 'template', revisionId: 'B' }, lease);
+    assert.equal(writes, 1);
+    if (cause === 'shutdown') void coordinator.close();
+    else { t.mock.timers.tick(10); t.mock.timers.tick(20); }
+    const nextTurn = new Promise<void>(resolve => setImmediate(resolve));
+    await assert.rejects(Promise.race([pending, nextTurn]), /outcome is unknown/);
+    await coordinator.close();
+    assert.equal(disposed, true);
+    assert.equal(getEventListeners(lease.signal, 'abort').length, 0);
+    assert.equal(writes, 1);
+  });
+}

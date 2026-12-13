@@ -199,7 +199,22 @@ export class MySqlCoordinator implements SharedCoordinator {
       void context.with(ROOT_CONTEXT, () => lease.release());
     };
     lease = {
-      [mysqlQuery]: connection.query.bind(connection),
+      async [mysqlQuery](sql, values) {
+        // mysql2 may leave a pending command unresolved even after destroy().
+        // A shutdown must also skip RELEASE_LOCK queued behind that command.
+        const { signal } = controller;
+        signal.throwIfAborted();
+        let abort!: () => void;
+        const lost = new Promise<never>((_, reject) => {
+          abort = () => {
+            connectionLost = true;
+            reject(new Error('Write outcome is unknown because the coordination lease was lost'));
+          };
+        });
+        signal.addEventListener('abort', abort, { once: true });
+        try { return await Promise.race([connection.query(sql, values), lost]); }
+        finally { signal.removeEventListener('abort', abort); }
+      },
       key,
       signal: controller.signal,
       controller,

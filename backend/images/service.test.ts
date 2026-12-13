@@ -7,6 +7,7 @@ import { CellboxClient, CellboxError, type CellboxOperation, type CellboxTemplat
 import type { DefaultImageSelection } from '../../protocol/image-types.js';
 import type { Project } from '../../protocol/types.js';
 import type { ImageRecord } from './store.js';
+import { MemoryCoordinator } from '../infra/storage/coordination.js';
 import { ImageCatalog } from './service.js';
 
 function fixture(seed: ImageRecord[] = []) {
@@ -67,8 +68,9 @@ function fixture(seed: ImageRecord[] = []) {
     listTags: async () => ({ tags: ['v1', 'v2'] }),
     resolveTag: async (_repository: string, tag: string) => `sha256:${(tag === 'v1' ? '1' : '2').repeat(64)}`,
   };
-  const catalog = (options: { defaultTemplateId?: string; defaultRevisionId?: string } = {}) => new ImageCatalog(store, client, 'profile-test', registry, undefined, options);
-  return { catalog, client, documents, templates, revisions, operations, builds, templateUpdates, defaultWrites,
+  const coordinator = new MemoryCoordinator();
+  const catalog = (options: { defaultTemplateId?: string; defaultRevisionId?: string } = {}) => new ImageCatalog(store, client, 'profile-test', registry, undefined, { coordinator, ...options });
+  return { catalog, coordinator, client, documents, templates, revisions, operations, builds, templateUpdates, defaultWrites,
     setUnknownNextBuild() { unknownNextBuild = true; },
     completeBuild(id: string) {
       const operation = operations.get(id)!;
@@ -322,4 +324,65 @@ test('retirement rejects a mismatched revision or template before updating Cellb
     await assert.rejects(catalog.setDeprecated(id, 'revision-2', true), { status: 502 });
     assert.deepEqual(writes, []);
   }
+});
+
+function barrier() {
+  let open!: () => void;
+  const wait = new Promise<void>(resolve => { open = resolve; });
+  return { wait, open };
+}
+
+for (const first of ['retire', 'select'] as const) {
+  test(`concurrent default selection and retirement conflict across catalogs (${first} first)`, async () => {
+    const f = fixture();
+    const owner = f.catalog();
+    const peer = f.catalog();
+    const { id } = await owner.addRepository({ name: 'Node', category: '开发', repository: 'team/node' });
+    for (const index of [1, 2]) {
+      await owner.sync(id, { tag: `v${index}` });
+      f.completeBuild(`build-${index}`);
+    }
+    await owner.setDefault(id, 'revision-1');
+
+    // Pause the first writer after it reads the current default and revision.
+    const entered = barrier();
+    const resume = barrier();
+    const get = f.client.getTemplateRevision;
+    f.client.getTemplateRevision = async revisionId => {
+      const revision = await get(revisionId);
+      f.client.getTemplateRevision = get;
+      entered.open();
+      await resume.wait;
+      return revision;
+    };
+    const retire = () => owner.setDeprecated(id, 'revision-2', true);
+    const select = () => peer.setDefault(id, 'revision-2');
+    const [winner, loser] = first === 'retire' ? [retire, select] : [select, retire];
+    const pending = winner();
+    await entered.wait;
+    try { await assert.rejects(loser(), { status: 409 }); }
+    finally { resume.open(); await pending; }
+
+    const expected = first === 'retire' ? 'revision-1' : 'revision-2';
+    assert.equal((await peer.acquireDefaultSelection()).selection.revisionId, expected);
+    assert.equal(f.revisions.get('revision-2')!.status, first === 'retire' ? 'retired' : 'active');
+    await assert.rejects(loser(), { status: 409 });
+    await owner.setDefault(id, 'revision-1'); // A rejected change must release the lease.
+  });
+}
+
+test('losing the image lease during validation prevents the default write', async () => {
+  const f = fixture();
+  const catalog = f.catalog();
+  const { id } = await catalog.addRepository({ name: 'Node', category: '开发', repository: 'team/node' });
+  await catalog.sync(id, { tag: 'v1' });
+  f.completeBuild('build-1');
+  await catalog.list();
+  const get = f.client.getTemplateRevision;
+  f.client.getTemplateRevision = async revisionId => {
+    await f.coordinator.close();
+    return get(revisionId);
+  };
+  await assert.rejects(catalog.setDefault(id, 'revision-1'), /Coordinator is closed/);
+  assert.deepEqual(f.defaultWrites, []);
 });

@@ -1,0 +1,41 @@
+name: Hindsight APM
+on:
+  pull_request:
+    paths:
+      - 'hindsight-apm/**'
+      - '.github/workflows/hindsight-apm.yml'
+      - 'deploy/box-wrap/runtime-packages.json'
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+      - run: bash hindsight-apm/package.sh
+      - name: Verify both Stop hooks and uninstall in a temporary project
+        run: |
+          root="$PWD"
+          cd "$(mktemp -d)"
+          curl -fsSL --max-time 120 --retry 2 https://github.com/microsoft/apm/releases/download/v0.40.1/apm-linux-x86_64.tar.gz -o apm.tar.gz
+          echo 'f5b5004087630ac5be6b038c53cf701861c51312c0c39f478840f439c683a9a7  apm.tar.gz' | sha256sum -c -
+          tar -xzf apm.tar.gz
+          tar -xzf "$root/co-cell-hindsight-apm.tar.gz"
+          export PATH="$PWD/apm-linux-x86_64:$PATH" HOME="$PWD/home"
+          mkdir home project
+          cd project
+          node "$root/hindsight-apm/smoke.mjs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: co-cell-hindsight-apm
+          path: co-cell-hindsight-apm.tar.gz
+          if-no-files-found: error

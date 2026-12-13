@@ -17,10 +17,19 @@ export function projectClaudeMaterial(bytes: Uint8Array, sessionId: string): { t
   if (!UUID.test(sessionId) || bytes.byteLength > MAX_STATE_BYTES) throw new Error('Claude 对话材料身份或大小无效');
   const state = JSON.parse(Buffer.from(bytes).toString('utf8')) as ClaudeState;
   if (!state || state.id !== sessionId || !Array.isArray(state.turns)) throw new Error('Claude 对话状态与会话不匹配');
-  const turns = state.turns.map(turn => {
+  const turns = projectMaterialTurns(state.turns);
+  // The host records the root conversation. Child transcripts and compaction
+  // boundaries are not exposed by this state and cannot be claimed as complete.
+  return { threads: [{ id: sessionId, path: 'main', name: 'main', turns,
+    coverageNote: '材料范围为 Claude 主会话，子 Agent 对话和上下文压缩边界未包含。' }], complete: false };
+}
+
+/** Both Connector engines and Claude snapshots expose normalized Session turns. */
+export function projectMaterialTurns(input: Turn[]): MaterialThread['turns'] {
+  return input.map(turn => {
     if (!turn || typeof turn.id !== 'string' || !Array.isArray(turn.items) || typeof turn.prompt !== 'string'
       || !Number.isFinite(Date.parse(turn.startedAt)) || (turn.completedAt && !Number.isFinite(Date.parse(turn.completedAt))))
-      throw new Error('Claude 对话包含无效的任务或时间');
+      throw new Error('对话包含无效的任务或时间');
     const items: Array<Record<string, unknown>> = [
       { id: `${turn.id}-prompt`, type: 'userMessage', text: turn.prompt, createdAt: turn.startedAt },
       ...turn.items.map(item => {
@@ -33,12 +42,14 @@ export function projectClaudeMaterial(bytes: Uint8Array, sessionId: string): { t
       }),
     ];
     for (const [index, text] of (turn.additionalUserInputs ?? []).entries()) {
-      if (typeof text !== 'string') throw new Error('Claude 对话包含无效的追加消息');
-      items.push({ id: `${turn.id}-additional-${index}`, type: 'userMessage', text });
+      if (typeof text !== 'string') throw new Error('对话包含无效的追加消息');
+      const before = turn.additionalUserInputPositions?.[index]?.beforeItemIndex;
+      items.splice(before === undefined ? items.length : 1 + before + index, 0,
+        { id: `${turn.id}-additional-${index}`, type: 'userMessage', text });
     }
     for (const request of turn.userInputRequests ?? []) {
       if (!Array.isArray(request.questions) || !request.questions.length || !Number.isFinite(Date.parse(request.createdAt)))
-        throw new Error('Claude 对话包含无效的问题');
+        throw new Error('对话包含无效的问题');
       items.push({ id: request.id, type: 'agentMessage', text: '需要用户回答', delivery: 'async',
         questions: request.questions, createdAt: request.createdAt });
       // Blocking answers return through the ACP callback and do not create a user turn.
@@ -48,10 +59,6 @@ export function projectClaudeMaterial(bytes: Uint8Array, sessionId: string): { t
     }
     return { id: turn.id, status: turn.status, startedAt: turn.startedAt, completedAt: turn.completedAt, items };
   });
-  // The host records the root conversation. Child transcripts and compaction
-  // boundaries are not exposed by this state and cannot be claimed as complete.
-  return { threads: [{ id: sessionId, path: 'main', name: 'main', turns,
-    coverageNote: '材料范围为 Claude 主会话，子 Agent 对话和上下文压缩边界未包含。' }], complete: false };
 }
 
 export async function readClaudeMaterialThreads(client: Pick<CellboxClient, 'listFiles' | 'fileResponse'>, session: Session,

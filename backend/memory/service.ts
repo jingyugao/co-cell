@@ -7,8 +7,9 @@ import { HttpError, redactCredentials } from '../../util/errors.js';
 import { sandboxMounts } from '../../util/sandbox-mounts.js';
 import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
-import { prepareMaterials } from './materials.js';
-import { CLAUDE_MATERIAL_HOME, prepareClaudeArchive } from '../conversation-materials/claude.js';
+import type { Project, Session, Turn } from '../../protocol/types.js';
+import { prepareMaterials, UnreadableHistoryError } from './materials.js';
+import { CLAUDE_MATERIAL_HOME, prepareClaudeArchive, projectMaterialTurns } from '../conversation-materials/claude.js';
 import { readMaterialContent } from '../conversation-materials/content.js';
 import type { ConversationMaterials } from '../../protocol/conversation-materials-types.js';
 import type { ConversationMaterialsService } from '../conversation-materials/service.js';
@@ -23,7 +24,8 @@ type Client = Pick<CellboxClient, 'getBox' | 'getOperation' | 'createVolumeExpor
 interface Dependencies {
   repository: MemoryRepository;
   state: Pick<WebStateStore, 'listProjects' | 'listSessions' | 'getProject' | 'getSession'>;
-  client: Client;
+  client?: Client;
+  hostHistory?: (session: Session, signal: AbortSignal) => Promise<{ turns: Turn[]; updatedAt?: string }>;
   directory: string;
   coordinator?: SharedCoordinator;
   logger?: { write(event: Record<string, unknown>): void };
@@ -31,7 +33,14 @@ interface Dependencies {
   materials?: ConversationMaterialsService;
 }
 
-/** The worker only exports suspended disks. It never starts an agent or resumes a Box. */
+// The existing source_box_id column stores either a Box ID or a namespaced Host binding.
+function hostBinding(project: Project) {
+  return project.runtimeId && project.workspaceId ? 'host:' + project.runtimeId + ':' + project.workspaceId : undefined;
+}
+
+const isHost = (record: StoredMemory) => record.sourceBoxId.startsWith('host:');
+
+/** Read registered Host histories or export suspended disks. Never resume a Box. */
 export class MemoryService {
   private controller = new AbortController();
   private timer?: ReturnType<typeof setTimeout>;
@@ -39,6 +48,11 @@ export class MemoryService {
   private lastScan = 0;
 
   constructor(private deps: Dependencies) {}
+
+  private get client() {
+    if (!this.deps.client) throw new Error('Cellbox 未配置');
+    return this.deps.client;
+  }
 
   list(offset: number, limit: number) { return this.deps.repository.list(offset, limit); }
 
@@ -59,7 +73,8 @@ export class MemoryService {
 
   async retry(id: string, updatedAt: string) {
     const record = await this.requireRecord(id);
-    if (!['failed', 'ready'].includes(record.status) || record.updatedAt !== updatedAt)
+    const retryable = ['failed', 'ready'].includes(record.status) || (isHost(record) && record.status === 'skipped');
+    if (!retryable || record.updatedAt !== updatedAt)
       throw new HttpError(409, '任务已变化，请刷新后重试');
     record.status = 'queued';
     delete record.error;
@@ -106,7 +121,8 @@ export class MemoryService {
         .map(record => record.sourceBoxId));
       for (const record of pending) {
         assertActive();
-        if (record.status === 'queued' && !record.exportOperationId && !record.exportId) {
+        if (!isHost(record) && !this.deps.client) continue;
+        if (!isHost(record) && record.status === 'queued' && !record.exportOperationId && !record.exportId) {
           if (busyBoxes.has(record.sourceBoxId)) continue;
           busyBoxes.add(record.sourceBoxId);
         }
@@ -119,6 +135,12 @@ export class MemoryService {
           else await this.finish(record, signal, assertActive);
         } catch (error) {
           assertActive();
+          if (isHost(record) && error instanceof UnreadableHistoryError) {
+            this.log('memory.source_unavailable', error, record.id);
+            record.status = 'skipped';
+            await this.deps.repository.save(record);
+            continue;
+          }
           // A simultaneous manual retry or another owner must not be overwritten.
           if (error instanceof HttpError && error.status === 409) continue;
           if (terminal.has(record.status)) { this.log('memory.cleanup_failed', error, record.id); continue; }
@@ -138,12 +160,19 @@ export class MemoryService {
       signal.throwIfAborted();
       const project = session.projectId ? projects.get(session.projectId) : undefined;
       if (!project || project.removedAt || project.name.trim().toLowerCase() === 'system'
-        || !['active', 'completed'].includes(project.status ?? 'active') || !project.sandbox
-        || project.sandboxOperation && project.sandboxOperation.status !== 'succeeded'
-        || project.sandboxBackup && project.sandboxBackup.status !== 'succeeded'
-        || session.settings.executionMode !== 'sandbox' || !session.threadId
+        || !['active', 'completed'].includes(project.status ?? 'active') || !session.threadId
         || session.status === 'running' || session.turns.some(turn => turn.status === 'running')
         || !Number.isFinite(Date.parse(session.updatedAt)) || Date.now() - Date.parse(session.updatedAt) < DAY) continue;
+      const input = { projectId: project.id, projectName: project.name, sessionId: session.id,
+        sessionTitle: session.title, sourceUpdatedAt: session.updatedAt, sourceThreadId: session.threadId };
+      if (session.settings.executionMode === 'local') {
+        const binding = hostBinding(project);
+        if (binding && this.deps.hostHistory) await this.deps.repository.enqueue({ ...input, sourceBoxId: binding });
+        continue;
+      }
+      if (!this.deps.client || session.settings.executionMode !== 'sandbox' || !project.sandbox
+        || project.sandboxOperation && project.sandboxOperation.status !== 'succeeded'
+        || project.sandboxBackup && project.sandboxBackup.status !== 'succeeded') continue;
       const boxId = project.sandbox.id;
       if (!suspended.has(boxId)) {
         try {
@@ -151,25 +180,52 @@ export class MemoryService {
           suspended.set(boxId, box.phase === 'suspended' && !box.operationId);
         } catch (error) { signal.throwIfAborted(); this.log('memory.source_unavailable', error); suspended.set(boxId, false); }
       }
-      if (suspended.get(boxId)) await this.deps.repository.enqueue({ projectId: project.id, projectName: project.name,
-        sessionId: session.id, sessionTitle: session.title, sourceUpdatedAt: session.updatedAt,
-        sourceThreadId: session.threadId, sourceBoxId: boxId });
+      if (suspended.get(boxId)) await this.deps.repository.enqueue({ ...input, sourceBoxId: boxId });
     }
   }
 
   private async source(record: StoredMemory) {
     const [session, project] = await Promise.all([this.deps.state.getSession(record.sessionId), this.deps.state.getProject(record.projectId)]);
     if (!session || !project || project.removedAt || project.name.trim().toLowerCase() === 'system'
-      || !['active', 'completed'].includes(project.status ?? 'active') || project.sandbox?.id !== record.sourceBoxId
+      || !['active', 'completed'].includes(project.status ?? 'active')
+      || (isHost(record) ? session.settings.executionMode !== 'local' || hostBinding(project) !== record.sourceBoxId
+        : session.settings.executionMode !== 'sandbox' || project.sandbox?.id !== record.sourceBoxId)
       || session.projectId !== project.id || session.threadId !== record.sourceThreadId || session.updatedAt !== record.sourceUpdatedAt
-      || session.status === 'running') return undefined;
+      || session.status === 'running' || session.turns.some(turn => turn.status === 'running')) return undefined;
     return { session, project };
+  }
+
+  private async collectHost(record: StoredMemory, session: Session, runtimeId: string, signal: AbortSignal, assertActive: () => void) {
+    if (!this.deps.hostHistory || !this.deps.materials) throw new Error('Host 记忆数据源未配置');
+    let turns;
+    try {
+      const history = await this.deps.hostHistory(session, AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
+      if (history.updatedAt && Date.now() - Date.parse(history.updatedAt) < DAY) throw new Error('Host 对话最近仍有活动');
+      turns = projectMaterialTurns(history.turns);
+    } catch (error) {
+      assertActive();
+      throw new UnreadableHistoryError(error instanceof Error ? error.message : String(error), { cause: error });
+    }
+    const threadId = record.sourceThreadId;
+    // Connector history covers the main thread only. Never cache it as a complete archive.
+    const material = await this.deps.materials.live({ sessionId: record.sessionId, threadId, runtimeId,
+      sourceUpdatedAt: record.sourceUpdatedAt }, [{ id: threadId, runtimeId, name: 'main', path: 'main', turns,
+      coverageNote: `来源：Host 主会话 · runtimeId=${runtimeId} · threadId=${threadId} · offset=0（从首条消息开始）` }],
+      false, signal, async () => {
+        assertActive();
+        if (!await this.source(record)) throw new UnreadableHistoryError('Host 对话已变化');
+      });
+    assertActive();
+    if (!await this.source(record)) throw new UnreadableHistoryError('Host 对话已变化');
+    await this.publishMaterial(record, material);
   }
 
   private async begin(record: StoredMemory, signal: AbortSignal, assertActive: () => void) {
     const source = await this.source(record);
+    if (!source && isHost(record)) throw new UnreadableHistoryError('Host 对话已变化');
     if (!source) { record.status = 'skipped'; await this.deps.repository.save(record); return; }
-    const box = await this.deps.client.getBox(record.sourceBoxId, signal);
+    if (isHost(record)) return this.collectHost(record, source.session, source.project.runtimeId!, signal, assertActive);
+    const box = await this.client.getBox(record.sourceBoxId, signal);
     if (box.phase !== 'suspended' || box.operationId) return;
     const cached = await this.deps.materials?.cached({ sessionId: record.sessionId, threadId: record.sourceThreadId,
       sourceUpdatedAt: record.sourceUpdatedAt, boxId: record.sourceBoxId });
@@ -189,7 +245,7 @@ export class MemoryService {
     assertActive();
     await this.deps.repository.save(record);
     try {
-      const operation = await this.deps.client.createVolumeExport(record.volumeId, record.volumePath, signal);
+      const operation = await this.client.createVolumeExport(record.volumeId, record.volumePath, signal);
       record.exportOperationId = operation.id;
     } catch (error) {
       // A definite rejection is safe to defer; an unknown submission outcome is not.
@@ -203,7 +259,7 @@ export class MemoryService {
 
   private async finish(record: StoredMemory, signal: AbortSignal, assertActive: () => void) {
     if (!record.exportOperationId || !record.volumeId) throw new Error('导出提交结果未确认，请重试；未确认的临时导出会自动过期');
-    const operation = await this.deps.client.getOperation(record.exportOperationId, signal);
+    const operation = await this.client.getOperation(record.exportOperationId, signal);
     if (operation.kind !== 'volume-export' || operation.targetId !== record.volumeId) throw new Error('导出操作与源卷不匹配');
     if (operation.status === 'running' || operation.status === 'queued') return;
     if (operation.status === 'failed') throw new Error(operation.error?.message ?? '导出失败');
@@ -221,9 +277,9 @@ export class MemoryService {
     const work = await mkdtemp(join(directory, 'work-'));
     try {
       const archive = join(work, 'export.tar.gz');
-      const info = await this.deps.client.getVolumeExport(record.volumeId, record.exportId, signal);
+      const info = await this.client.getVolumeExport(record.volumeId, record.exportId, signal);
       if (info.sizeBytes > 18 * 1024 ** 3) throw new Error('对话导出超过 18 GiB 限制');
-      await this.deps.client.downloadVolumeExport(record.volumeId, record.exportId, archive, info, signal);
+      await this.client.downloadVolumeExport(record.volumeId, record.exportId, archive, info, signal);
       if (this.deps.materials) {
         const material = await this.deps.materials.archive({ sessionId: record.sessionId, threadId: record.sourceThreadId,
           sourceUpdatedAt: record.sourceUpdatedAt, boxId: record.sourceBoxId }, archive, signal,
@@ -258,12 +314,12 @@ export class MemoryService {
   private async cleanup(record: StoredMemory, signal: AbortSignal, lease?: SharedLease) {
     try {
       if (!record.exportId && record.exportOperationId) {
-        const operation = await this.deps.client.getOperation(record.exportOperationId, signal);
+        const operation = await this.client.getOperation(record.exportOperationId, signal);
         if (operation.kind !== 'volume-export' || operation.targetId !== record.volumeId) throw new Error('导出清理操作与源卷不匹配');
         if (operation.status === 'running' || operation.status === 'queued') return;
         record.exportId = operation.result?.exportId;
       }
-      if (record.exportId && record.volumeId) await this.deps.client.deleteVolumeExport(record.volumeId, record.exportId, signal);
+      if (record.exportId && record.volumeId) await this.client.deleteVolumeExport(record.volumeId, record.exportId, signal);
     } catch (error) {
       if (!notFound(error)) { signal.throwIfAborted(); this.log('memory.export_cleanup_failed', error, record.id); return; }
     }

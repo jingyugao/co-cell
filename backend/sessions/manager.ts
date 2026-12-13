@@ -1427,6 +1427,36 @@ export class SessionManager {
       status: sessionStatusFromTurns(turns), historyNextCursor: page.nextCursor ?? null };
   }
 
+  /** Same authorized history channel as readRegisteredHostSession, without UI metadata repairs. */
+  async readHostMaterialTurns(session: Session, signal: AbortSignal) {
+    if (!session.threadId || session.settings.executionMode !== 'local' || !this.registeredHostSession(session))
+      throw new HttpError(403, 'Host 对话未绑定');
+    const runtime = this.requireRegisteredHost();
+    const pages: Turn[][] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    let nativeUpdatedAt: string | undefined;
+    let bytes = 0;
+    for (;;) {
+      const page = await runtime.history(session, cursor, 20, signal);
+      // Claude's historyRevision describes the prefix omitted from the first page only.
+      if (pages.length && nativeUpdatedAt !== page.updatedAt) throw new Error('Host 历史在读取时发生变化');
+      nativeUpdatedAt = page.updatedAt;
+      if (page.status === 'active' || (page.claudeTerminal && page.claudeTerminal.status !== 'idle')
+        || page.turns.some(turn => turn.status === 'running')) throw new Error('Host 对话尚未空闲');
+      bytes += Buffer.byteLength(JSON.stringify(page.turns));
+      if (bytes > 64 * 1024 ** 2) throw new Error('Host 历史超过 64 MiB');
+      pages.push(page.turns);
+      if (!page.nextCursor) break;
+      if (seen.has(page.nextCursor)) throw new Error('Host 历史分页循环');
+      seen.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+    const turns = pages.reverse().flat();
+    if (!turns.length) throw new Error('Host 对话历史为空');
+    return { turns, updatedAt: nativeActivityAt({ turns, updatedAt: nativeUpdatedAt }) };
+  }
+
   private async readRegisteredHostSession(session: Session, watch?: SubscriptionWatch, signal?: AbortSignal, limit = 20): Promise<Session> {
     try {
       const page = await this.requireRegisteredHost().history(session, undefined, limit, signal);

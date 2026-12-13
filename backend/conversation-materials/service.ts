@@ -17,6 +17,7 @@ const VERSION = 2;
 export interface ArchiveMaterialIdentity { id: string; volumeId: string; snapshotId: string; createdAt: string }
 interface MaterialSourceBase { sessionId: string; threadId: string; sourceUpdatedAt: string }
 export type MaterialSource = MaterialSourceBase & (
+  | { runtimeId: string; boxId?: never; archive?: never }
   | { boxId: string; archive?: never }
   | { boxId?: never; archive: ArchiveMaterialIdentity }
 );
@@ -39,7 +40,9 @@ export class ConversationMaterialsService {
     const identity = source.archive
       ? [VERSION, source.sessionId, source.threadId, source.sourceUpdatedAt, 'archive', source.archive.id,
         source.archive.volumeId, source.archive.snapshotId, source.archive.createdAt]
-      : [VERSION, source.sessionId, source.threadId, source.sourceUpdatedAt, source.boxId];
+      : 'runtimeId' in source
+        ? [VERSION, source.sessionId, source.threadId, source.sourceUpdatedAt, 'host', source.runtimeId]
+        : [VERSION, source.sessionId, source.threadId, source.sourceUpdatedAt, source.boxId];
     return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   }
   private directory(id: string) {

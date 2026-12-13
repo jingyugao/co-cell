@@ -10,6 +10,7 @@ export interface MemoryRecord {
   sessionTitle: string;
   firstMessage: string;
   sourceUpdatedAt: string;
+  hostRuntimeId?: string;
   status: MemoryStatus;
   fileCount: number;
   encryptedCount: number;
@@ -35,7 +36,7 @@ export interface MemoryDetail {
   files: MemoryFile[];
 }
 
-/** Explicit retry/regeneration of a failed or ready record; updatedAt guards against stale actions. */
+/** Explicit retry/regeneration of a failed, ready or skipped Host record; updatedAt guards against stale actions. */
 export interface MemoryRetryInput {
   updatedAt: string;
 }

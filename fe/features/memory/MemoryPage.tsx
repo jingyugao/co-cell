@@ -5,6 +5,7 @@ import { Icon } from '../../components/Icon';
 import './MemoryPage.css';
 
 const PAGE_SIZE = 50;
+const canRetry = (record: MemoryRecord) => ['failed', 'ready'].includes(record.status) || record.status === 'skipped' && !!record.hostRuntimeId;
 const statusLabel: Record<MemoryRecord['status'], string> = {
   queued: '等待整理', exporting: '准备材料', cleaning: '整理中', ready: '已整理', failed: '整理失败', skipped: '已跳过',
 };
@@ -133,7 +134,7 @@ export default function MemoryPage({ onMenu, onBack }: { onMenu: () => void; onB
   }, [detail?.record.id, selectedFile?.id, readContent]);
 
   async function retry() {
-    if (!detail || !['failed', 'ready'].includes(detail.record.status) || retrying) return;
+    if (!detail || !canRetry(detail.record) || retrying) return;
     setRetrying(true); setRetryError('');
     try {
       await api<{ ok: true }>(`/api/memory/${encodeURIComponent(detail.record.id)}/retry`, {
@@ -165,7 +166,7 @@ export default function MemoryPage({ onMenu, onBack }: { onMenu: () => void; onB
     </header>
     <div className="memory-content">
       {!detail ? <>
-        <div className="memory-heading"><div><span className="memory-eyebrow">COCELL · MEMORY</span><h1>记忆</h1><p>对话超过 24 小时未更新且环境已暂停后，会自动整理为可查看的资料。系统项目不会生成记忆。</p></div><button className="secondary-button memory-refresh-mobile" onClick={() => void refreshList(true)} disabled={listLoading}>刷新</button></div>
+        <div className="memory-heading"><div><span className="memory-eyebrow">COCELL · MEMORY</span><h1>记忆</h1><p>对话超过 24 小时未更新后会自动整理。Host 需要连接器在线，Sandbox 需要环境已暂停。系统项目不会生成记忆。</p></div><button className="secondary-button memory-refresh-mobile" onClick={() => void refreshList(true)} disabled={listLoading}>刷新</button></div>
         {listError && <div className="memory-error" role="alert"><span>{listError}</span><button className="secondary-button" onClick={() => void refreshList(true)}>重试</button></div>}
         {listLoading && !items.length ? <div className="memory-state" role="status">正在加载记忆…</div> : !items.length ? <div className="memory-state">暂无记忆</div> : <div className="memory-list" aria-busy={listLoading}>
           <div className="memory-list-heading"><span>对话</span><span>更新时间</span><span>整理时间</span><span>文件</span><span>状态</span></div>
@@ -185,7 +186,7 @@ export default function MemoryPage({ onMenu, onBack }: { onMenu: () => void; onB
         <div className="memory-detail-heading"><button className="memory-back-inline" onClick={closeDetail}>← 返回记忆列表</button><span className="memory-eyebrow">对话记忆</span><h1>{detail.record.projectName}</h1><p>{detail.record.firstMessage.trim() || detail.record.sessionTitle || '未命名对话'}</p></div>
         <div className="memory-detail-meta"><span>对话更新时间 <time>{dateLabel(detail.record.sourceUpdatedAt)}</time></span><span>整理时间 <time>{dateLabel(detail.record.cleanedAt)}</time></span><span className={`memory-status status-${detail.record.status}`}>{statusLabel[detail.record.status]}</span><span>{detail.record.fileCount} 个文件</span></div>
         {detail.record.error && <div className="memory-error" role="alert">{detail.record.error}</div>}
-        {['failed', 'ready'].includes(detail.record.status) && <div className="memory-retry-row"><span>{detail.record.status === 'ready' ? '使用当前规则重新整理这条记忆。' : '可以重新尝试整理这条记忆。'}</span><button className="primary-button" onClick={() => void retry()} disabled={retrying}>{retrying ? '正在提交…' : detail.record.status === 'ready' ? '重新整理' : '重试'}</button></div>}
+        {canRetry(detail.record) && <div className="memory-retry-row"><span>{detail.record.status === 'ready' ? '使用当前规则重新整理这条记忆。' : '可以重新尝试整理这条记忆。'}</span><button className="primary-button" onClick={() => void retry()} disabled={retrying}>{retrying ? '正在提交…' : detail.record.status === 'ready' ? '重新整理' : '重试'}</button></div>}
         {retryError && <div className="memory-error" role="alert">{retryError}</div>}
         {detailError && <div className="memory-error" role="alert"><span>{detailError}</span><button className="secondary-button" onClick={() => void fetchDetail(detail.record.id)}>重试读取</button></div>}
         {detailLoading ? <div className="memory-state" role="status">正在加载详情…</div> : <div className="memory-detail-layout">

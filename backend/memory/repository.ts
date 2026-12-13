@@ -25,12 +25,13 @@ export interface MemoryRepository {
 
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
 const optional = (value: unknown) => value == null ? undefined : String(value);
-const publicColumns = `id,project_id,project_name,session_id,session_title,first_message,source_updated_at,
+const publicColumns = `id,project_id,project_name,session_id,session_title,first_message,source_updated_at,source_box_id,
   status,file_count,encrypted_count,error,cleaned_at,created_at,updated_at`;
 
 function publicRow(row: RowDataPacket): MemoryRecord {
   return { id: row.id, projectId: row.project_id, projectName: row.project_name, sessionId: row.session_id,
     sessionTitle: row.session_title, firstMessage: row.first_message, sourceUpdatedAt: iso(row.source_updated_at),
+    ...(row.source_box_id.startsWith('host:') && { hostRuntimeId: row.source_box_id.split(':')[1] }),
     status: row.status, fileCount: Number(row.file_count), encryptedCount: Number(row.encrypted_count),
     error: optional(row.error), cleanedAt: row.cleaned_at == null ? undefined : iso(row.cleaned_at),
     createdAt: iso(row.created_at), updatedAt: iso(row.updated_at) };
@@ -47,7 +48,7 @@ function fromRow(row: RowDataPacket): StoredMemory {
 
 export function memoryRecord(record: StoredMemory): MemoryRecord {
   const { sourceThreadId, sourceBoxId, volumeId, volumePath, exportOperationId, exportId, exportRequestedAt, artifactId, files, ...view } = record;
-  return view;
+  return sourceBoxId.startsWith('host:') ? { ...view, hostRuntimeId: sourceBoxId.split(':')[1] } : view;
 }
 
 /** One metadata row per source version; Markdown stays in the shared data directory. */

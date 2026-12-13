@@ -265,13 +265,9 @@ async function createCellbox() {
       manager.setProjectFileReader(createProjectFileReader(cellboxProvider.client, (project, path, request) =>
         runtime.fileResponse({ id: project.id, projectId: project.id, settings: { workingDirectory: project.workingDirectory },
           sandbox: project.sandbox, sandboxMounts: project.sandboxMounts, updatedAt: project.updatedAt }, path, request)));
-      const materials = new ConversationMaterialsService({ repository: webState.materialsRepository,
-        directory: resolve(sharedDataRoot, 'runtime/conversation-materials'), coordinator });
       const materialCollector = new ConversationMaterialCollector({ state: webState, client: cellboxProvider.client, materials,
         live: (session, signal) => readLiveMaterialThreads(appServerReader, session, signal),
         directory: resolve(sharedDataRoot, 'runtime/conversation-exports'), logger: runtimeLog });
-      const memory = new MemoryService({ repository: webState.memoryRepository, state: webState, materials,
-        client: cellboxProvider.client, directory: resolve(sharedDataRoot, 'runtime/memory'), coordinator, logger: runtimeLog });
       // Defect turn admission is shared even when the rest of the installation
       // uses single-instance mode. CAS also fences a worker that loses its lease.
       const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
@@ -280,7 +276,7 @@ async function createCellbox() {
           process.env.MEEGLE_DEFECT_WORK_ITEM_TYPE || undefined, options));
       const reports = new ReportService({ repository: webState.reportRepository, state: webState, materials, collector: materialCollector,
         runner: new ReportRunner({ state: webState, manager, models, agentModels }), directory: resolve(sharedDataRoot, 'runtime/reports'), coordinator, logger: runtimeLog });
-      return { memory, reports, projectDefects, taskCoordinator };
+      return { reports, projectDefects, taskCoordinator };
     },
     async start(manager: SessionManager) {
       // Paused instances are configured on resume. Running instances survive a web
@@ -315,6 +311,11 @@ const manager: SessionManager = new SessionManager(webDataDirectory, defaults, w
   runtimeLog, webImagesDirectory, cellbox?.lifecycle, notifications, coordinator);
 manager.setModelService(models);
 manager.setRegisteredHostExecution(new RegisteredHostExecution(hostGateway));
+const materials = new ConversationMaterialsService({ repository: webState.materialsRepository,
+  directory: resolve(sharedDataRoot, 'runtime/conversation-materials'), coordinator });
+const memory = new MemoryService({ repository: webState.memoryRepository, state: webState, materials,
+  hostHistory: (session, signal) => manager.readHostMaterialTurns(session, signal),
+  client: cellbox?.boxExec.client, directory: resolve(sharedDataRoot, 'runtime/memory'), coordinator, logger: runtimeLog });
 const services = cellbox?.connect(manager);
 const knowledge = new KnowledgeService({ coordinator, client: hindsight, hooks: cellbox?.retainHooks });
 
@@ -324,11 +325,11 @@ async function initializeSchemas() {
   await webState.fileFavoriteRepository.init();
   await notifications.init();
   await models.init();
+  await webState.memoryRepository.init();
+  await webState.materialsRepository.init();
   if (cellbox) {
     await cellbox.tools.init();
     await cellbox.secrets.init();
-    await webState.memoryRepository.init();
-    await webState.materialsRepository.init();
     await webState.reportRepository.init();
   }
 }
@@ -336,7 +337,7 @@ if (coordinator) await coordinator.run('cocell-schema-init', initializeSchemas);
 else await initializeSchemas();
 await cellbox?.agents.migrateModels(models);
 await manager.init();
-services?.memory.start();
+memory.start();
 services?.reports.start();
 await cellbox?.start(manager);
 const config: AppConfig = { models: availableModels, ...(cellbox && { sandbox: cellbox.sandbox }),
@@ -351,7 +352,7 @@ const app = createApp(manager, config, [...new Set([`localhost:${port}`, `127.0.
   cellbox?.inventory, new SharedFiles(sharedDataRoot, managed, coordinator), notifications,
   { token: process.env.COCELL_ACCESS_TOKEN!, publicUrl, previewSubdomains, hostGateway,
     previewGrants: managed ? webState.previewGrants : undefined, refreshProjects: () => manager.refreshSharedState(), projects: () => manager.listProjects() },
-  cellbox?.imageCatalog, cellbox?.secrets, models, services?.memory, webState.fileFavoriteRepository, knowledge, runtimeLog, services?.reports,
+  cellbox?.imageCatalog, cellbox?.secrets, models, memory, webState.fileFavoriteRepository, knowledge, runtimeLog, services?.reports,
   apiResources, cellbox?.agents, services?.projectDefects, cellbox?.agentModels, skills, skillImports, cellbox?.agentRuntime, cellbox?.agentBuilder, cellbox?.boxExec);
 cellbox?.agentBuilder.start(error => { void runtimeLog.write({ event: 'agent.build_worker_error', error }); });
 let vite: import('vite').ViteDevServer | undefined;
@@ -430,7 +431,7 @@ async function shutdown() {
   await previewProxy?.close();
   await services?.reports.close();
   await knowledge.close();
-  await services?.memory.close();
+  await memory.close();
   await cellbox?.agentBuilder.close();
   await manager.close();
   await cellbox?.cellboxRuntime.close();

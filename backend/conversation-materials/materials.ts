@@ -18,7 +18,7 @@ const runtimeKey = /^(?:call_?id|item_?id|turn_?id|thread_?id|client_?id|chunk_?
 const INTERNAL_CONTEXT_KINDS = /^(?:agents_md(?:\.|$)|environments?(?:\.|$))/i;
 
 type FileInfo = ConversationMaterialFile;
-type Thread = { id: string; path: string; name: string; coverageNote?: string };
+type Thread = { id: string; path: string; name: string; runtimeId?: string; coverageNote?: string };
 type EventKind = 'message' | 'tool_call' | 'tool_result' | 'question' | 'compaction' | 'collaboration';
 type MaterialEvent = {
   threadId: string;
@@ -36,6 +36,7 @@ type MaterialEvent = {
 type CleanResult = { value: unknown; encrypted: number };
 
 export interface MaterialThread {
+  runtimeId?: string;
   id: string;
   path: string;
   name: string;
@@ -45,6 +46,8 @@ export interface MaterialThread {
 }
 
 export interface IndexedMaterialEvent {
+  /** Zero-based item offset in the chronological, normalized Host history. */
+  source?: { runtimeId: string; threadId: string; offset: number };
   threadId: string;
   agentName: string;
   atMs: number;
@@ -71,9 +74,11 @@ function createSpool(path: string): DatabaseSync {
   return db;
 }
 
+export class UnreadableHistoryError extends Error {}
+
 function requireRootHistory(db: DatabaseSync, rootThreadId: string) {
   if (!db.prepare("SELECT 1 FROM events WHERE thread_id=? AND kind!='compaction' LIMIT 1").get(rootThreadId))
-    throw new Error('根对话没有可解析的消息或执行记录，未将缺失历史标记为清洗完成');
+    throw new UnreadableHistoryError('根对话没有可解析的消息或执行记录，未将缺失历史标记为清洗完成');
 }
 
 /** The time index is private, sanitized material, shared by all downstream consumers. */
@@ -87,6 +92,7 @@ async function writeEventIndex(directory: string, threads: Thread[], db: Databas
         const kind = String(row.kind) as EventKind;
         const data = JSON.parse(String(row.data_json)) as Record<string, unknown>;
         const entry: IndexedMaterialEvent = { threadId: thread.id, agentName: thread.name,
+          ...(thread.runtimeId && { source: { runtimeId: thread.runtimeId, threadId: thread.id, offset: Number(row.order_no) - 1 } }),
           atMs: Number(row.at_ms), contextIndex, kind, ...(row.role ? { role: String(row.role) } : {}),
           text: eventMarkdown(kind, row.role ? String(row.role) : null, data),
           ...(kind === 'compaction' && typeof data.summary === 'string' ? { summary: data.summary } : {}),

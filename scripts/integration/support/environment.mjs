@@ -243,9 +243,17 @@ export class LiveEnvironment {
       let projects = await this.json('/api/projects', { signal });
       if (this.singleProjectName) {
         projects = projects.filter(project => project.name === this.singleProjectName);
-        assert(this.singleProjectName.startsWith(this.prefix + ' ') && projects.length <= 1
-          && [...this.projects].every(([id, name]) => id === projects[0]?.id && name === this.singleProjectName),
+        assert(this.singleProjectName.startsWith(this.prefix + ' ') && projects.length <= 1 && this.projects.size <= 1,
           'Single-project ownership is ambiguous');
+        for (const [id, name] of this.projects) {
+          assert(id && name === this.singleProjectName && (!projects.length || projects[0].id === id),
+            'Saved project does not match the cleanup scope');
+          if (!projects.length && !this.config.keepProjects) {
+            // DELETE may have succeeded just before the journal write was interrupted.
+            await this.request('/api/projects/' + encodeURIComponent(id), { signal, expectedStatus: 404 });
+            this.report.cleanup.push({ projectId: id, status: 'already_removed' });
+          }
+        }
         listed = projects[0];
       }
       for (const project of projects) {

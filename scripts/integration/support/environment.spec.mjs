@@ -316,3 +316,27 @@ test('single-project cleanup waits for the automatic coordinator even when activ
     }
   }
 });
+
+test('resuming single-project cleanup verifies prior removal without issuing a second DELETE', async () => {
+  for (const status of [404, 200]) {
+    const env = new LiveEnvironment({ operationTimeout: 1000, publicURL: new URL('http://localhost') });
+    env.singleProjectName = env.name('handoff');
+    env.projects.set('owned', env.singleProjectName);
+    env.sessions.add('browser');
+    env.boxes.add('sandbox');
+    const calls = [];
+    env.request = async (path, { method = 'GET', expectedStatus } = {}) => {
+      calls.push([method, path]);
+      if (path === '/api/projects/owned') {
+        if (status !== expectedStatus) throw new Error('Unexpected project response');
+        return { response: { status } };
+      }
+      return { data: path === '/api/sandboxes' ? { sandboxes: [] } : [] };
+    };
+    if (status === 404) {
+      await env.cleanup();
+      expect(env.report.cleanup).toEqual([{ projectId: 'owned', status: 'already_removed' }]);
+    } else await expect(env.cleanup()).rejects.toThrow('Integration cleanup failed');
+    expect(calls).toEqual(['/api/projects', '/api/projects/owned', '/api/sandboxes', '/api/sessions'].map(path => ['GET', path]));
+  }
+});

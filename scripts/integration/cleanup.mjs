@@ -18,6 +18,11 @@ try {
   environment.runId = saved.runId; environment.prefix = saved.prefix; environment.report = saved;
   environment.projects = new Map(saved.projects); environment.sessions = new Set(saved.sessions); environment.boxes = new Set(saved.boxes);
   environment.roles = new Map(saved.roles ?? []);
+  if (saved.singleProjectName !== undefined) {
+    assert(typeof saved.singleProjectName === 'string' && saved.singleProjectName.startsWith(saved.prefix + ' '),
+      'Invalid single-project cleanup scope');
+    environment.singleProjectName = saved.singleProjectName;
+  }
   for (const name of environment.roles.values()) assert(name.startsWith(`${saved.prefix} `), 'Journal contains an unowned role');
   for (const name of environment.projects.values()) assert(name.startsWith(`${saved.prefix} `), 'Journal contains an unowned project');
   await environment.cleanup();

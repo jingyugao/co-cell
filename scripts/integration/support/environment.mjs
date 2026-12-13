@@ -70,7 +70,7 @@ export class LiveEnvironment {
   name(label) { return `${this.prefix} ${label}`; }
   async persist() {
     if (!this.journal) return;
-    const data = this.redact(JSON.stringify({ ...this.report, projects: [...this.projects], roles: [...this.roles], sessions: [...this.sessions], boxes: [...this.boxes] }, null, 2));
+    const data = this.redact(JSON.stringify({ ...this.report, singleProjectName: this.singleProjectName, projects: [...this.projects], roles: [...this.roles], sessions: [...this.sessions], boxes: [...this.boxes] }, null, 2));
     this.pendingWrite = this.pendingWrite.then(async () => {
       await mkdir(dirname(this.journal), { recursive: true });
       await writeFile(`${this.journal}.next`, data, { mode: 0o600 });
@@ -219,6 +219,19 @@ export class LiveEnvironment {
     }
     throw new Error(`Project ${id} still has an active model turn`);
   }
+  async singleProjectIdle(project, signal) {
+    // The server-created coordinator can run without setting project.activeSessionId.
+    const coordinator = project.coordinator?.coordinatorSessionId;
+    if (coordinator) this.sessions.add(coordinator); // Also verify removal in the post-delete session inventory.
+    assert.equal(project.sessionCount, this.sessions.size, 'Unaccounted project sessions; refusing cleanup');
+    if (!this.sessions.size) return true;
+    const query = new URLSearchParams();
+    for (const id of this.sessions) query.append('id', id);
+    const activity = await this.json(`/api/sessions/activity?${query}`, { signal });
+    return activity.length === this.sessions.size && [...this.sessions].every(id =>
+      activity.some(item => item.sessionId === id && item.hasPendingInput === false
+        && ['idle', 'completed', 'failed', 'cancelled'].includes(item.status)));
+  }
   async cleanup() {
     this.controller.abort();
     // Cleanup has its own deadline, independent of the failed test's cancellation.
@@ -230,9 +243,17 @@ export class LiveEnvironment {
       let projects = await this.json('/api/projects', { signal });
       if (this.singleProjectName) {
         projects = projects.filter(project => project.name === this.singleProjectName);
-        assert(this.singleProjectName.startsWith(this.prefix + ' ') && projects.length <= 1
-          && [...this.projects].every(([id, name]) => id === projects[0]?.id && name === this.singleProjectName),
+        assert(this.singleProjectName.startsWith(this.prefix + ' ') && projects.length <= 1 && this.projects.size <= 1,
           'Single-project ownership is ambiguous');
+        for (const [id, name] of this.projects) {
+          assert(id && name === this.singleProjectName && (!projects.length || projects[0].id === id),
+            'Saved project does not match the cleanup scope');
+          if (!projects.length && !this.config.keepProjects) {
+            // DELETE may have succeeded just before the journal write was interrupted.
+            await this.request('/api/projects/' + encodeURIComponent(id), { signal, expectedStatus: 404 });
+            this.report.cleanup.push({ projectId: id, status: 'already_removed' });
+          }
+        }
         listed = projects[0];
       }
       for (const project of projects) {
@@ -271,19 +292,24 @@ export class LiveEnvironment {
             assert(isDeepStrictEqual(current, project), 'Failed project changed before cleanup');
             this.report.failedCreation = { projectId: id, operationId: op.id, error: this.redact(op.error ?? 'Creation failed') };
           }
-          if (project.activeSessionId && !stoppedSessions.has(project.activeSessionId)) {
+          if (!listed && project.activeSessionId && !stoppedSessions.has(project.activeSessionId)) {
             const sessions = await this.json('/api/sessions', { signal });
             assert(sessions.some(session => session.id === project.activeSessionId && session.projectId === id), 'Active session ownership is unknown');
             this.sessions.add(project.activeSessionId);
             await this.json(`/api/sessions/${project.activeSessionId}/stop`, { method: 'POST', signal });
             stoppedSessions.add(project.activeSessionId);
           }
+          if (listed) {
+            assert.equal(project.id, id, 'Project ID changed; refusing cleanup');
+            assert.equal(project.coordinator?.coordinatorSessionId, listed.coordinator?.coordinatorSessionId, 'Coordinator changed; refusing cleanup');
+          }
           const waiting = Boolean(project.activeSessionId)
             || project.sandboxOperation?.status === 'running'
-            || project.sandboxBackup?.status === 'running';
+            || project.sandboxBackup?.status === 'running'
+            || (listed && op.status === 'succeeded' && !await this.singleProjectIdle(project, signal));
+          if (listed || waiting) assert(Date.now() < deadline, `Timed out waiting for project ${id} operations, sessions and disk backup before DELETE`);
           if (waiting) {
-            assert(Date.now() < deadline, `Timed out waiting for project ${id} operations and disk backup before DELETE`);
-            await delay(250, undefined, { signal }); continue;
+            await delay(listed ? Math.min(1000, deadline - Date.now()) : 250, undefined, { signal }); continue;
           }
           assert(failedCreate || !['unknown', 'failed'].includes(project.sandboxOperation?.status),
             `Project ${id} has a ${project.sandboxOperation?.status ?? 'unknown'} sandbox operation; cleanup will not replay it`);

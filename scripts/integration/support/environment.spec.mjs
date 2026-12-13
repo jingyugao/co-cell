@@ -275,3 +275,68 @@ test('only a stable, uniquely owned failed creation can be cleaned up after a lo
     }
   }
 });
+
+test('single-project cleanup waits for the automatic coordinator even when activeSessionId is empty', async ({}, testInfo) => {
+  for (const scenario of ['finishes', 'unknown', 'pending', 'missing', 'extra', 'active', 'conflict', 'expired', 'changed']) {
+    const operationTimeout = scenario === 'expired' ? 0 : scenario === 'finishes' ? 5000 : 200;
+    const env = new LiveEnvironment({ operationTimeout, publicURL: new URL('http://localhost') },
+      { journal: testInfo.outputPath(scenario + '.json') });
+    env.singleProjectName = env.name('handoff');
+    env.sessions.add('browser');
+    const project = { id: 'owned', name: env.singleProjectName, sandboxOperation: { kind: 'create', status: 'succeeded' },
+      sessionCount: scenario === 'extra' ? 3 : 2, activeSessionId: scenario === 'active' ? 'browser' : null,
+      coordinator: { coordinatorSessionId: 'auto' } };
+    const mutations = [], polls = [];
+    env.request = async (path, { method = 'GET' } = {}) => {
+      if (method !== 'GET') mutations.push([method, path, polls.length]);
+      if (scenario === 'conflict' && method === 'DELETE') throw new Error('HTTP 409');
+      if (path === '/api/projects') return { data: [project] };
+      if (scenario === 'changed' && path === '/api/projects/owned') {
+        return { data: { ...project, coordinator: { coordinatorSessionId: 'other' } }, response: { status: 200 } };
+      }
+      if (path === '/api/projects/owned') return { data: project, response: { status: mutations.length ? 404 : 200 } };
+      if (path.startsWith('/api/sessions/activity?')) {
+        polls.push(new URL(path, 'http://localhost').searchParams.getAll('id').sort());
+        const data = [{ sessionId: 'browser', status: 'completed', hasPendingInput: false }];
+        if (scenario !== 'missing') data.push({ sessionId: 'auto', hasPendingInput: scenario === 'pending',
+          status: scenario === 'unknown' ? 'unknown' : scenario === 'finishes' && polls.length === 1 ? 'running' : 'completed' });
+        return { data };
+      }
+      return { data: [] };
+    };
+    if (scenario === 'finishes') {
+      await env.cleanup();
+      expect(JSON.parse(await readFile(env.journal, 'utf8')).singleProjectName).toBe(env.singleProjectName);
+      expect(polls).toEqual([['auto', 'browser'], ['auto', 'browser']]);
+      expect(mutations).toEqual([['DELETE', '/api/projects/owned', 2]]);
+    } else {
+      await expect(env.cleanup(), scenario).rejects.toThrow('Integration cleanup failed');
+      if (scenario === 'changed') expect(polls).toEqual([]);
+      expect(mutations, scenario).toEqual(scenario === 'conflict' ? [['DELETE', '/api/projects/owned', 1]] : []);
+    }
+  }
+});
+
+test('resuming single-project cleanup verifies prior removal without issuing a second DELETE', async () => {
+  for (const status of [404, 200]) {
+    const env = new LiveEnvironment({ operationTimeout: 1000, publicURL: new URL('http://localhost') });
+    env.singleProjectName = env.name('handoff');
+    env.projects.set('owned', env.singleProjectName);
+    env.sessions.add('browser');
+    env.boxes.add('sandbox');
+    const calls = [];
+    env.request = async (path, { method = 'GET', expectedStatus } = {}) => {
+      calls.push([method, path]);
+      if (path === '/api/projects/owned') {
+        if (status !== expectedStatus) throw new Error('Unexpected project response');
+        return { response: { status } };
+      }
+      return { data: path === '/api/sandboxes' ? { sandboxes: [] } : [] };
+    };
+    if (status === 404) {
+      await env.cleanup();
+      expect(env.report.cleanup).toEqual([{ projectId: 'owned', status: 'already_removed' }]);
+    } else await expect(env.cleanup()).rejects.toThrow('Integration cleanup failed');
+    expect(calls).toEqual(['/api/projects', '/api/projects/owned', '/api/sandboxes', '/api/sessions'].map(path => ['GET', path]));
+  }
+});

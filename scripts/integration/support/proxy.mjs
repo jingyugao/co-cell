@@ -32,6 +32,8 @@ export async function startBrowserProxy(environment) {
       for await (const chunk of request) chunks.push(chunk);
       const input = Buffer.concat(chunks).toString();
       const options = { method: request.method, signal: abort.signal,
+        // Creating a project waits for Sandbox provisioning before returning 201.
+        ...(request.method === 'POST' && request.url === '/api/projects' ? { timeoutMs: environment.config.operationTimeout } : {}),
         ...(input ? { body: JSON.parse(input) } : {}), expectedStatus: null };
       const acceptsEventStream = request.headers.accept?.split(',')
         .some(value => value.trim().split(';')[0].toLowerCase() === 'text/event-stream');

@@ -414,7 +414,7 @@ test('latest creation re-resolves the revision and reuses retained mounts and ow
 
 test('creation with an explicitly chosen version pins that revision instead of the template default', async () => {
   const { provider, target, sandbox } = fixture();
-  const projects = new ProjectSandboxes(provider, 'base', 'tpl-bootstrap', undefined, undefined, async () => undefined);
+  const projects = new ProjectSandboxes(provider, 'base', 'tpl-bootstrap', undefined, undefined, async () => assert.fail('pinned creation must skip latest'));
   target.imageSelection = { imageId: 'python', imageName: 'Python', category: '开发', versionId: 'python-r3', version: 'v3',
     templateId: 'python-template', revisionId: 'python-r3', image: 'registry/python@sha256:chosen' };
   provider.create = async (_template, options) => {

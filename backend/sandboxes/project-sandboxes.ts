@@ -78,8 +78,9 @@ export class ProjectSandboxes {
         let metadata = target.sandbox?.creation?.metadata;
         if (!metadata) {
           // Resolve once per creation attempt, before persisting its immutable parameters.
-          const selection = await this.latestImage?.(target)
-            ?? (target.imageSelection?.revisionId ? target.imageSelection : undefined);
+          const saved = target.imageSelection;
+          const selection = saved?.revisionId && saved.selectionPolicy !== 'latest'
+            ? saved : await this.latestImage?.(target) ?? saved;
           if (selection && (!selection.templateId || !selection.revisionId)) throw new Error('最新镜像缺少 Cellbox revision');
           const templateId = target.imageSelection?.templateId ?? this.defaultTemplateId;
           metadata = { ...context.metadata, app: 'codex-web', workingDirectory: target.settings.workingDirectory,

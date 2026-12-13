@@ -1,3 +1,6 @@
+import { Hono } from 'hono';
+import { installProjectsRoutes } from '../projects/routes.js';
+import { HttpError } from '../../util/errors.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CellboxClient, CellboxError, type CellboxOperation, type CellboxTemplate, type CellboxTemplateRevision } from '../../packages/sandbox/src/providers/cellbox/client.js';
@@ -218,4 +221,46 @@ test('configured revision and template selectors resolve the actual default with
   }
   assert.deepEqual(f.defaultWrites, []);
   assert.deepEqual(f.templateUpdates, []);
+});
+
+test('default project creation honors the deployment pin over saved and newer revisions and fails before persistence if lost', async () => {
+  const f = fixture();
+  const owner = f.catalog();
+  const old = await owner.addRepository({ name: 'Old', category: '开发', repository: 'team/old' });
+  await owner.sync(old.id, { tag: 'v1' });
+  f.completeBuild('build-1');
+  await owner.setDefault(old.id, 'revision-1');
+  const current = await owner.addRepository({ name: 'System', category: '系统', repository: 'team/system' });
+  await owner.sync(current.id, { tag: 'v1' });
+  f.completeBuild('build-2');
+  await owner.sync(current.id, { tag: 'v2' });
+  f.completeBuild('build-3');
+
+  const catalog = f.catalog({ defaultTemplateId: '', defaultRevisionId: 'revision-2' });
+  const app = new Hono();
+  let creates = 0;
+  installProjectsRoutes(app, {
+    assertSandboxConfigured() {},
+    async createProject(input: Project) { creates++; return input; },
+  } as never, undefined, catalog);
+  app.onError(error => new Response(error.message, { status: error instanceof HttpError ? error.status : 500 }));
+  const create = () => app.request('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'test' }),
+    headers: { 'Content-Type': 'application/json' } });
+  const response = await create();
+  assert.equal(response.status, 201);
+  const { imageSelection } = await response.json() as Project;
+  assert.equal(imageSelection?.revisionId, 'revision-2');
+  assert.equal(imageSelection?.templateId, current.templateId);
+  assert.equal(imageSelection?.selectionPolicy, undefined);
+  assert.deepEqual((await catalog.list()).flatMap(image => image.versions.filter(v => v.isDefault).map(v => v.id)), ['revision-2']);
+  assert.equal((await catalog.acquireLatestSelection(current.id)).selection.revisionId, 'revision-3');
+
+  f.revisions.delete('revision-2');
+  const missing = await create();
+  assert.equal(missing.status, 503);
+  assert.match(await missing.text(), /revision-2/);
+  assert.equal(creates, 1);
+  assert.equal((await catalog.acquireSelection(current.id, 'revision-3')).selection?.revisionId, 'revision-3');
+  await assert.rejects(catalog.setDefault(old.id, 'revision-1'), { status: 409 });
+  assert.equal(f.defaultWrites.length, 1);
 });

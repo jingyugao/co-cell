@@ -217,6 +217,25 @@ test('bootstrap accepts only the bound Box identity and delivers only allowliste
   assert.ok(!(await initialized.text()).includes(key));
   assert.deepEqual(await (await request(token, ['.ssh/id_ed25519'])).json(), { '.ssh/id_ed25519': key });
   assert.deepEqual(await (await request(token, ['.git-credentials'])).json(), { '.git-credentials': git.toString('base64') });
+  const helper = String.raw`helper = "!f() { if [ \"$1\" = get ]; then printf '%s\\n' 'username=user@example' 'password=a:b/c%'; fi; }; f"`;
+  const gitlab = 'https://user%40example:a%3Ab%2Fc%25@lab.yuebai.site\n';
+  const config = join(home, '.gitconfig');
+  await writeFile(config, [
+    '[credential "https://lab.yuebai.site"]', 'helper = !external',
+    '[credential "https://lab.yuebai.site"]', 'helper =', helper,
+    '[credential "https://lab.yuebai.site.other"]', helper.replace('user@example', 'excluded'),
+  ].join('\n'));
+  const delivered = async () => (await (await request(token, ['.git-credentials'])).json())['.git-credentials'];
+  assert.equal(await delivered(), Buffer.from(git + gitlab).toString('base64'));
+  const explicit = 'https://explicit:fixture@lab.yuebai.site';
+  await writeFile(join(home, '.git-credentials'), explicit);
+  assert.equal(await delivered(), Buffer.from(explicit).toString('base64'));
+  await rm(join(home, '.git-credentials'));
+  assert.equal(await delivered(), Buffer.from(gitlab).toString('base64'));
+  await writeFile(config, '[credential "https://lab.yuebai.site"]\n' + helper + '\nhelper =');
+  assert.equal(await delivered(), undefined);
+  await writeFile(config, '[credential "https://other.example"]\n' + helper);
+  assert.equal(await delivered(), undefined);
   await repository.forgetRuntime(box);
   assert.equal((await request(token)).status, 403);
 });

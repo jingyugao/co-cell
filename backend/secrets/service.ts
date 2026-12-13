@@ -7,6 +7,7 @@ import type { DynamicTools } from '../tools/service.js';
 import { ToolScripts } from '../tools/scripts.js';
 import { ToolCredentialFiles } from '../tools/credentials.js';
 import { MountedToolHomes } from './mounted-home.js';
+import { bootstrapGitCredentials, gitlabHost } from './git-credentials.js';
 import { toolName, validateToolArgs } from './policy.js';
 import type { SecretRepository } from './repository.js';
 import { ToolRoles } from './roles.js';
@@ -14,7 +15,7 @@ import { ToolRoles } from './roles.js';
 // ssh-keyscan -t ed25519, checked against GitHub Docs and the operator's trusted GitLab key.
 const knownHosts = Buffer.from(
   'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n' +
-  'lab.yuebai.site ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPWn80rG8sNKGHmSmONVaNMnYMEexBq5FJI4NNV5+scm\n');
+  gitlabHost + ' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPWn80rG8sNKGHmSmONVaNMnYMEexBq5FJI4NNV5+scm\n');
 
 /** Tool authorization owns metadata; native credential files are authoritative. */
 export class SecretService {
@@ -92,7 +93,8 @@ export class SecretService {
     const files = await Promise.all(toolCredentialBootstrap.files.filter(name => requested.includes(name)).map(async name => {
       // Never export the debug user's default SSH identity.
       const source = name === '.ssh/id_ed25519' ? '.ssh/cocell-box-deploy_ed25519' : name;
-      const bytes = name === '.ssh/known_hosts' ? knownHosts : await homes.read(source, toolCredentialBootstrap.maxFileBytes);
+      const bytes = name === '.ssh/known_hosts' ? knownHosts :
+        name === '.git-credentials' ? await bootstrapGitCredentials(homes) : await homes.read(source, toolCredentialBootstrap.maxFileBytes);
       return bytes?.length ? [[name, bytes.toString('base64')]] : [];
     }));
     return Object.fromEntries(files.flat());

@@ -99,7 +99,7 @@ if (modes === 'codex') {
     await writeFile(runtime + '/connectors/' + boxId, '');
     await writeConfig('ignore-term');
     const bootstrapToken = 'a'.repeat(64);
-    const gitCredentials = 'https://agent:fixture-token@git.example.test\n';
+    const gitCredentials = 'https://agent:fixture-token@lab.yuebai.site\n';
     const fixture = home + '/fixture-key';
     assert.equal(spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', fixture]).status, 0);
     const key = await readFile(fixture, 'base64');
@@ -181,10 +181,10 @@ if (modes === 'codex') {
     assert.equal(bootstraps, 1);
     assert.ok(!existsSync(home + '/.git-credentials'));
     assert.ok(await readFile(home + '/.ssh/id_ed25519', 'base64') === key);
-    assert.equal(await readFile(home + '/.ssh/known_hosts', 'utf8'), hosts);
+    assert.equal(await readFile(home + '/.ssh/known_hosts', 'utf8'), hosts + '[ssh.github.com]:443 ' + pub);
     for (const host of ['github.com', 'lab.yuebai.site']) {
       const result = spawnSync('git', ['ls-remote', '--get-url', 'https://' + host + '/group/repo'], { encoding: 'utf8' });
-      assert.equal(result.stdout, 'git@' + host + ':group/repo\n');
+      assert.equal(result.stdout, host === 'github.com' ? 'git@' + host + ':group/repo\n' : 'https://lab.yuebai.site/group/repo\n');
     }
     const marker = home + '/.cocell-tool-credentials-v1';
     const state = JSON.parse(await readFile(marker, 'utf8'));

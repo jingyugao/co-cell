@@ -11,7 +11,7 @@ import { toolCredentialBootstrap as wire } from '../../protocol/tool-credential-
 import { bootstrapToolCredentials } from './tool-credential-bootstrap.mjs';
 
 const exec = promisify(execFile);
-const gitCredentials = 'https://fixture-user:fixture-token@git.example.test\n';
+const gitCredentials = 'https://user%40example:a%3Ab%2Fc%25@lab.yuebai.site\n';
 
 test('installs native credentials, retries only incomplete HOME setup, and preserves local changes', async t => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-bootstrap-'));
@@ -58,9 +58,9 @@ test('installs native credentials, retries only incomplete HOME setup, and prese
   assert.equal((await stat(join(home, '.git-credentials'))).mode & 0o777, 0o600);
   const git = await new Promise((resolve, reject) => {
     const command = execFile('git', ['credential', 'fill'], { env }, (error, stdout) => error ? reject(error) : resolve(stdout));
-    command.stdin.end('protocol=https\nhost=git.example.test\n\n');
+    command.stdin.end('protocol=https\nhost=lab.yuebai.site\n\n');
   });
-  assert.match(git, /username=fixture-user\npassword=fixture-token/);
+  assert.match(git, /username=user@example\npassword=a:b\/c%/);
 
   const marker = join(home, '.cocell-tool-credentials-v1');
   const state = JSON.parse(await readFile(marker, 'utf8'));
@@ -92,7 +92,7 @@ test('missing Git leaves local authentication intact and does not re-fetch MySQL
   t.after(() => rm(home, { recursive: true, force: true }));
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GIT_TERMINAL_PROMPT: '0' };
   const local = join(home, 'local-store');
-  await writeFile(local, gitCredentials, { mode: 0o600 });
+  await writeFile(local, 'https://fixture-user:fixture-token@git.example.test\n', { mode: 0o600 });
   await exec('git', ['config', '--global', 'credential.helper', 'store --file=' + local], { env });
   const before = await readFile(join(home, '.gitconfig'));
   const logs = [], requests = [];
@@ -128,7 +128,7 @@ test('missing Git leaves local authentication intact and does not re-fetch MySQL
   assert.deepEqual(requests.at(-1).files, ['.ssh/id_ed25519', '.ssh/known_hosts']);
 });
 
-test('upgrades a partial marker, preserves user SSH keys and configures both Git rewrites once', async t => {
+test('upgrades a partial marker, preserves user SSH keys and rewrites only GitHub once', async t => {
   const home = await mkdtemp(join(tmpdir(), 'cocell-ssh-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config') };
@@ -194,12 +194,12 @@ test('upgrades a partial marker, preserves user SSH keys and configures both Git
   assert.equal((await exec('git', ['config', '--global', '--get-all', 'core.sshCommand'], { env })).stdout, '/usr/bin/ssh\n');
   assert.ok(userKey.equals(await readFile(key)));
   assert.equal(requests.length, 3);
-  for (const domain of domains) {
-    const url = 'https://' + domain + '/group/repo.git';
-    assert.equal((await exec('git', ['ls-remote', '--get-url', url], { env })).stdout, 'git@' + domain + ':group/repo.git\n');
-    assert.equal((await exec('git', ['config', '--global', '--get-all', 'url.git@' + domain + ':.insteadOf'], { env })).stdout,
-      'https://' + domain + '/\n');
-  }
+  const resolveUrl = async url => (await exec('git', ['ls-remote', '--get-url', url], { env })).stdout.trim();
+  const gitlab = 'https://lab.yuebai.site/group/repo.git';
+  assert.equal(await resolveUrl(gitlab), gitlab);
+  assert.equal(await resolveUrl('https://github.com/group/repo.git'), 'git@github.com:group/repo.git');
+  assert.equal((await exec('git', ['config', '--global', '--get-all', 'url.git@github.com:.insteadOf'], { env })).stdout,
+    'https://github.com/\n');
   await rm(key);
   await writeFile(hosts, 'other.example ' + publicKey);
   await writeFile(marker, JSON.stringify(previous));

@@ -161,8 +161,8 @@ def publish(root, registry, release_bytes, pack_tree, *, initial=None):
         return ref
 
 
-def materialize(registry, ref, root, copy_members):
-    """Resolve a trusted receipt into a fresh private directory for the existing mount."""
+def verified_layers(registry, ref):
+    """Verify all content addressed by a trusted Image reference."""
     def blob(key):
         if not isinstance(key, str) or not re.fullmatch(SHA, key):
             raise ValueError("Invalid layer digest")
@@ -179,9 +179,15 @@ def materialize(registry, ref, root, copy_members):
     raw = blob(ref["engineDigest"]).read_bytes()
     engine = json.loads(raw)
     image = json.loads(blob(ref["digest"]).read_bytes())
+    return raw, engine, image, blob(engine["payloadDigest"]), blob(image["payloadDigest"])
+
+
+def materialize(registry, ref, root, copy_members):
+    """Resolve a trusted receipt into a fresh private directory for the existing mount."""
+    raw, engine, image, engine_pathname, image_pathname = verified_layers(registry, ref)
     root.mkdir()
-    for descriptor, is_engine in ((engine, True), (image, False)):
-        with tarfile.open(blob(descriptor["payloadDigest"]), "r|gz") as archive:
+    for payload, is_engine in ((engine_pathname, True), (image_pathname, False)):
+        with tarfile.open(payload, "r|gz") as archive:
             copy_members(archive, root, allowed=lambda name: name != ENGINE_FILE and engine_path(name) == is_engine)
         if is_engine:
             versions = validate_engine(root, engine)

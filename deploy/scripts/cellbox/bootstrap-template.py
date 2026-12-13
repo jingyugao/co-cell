@@ -169,8 +169,9 @@ def write_selector(path: str, template_id: str, revision_id: str) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: bootstrap-template.py IMMUTABLE_SANDBOX_IMAGE")
+    publish_harness = sys.argv[2:] == ["--publish-harness"]
+    if len(sys.argv) != 2 and not publish_harness:
+        raise SystemExit("usage: bootstrap-template.py IMMUTABLE_SANDBOX_IMAGE [--publish-harness]")
     image = sys.argv[1]
     if not re.fullmatch(r"[^\s@]+@sha256:[a-f0-9]{64}", image):
         raise SystemExit("Expected an immutable repository@sha256:digest image")
@@ -210,6 +211,23 @@ def main() -> int:
             raise RuntimeError("Configured profile must support mounted Guest, workload setup, release tools and credential HOME (mountedReleaseTools required, exact image trust alone is unsupported)")
         run_command = f"docker run -w /home/agent/workspace --entrypoint /opt/cellbox/bin/cellbox-container-agent {shlex.quote(image)} mounted-workload"
 
+        if selected_revision:
+            status, revision = request(base, "/v1/template-revisions/" + selected_revision, client)
+            if status != 200 or not isinstance(revision, dict) or not revision.get("templateId"):
+                raise RuntimeError("Configured CELLBOX_REVISION_ID was not found for this client")
+            family_id = revision["templateId"]
+        elif family_id:
+            status, template = request(base, "/v1/templates/" + family_id, client)
+            if status != 200 or not isinstance(template, dict):
+                raise RuntimeError("Configured CELLBOX_TEMPLATE_ID was not found for this client")
+
+        if publish_harness:
+            from deploy_harness import deploy
+            try:
+                deploy()
+            except Exception as error:
+                raise RuntimeError(f"Harness publication failed before template submission: {error}") from error
+
         if create:
             template = submit_once(
                 base, "/v1/templates", client,
@@ -219,15 +237,6 @@ def main() -> int:
             )
             family_id = template["id"]
             print(f"Created template family {family_id}", flush=True)
-        elif selected_revision:
-            status, revision = request(base, "/v1/template-revisions/" + selected_revision, client)
-            if status != 200 or not isinstance(revision, dict) or not revision.get("templateId"):
-                raise RuntimeError("Configured CELLBOX_REVISION_ID was not found for this client")
-            family_id = revision["templateId"]
-        else:
-            status, template = request(base, "/v1/templates/" + family_id, client)
-            if status != 200 or not isinstance(template, dict):
-                raise RuntimeError("Configured CELLBOX_TEMPLATE_ID was not found for this client")
 
         operation = submit_once(
             base, f"/v1/templates/{family_id}/revisions", client,

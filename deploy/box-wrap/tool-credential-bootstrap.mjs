@@ -11,9 +11,8 @@ const exec = promisify(execFile);
 const marker = '.cocell-tool-credentials-v1';
 const sshKey = '.ssh/id_ed25519';
 const knownHosts = '.ssh/known_hosts';
-const gitHosts = ['github.com', 'lab.yuebai.site'];
 const githubEndpoint = '[ssh.github.com]:443';
-const pinnedHosts = [...gitHosts, githubEndpoint];
+const pinnedHosts = ['github.com', 'lab.yuebai.site', githubEndpoint];
 const githubConfig = Buffer.from('Host github.com\n  HostName ssh.github.com\n  Port 443\n');
 const fileMode = name => name === knownHosts ? 0o644 : 0o600;
 const gitHelper = 'store --file "$HOME/.git-credentials"';
@@ -274,8 +273,7 @@ export async function bootstrapToolCredentials({ home, assignedBoxId, signal, lo
         if (!await regularFile(sshConfig, 0o644) && !await installFile(sshConfig, githubConfig, 0o600))
           throw new Error('Unsafe SSH config');
         await ensureGitConfig(home, signal, 'core.sshCommand', '/usr/bin/ssh');
-        for (const host of gitHosts)
-          await ensureGitConfig(home, signal, 'url.git@' + host + ':.insteadOf', 'https://' + host + '/');
+        await ensureGitConfig(home, signal, 'url.git@github.com:.insteadOf', 'https://github.com/');
         state.gitSSHRoute = true;
       } catch {
         state[sshKey] = 'failed';

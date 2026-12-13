@@ -63,7 +63,7 @@ check-cocell-sandbox-inputs:
 	@if test "$${COCELL_CELLBOX_CREATE_TEMPLATE:-0}" = 1 && test -n "$${CELLBOX_TEMPLATE_ID:-}$${CELLBOX_REVISION_ID:-}"; then echo "Use selectors or create a new template family, not both" >&2; exit 2; fi
 
 deploy-cocell-sandbox: check-cocell-sandbox-inputs
-	uv run --no-project python deploy/scripts/cellbox/bootstrap-template.py "$$COCELL_MOUNTED_BASE_IMAGE"
+	uv run --no-project python deploy/scripts/cellbox/bootstrap-template.py "$$COCELL_MOUNTED_BASE_IMAGE" --publish-harness
 
 deploy-cocell-sandbox-legacy: check-cocell-sandbox-inputs
 	@test -n "$${CELLBOX_SOURCE_DIR:-}" || { echo "Set CELLBOX_SOURCE_DIR to the Cellbox source directory" >&2; exit 2; }

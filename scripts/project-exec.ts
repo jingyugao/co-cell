@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
@@ -44,7 +43,7 @@ async function submitLocal(root: string, cwd: string, projectId: string, input: 
   const receipt: ExecReceipt = { projectId, requestId: input.requestId, state: 'running' };
   if (!await store.write(input, receipt, true)) return (await store.read(input))!;
   try {
-    const worker = spawn(process.execPath, [fileURLToPath(new URL('./local-exec.ts', import.meta.url))],
+    const worker = spawn(process.execPath, [process.argv[1], '--internal-local-exec'],
       { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
     await once(worker, 'spawn');
     worker.unref();

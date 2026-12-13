@@ -36,7 +36,7 @@ async function imageRoutes(page, initial = initialImages()) {
 test('CoCell default template follows latest independently of Cellbox stable', async ({ page, ui }) => {
   const { reads, writes } = await imageRoutes(page);
   await page.goto('/#images');
-  await expect(page.getByText('新项目自动使用默认镜像的 latest；新版本构建成功后自动生效，已有 Sandbox 保持原版本。')).toBeVisible();
+  await expect(page.getByText('部署指定版本时，新项目默认使用该版本。否则使用默认镜像的最新成功版本。')).toBeVisible();
 
   await page.getByRole('article').filter({ hasText: 'Managed Runtime' }).getByRole('button', { name: '进入仓库' }).click();
   const managedVersion = page.locator('.image-version').filter({ hasText: '2.0' });
@@ -50,7 +50,7 @@ test('CoCell default template follows latest independently of Cellbox stable', a
 
   await page.getByRole('button', { name: '返回仓库列表' }).click();
   await expect(page.locator('.image-default-summary')).toHaveCount(1);
-  await expect(page.locator('.image-card').filter({ hasText: 'Managed Runtime' }).getByText('CoCell 默认镜像 · 自动使用 latest')).toBeVisible();
+  await expect(page.locator('.image-card').filter({ hasText: 'Managed Runtime' }).getByText('CoCell 默认镜像')).toBeVisible();
   await expect(page.locator('.image-card').filter({ hasText: '系统基础镜像' }).locator('.image-default-summary')).toHaveCount(0);
 
   await page.getByRole('article').filter({ hasText: '系统基础镜像' }).getByRole('button', { name: '查看版本' }).click();
@@ -79,7 +79,7 @@ test('new-project picker names the configured default without sending an explici
   const imageType = form.getByLabel('镜像类型');
   await expect(imageType.locator('option').first()).toHaveText('系统默认镜像 · 系统基础镜像');
   await expect(imageType).toHaveValue('');
-  await expect(form.getByText('新项目默认使用 系统基础镜像 的最新成功版本；新版本构建成功后自动生效，无需重新设置默认版本。已有 Sandbox 保持原版本。')).toBeVisible();
+  await expect(form.getByText('新项目默认使用系统基础镜像。部署指定版本时使用该版本，否则使用最新成功版本。')).toBeVisible();
   await form.getByLabel('项目名称').fill('默认镜像测试');
   await form.getByRole('button', { name: '创建项目', exact: true }).click();
   await expect.poll(() => createBody).toBeDefined();

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -19,12 +19,11 @@ function threadTime(seconds: number | undefined) {
 
 export class ConnectorCodex {
   private readonly client: CodexAppServerClient;
-  private readonly child: ChildProcess;
+  private closed = false;
   private readonly questions = new Map<string, Question>();
 
-  private constructor(client: CodexAppServerClient, child: ChildProcess) {
+  private constructor(client: CodexAppServerClient) {
     this.client = client;
-    this.child = child;
     client.on('request', message => this.onRequest(message));
     client.on('notification', message => {
       if (message.method === 'serverRequest/resolved') {
@@ -38,10 +37,13 @@ export class ConnectorCodex {
         }
       }
     });
-    client.on('closed', () => this.questions.clear());
+    client.once('closed', () => {
+      this.closed = true;
+      this.questions.clear();
+    });
   }
 
-  static async start(command = 'codex') {
+  static async start(command: string, onExit: () => void) {
     const listener = createServer();
     await new Promise<void>((resolve, reject) => { listener.once('error', reject); listener.listen(0, '127.0.0.1', resolve); });
     const address = listener.address();
@@ -52,24 +54,53 @@ export class ConnectorCodex {
     const hash = createHash('sha256').update(token).digest('hex');
     const child = spawn(command, ['app-server', '--listen', `ws://127.0.0.1:${port}`, '--ws-auth', 'capability-token',
       '--ws-token-sha256', hash], { stdio: 'ignore' });
-    let exited = false;
-    child.once('error', () => { exited = true; });
-    child.once('exit', () => { exited = true; });
-    let lastError: unknown;
-    try {
-      for (let attempt = 0; attempt < 40 && !exited; attempt++) {
+    let stopped = false, initialized = false;
+    let current: CodexAppServerClient | undefined;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      onExit();
+      void current?.close().catch(() => {});
+    };
+    child.once('error', () => { if (!child.pid) stop(); });
+    child.once('exit', stop);
+
+    // A broken socket can leave other sessions running on this App Server.
+    // Keep its authenticated endpoint until the process actually exits.
+    async function connect(onClosed: () => void): Promise<ConnectorCodex> {
+      const attempts = initialized ? 1 : 40;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < attempts && !stopped; attempt++) {
         const client = new CodexAppServerClient({ url: `ws://127.0.0.1:${port}`, headers: { Authorization: 'Bearer ' + token }, requestTimeoutMs: 30_000 });
+        current = client;
         try {
           await client.connect();
-          return new ConnectorCodex(client, child);
+          if (stopped) throw new Error('Codex App Server 已退出');
+          initialized = true;
+          const codex = new ConnectorCodex(client);
+          client.once('closed', cause => {
+            onClosed();
+            if (cause) void client.close().catch(() => {});
+          });
+          return codex;
         } catch (cause) {
           lastError = cause;
           await client.close().catch(() => {});
-          await delay(100);
+          if (!stopped && attempt + 1 < attempts) await delay(100);
         }
       }
+      if (!initialized) await close();
       throw lastError ?? new Error('Codex App Server 无法启动');
-    } catch (cause) { child.kill('SIGTERM'); throw cause; }
+    }
+
+    async function close() {
+      if (stopped) return;
+      stopped = true;
+      onExit();
+      await current?.close().catch(() => {});
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    }
+    return { connect, close };
   }
 
   private onRequest(message: { id: string | number; method: string; params?: any }) {
@@ -116,6 +147,8 @@ export class ConnectorCodex {
   }
 
   async create(cwd: string, beforeDispatch?: () => void) {
+    // The socket may have closed while the caller persisted the creation receipt.
+    if (this.closed) throw new Error('Codex App Server 已关闭');
     beforeDispatch?.();
     const result = await this.client.request('thread/start', threadOptions(cwd));
     if (!uuid.test(result?.thread?.id ?? '') || result.thread.cwd !== cwd) throw new Error('Codex 创建会话结果无效');
@@ -187,10 +220,5 @@ export class ConnectorCodex {
     beforeDispatch?.();
     this.client.respond(question.rpcId, { answers: Object.fromEntries(question.questionIds.map((id, i) => [id, { answers: [answers[i]] }])) });
     question.request = { ...question.request, status: 'answered', answers, answer: answers.join('\n\n'), answeredAt: new Date().toISOString() };
-  }
-
-  async close() {
-    await this.client.close().catch(() => {});
-    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill('SIGTERM');
   }
 }

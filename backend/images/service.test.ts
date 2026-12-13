@@ -1,3 +1,6 @@
+import { Hono } from 'hono';
+import { installProjectsRoutes } from '../projects/routes.js';
+import { HttpError } from '../../util/errors.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CellboxClient, CellboxError, type CellboxOperation, type CellboxTemplate, type CellboxTemplateRevision } from '../../packages/sandbox/src/providers/cellbox/client.js';
@@ -65,7 +68,7 @@ function fixture(seed: ImageRecord[] = []) {
     resolveTag: async (_repository: string, tag: string) => `sha256:${(tag === 'v1' ? '1' : '2').repeat(64)}`,
   };
   const catalog = (options: { defaultTemplateId?: string; defaultRevisionId?: string } = {}) => new ImageCatalog(store, client, 'profile-test', registry, undefined, options);
-  return { catalog, documents, templates, revisions, operations, builds, templateUpdates, defaultWrites,
+  return { catalog, client, documents, templates, revisions, operations, builds, templateUpdates, defaultWrites,
     setUnknownNextBuild() { unknownNextBuild = true; },
     completeBuild(id: string) {
       const operation = operations.get(id)!;
@@ -218,4 +221,57 @@ test('configured revision and template selectors resolve the actual default with
   }
   assert.deepEqual(f.defaultWrites, []);
   assert.deepEqual(f.templateUpdates, []);
+});
+
+test('default and explicit project creation preserve a deployment pin and reject revision drift before persistence', async () => {
+  const f = fixture();
+  const owner = f.catalog();
+  const old = await owner.addRepository({ name: 'Old', category: '开发', repository: 'team/old' });
+  await owner.sync(old.id, { tag: 'v1' });
+  f.completeBuild('build-1');
+  await owner.setDefault(old.id, 'revision-1');
+  const current = await owner.addRepository({ name: 'System', category: '系统', repository: 'team/system' });
+  await owner.sync(current.id, { tag: 'v1' });
+  f.completeBuild('build-2');
+  await owner.sync(current.id, { tag: 'v2' });
+  f.completeBuild('build-3');
+
+  const catalog = f.catalog({ defaultTemplateId: '', defaultRevisionId: 'revision-2' });
+  const app = new Hono();
+  let creates = 0;
+  installProjectsRoutes(app, {
+    assertSandboxConfigured() {},
+    async createProject(input: Project) { creates++; return input; },
+  } as never, undefined, catalog);
+  app.onError(error => new Response(error.message, { status: error instanceof HttpError ? error.status : 500 }));
+  const create = (image = {}) => app.request('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'test', ...image }),
+    headers: { 'Content-Type': 'application/json' } });
+  const explicit = { imageId: current.id, imageVersionId: 'revision-2' };
+  for (const input of [{}, explicit]) {
+    const response = await create(input);
+    assert.equal(response.status, 201);
+    const { imageSelection } = await response.json() as Project;
+    assert.equal(imageSelection?.revisionId, 'revision-2');
+    assert.equal(imageSelection?.versionId, 'revision-2');
+    assert.equal(imageSelection?.templateId, current.templateId);
+    assert.equal(imageSelection?.selectionPolicy, undefined);
+  }
+  assert.deepEqual((await catalog.list()).flatMap(image => image.versions.filter(v => v.isDefault).map(v => v.id)), ['revision-2']);
+  assert.equal((await catalog.acquireLatestSelection(current.id)).selection.revisionId, 'revision-3');
+
+  const getRevision = f.client.getTemplateRevision;
+  f.client.getTemplateRevision = async () => f.revisions.get('revision-3')!;
+  const drift = await create(explicit);
+  assert.equal(drift.status, 502);
+  assert.match(await drift.text(), /revision-2.*revision-3/);
+  assert.equal((await create()).status, 503);
+  f.client.getTemplateRevision = getRevision;
+  f.revisions.delete('revision-2');
+  const missing = await create();
+  assert.equal(missing.status, 503);
+  assert.match(await missing.text(), /revision-2/);
+  assert.equal(creates, 2);
+  assert.equal((await catalog.acquireSelection(current.id, 'revision-3')).selection?.revisionId, 'revision-3');
+  await assert.rejects(catalog.setDefault(old.id, 'revision-1'), { status: 409 });
+  assert.equal(f.defaultWrites.length, 1);
 });

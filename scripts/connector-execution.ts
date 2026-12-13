@@ -82,6 +82,8 @@ export class ConnectorExecution {
   }
 
   private codex?: Promise<ConnectorCodex>;
+  private codexServer?: ReturnType<typeof ConnectorCodex.start>;
+  private closing = false;
   private readonly claudeHosts = new Map<string, Promise<LocalClaude>>();
   private readonly writing = new Set<string>();
   private readonly directory: string;
@@ -99,9 +101,21 @@ export class ConnectorExecution {
   }
 
   private codexClient() {
-    if (!this.codexCommand) throw unavailable();
-    if (!this.codex) this.codex = ConnectorCodex.start(this.codexCommand).catch(error => { this.codex = undefined; throw error; });
-    return this.codex;
+    if (!this.codexCommand || this.closing) throw unavailable();
+    if (this.codex) return this.codex;
+    if (!this.codexServer) {
+      const clear = () => {
+        if (this.codexServer === server) this.codexServer = undefined;
+      };
+      const server = ConnectorCodex.start(this.codexCommand, clear).catch(error => { clear(); throw error; });
+      this.codexServer = server;
+    }
+    const invalidate = () => {
+      if (this.codex === started) this.codex = undefined;
+    };
+    const started = this.codexServer.then(server => server.connect(invalidate)).catch(error => { invalidate(); throw error; });
+    this.codex = started;
+    return started;
   }
 
   private claudeHost(workspace: Workspace) {
@@ -312,6 +326,7 @@ export class ConnectorExecution {
   }
 
   async close() {
-    await Promise.allSettled([this.codex?.then(codex => codex.close()), ...[...this.claudeHosts.values()].map(host => host.then(value => value.close()))]);
+    this.closing = true;
+    await Promise.allSettled([this.codexServer?.then(server => server.close()), ...[...this.claudeHosts.values()].map(host => host.then(value => value.close()))]);
   }
 }

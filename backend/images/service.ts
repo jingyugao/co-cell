@@ -50,13 +50,21 @@ export class ImageCatalog {
     await this.store.saveImage(image);
     this.records.set(image.id, image);
   }
+  private async configuredRevision(id: string) {
+    try {
+      return await this.client.getTemplateRevision(id);
+    } catch (error) {
+      if (error instanceof CellboxError && error.code === 'NOT_FOUND') return undefined;
+      throw error;
+    }
+  }
   private async defaultSelection(): Promise<DefaultImageSelection | undefined> {
+    if (this.options.defaultRevisionId) {
+      const revision = await this.configuredRevision(this.options.defaultRevisionId);
+      return revision?.id === this.options.defaultRevisionId ? { templateId: revision.templateId, revisionId: revision.id } : undefined;
+    }
     const saved = await this.store.loadDefaultImage();
     if (saved?.templateId && saved.revisionId) return saved;
-    if (this.options.defaultRevisionId) {
-      const revision = await this.client.getTemplateRevision(this.options.defaultRevisionId);
-      return { templateId: revision.templateId, revisionId: revision.id };
-    }
     if (this.options.defaultTemplateId) {
       const template = await this.client.getTemplate(this.options.defaultTemplateId);
       if (template.stableRevisionId) return { templateId: template.id, revisionId: template.stableRevisionId };
@@ -118,7 +126,6 @@ export class ImageCatalog {
   }
   private async remoteCatalog(): Promise<ManagedImage[]> {
     const templates = await this.client.listTemplates();
-    const selected = await this.defaultSelection();
     const templateItems: ManagedImage[] = await Promise.all(templates.map(async template => {
       const owner = [...this.records.values()].find(record => record.templateId === template.id && !record.deletedAt);
       const revisions = await this.client.listTemplateRevisions(template.id);
@@ -131,7 +138,6 @@ export class ImageCatalog {
           deprecatedAt: revision.status === 'retired' ? local?.deprecatedAt ?? revision.updatedAt : undefined,
           projectReady: isMountedImageRevision(revision, this.profileId),
           buildCommand: revision.buildCommand, runCommand: revision.runCommand,
-          isDefault: selected?.templateId === template.id && selected.revisionId === revision.id,
         };
       });
       for (const local of localVersions) if (!local.revisionId && local.status !== 'failed') versions.unshift(local);
@@ -254,6 +260,8 @@ export class ImageCatalog {
     if (version.deprecatedAt) throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
     if (version.projectReady === false) throw new HttpError(409, '此 Cellbox revision 尚未配置 CoCell 启动器，不能用于 CoCell 项目');
     const remote = await this.client.getTemplateRevision(version.revisionId);
+    if (remote.id !== version.revisionId || remote.templateId !== version.templateId)
+      throw new HttpError(502, `Cellbox 版本不匹配，期望 ${version.templateId}/${version.revisionId}，实际 ${remote.templateId}/${remote.id}`);
     if (remote.status !== 'active') throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
     if (!isMountedImageRevision(remote, this.profileId)) throw new HttpError(409, '请选择使用挂载式 Guest 的基础镜像版本');
     return { imageId: image.id, imageName: image.name, category: image.category, versionId: version.id,
@@ -266,6 +274,7 @@ export class ImageCatalog {
   /** Resolve latest at use time; the saved default identifies a template, not a version pin. */
   async acquireLatestSelection(imageId?: string, projectTemplateId?: string) {
     const requested = Boolean(imageId || projectTemplateId);
+    if (!requested && this.options.defaultRevisionId) return this.acquireDefaultSelection();
     const selected = requested ? undefined : await this.defaultSelection();
     const templateId = projectTemplateId ?? selected?.templateId ?? this.options.defaultTemplateId;
     // A saved project identifies its template even if the catalog's local image ID changes.
@@ -279,6 +288,21 @@ export class ImageCatalog {
     return { selection: { ...await this.resolveVersion(image, latest), selectionPolicy: 'latest' as const }, release: async () => {} };
   }
   async acquireDefaultSelection() {
+    const revisionId = this.options.defaultRevisionId;
+    if (revisionId) {
+      // Validate the pin before saving a project, without enumerating unrelated templates.
+      const revision = await this.configuredRevision(revisionId);
+      if (!revision) throw new HttpError(503, `系统默认 CELLBOX_REVISION_ID=${revisionId} 不存在`);
+      if (revision.id !== revisionId || !revision.templateId || revision.status !== 'active' || !isMountedImageRevision(revision, this.profileId))
+        throw new HttpError(503, `系统默认 CELLBOX_REVISION_ID=${revisionId} 不可用，请检查版本状态和挂载式 Guest 配置`);
+      const owner = (await this.store.listImages()).find(record => record.templateId === revision.templateId && !record.deletedAt);
+      const selection: ProjectImageSelection = {
+        imageId: owner?.id ?? `cellbox:${revision.templateId}`, imageName: owner?.name ?? revision.templateName,
+        category: owner?.category ?? 'Cellbox', templateId: revision.templateId, revisionId,
+        versionId: revisionId, version: revision.version, image: revision.image,
+      };
+      return { selection, release: async () => {} };
+    }
     const selected = await this.defaultSelection();
     if (!selected) throw new HttpError(503, '未配置系统默认 Cellbox template/revision');
     const images = await this.list();
@@ -311,6 +335,7 @@ export class ImageCatalog {
     return { selection: await this.resolveVersion(image, version), release: async () => {} };
   }
   async setDefault(imageId: string, versionId: string): Promise<ManagedImage> {
+    if (this.options.defaultRevisionId) throw new HttpError(409, '部署配置 CELLBOX_REVISION_ID 已固定系统默认版本');
     const images = await this.list();
     const image = images.find(value => value.id === imageId);
     const version = image?.versions.find(value => value.id === versionId);

@@ -30,7 +30,7 @@ export default function ImagePicker({ disabled, onChange }: {
     {category && <label>镜像<select aria-label="镜像" required value={imageId} onChange={event => selectTemplate(event.target.value)}><option value="">请选择模板</option>{usable.filter(image => image.category === category).map(image => <option key={image.id} value={image.id}>{image.name}</option>)}</select></label>}
     <p className="project-form-hint">{category
       ? '新建 Sandbox 自动使用所选镜像的最新成功版本，跳过构建中、失败和已退休版本。已有 Sandbox 保持原版本。'
-      : `新项目默认使用${globalDefault ? ` ${globalDefault.name} 的` : '默认镜像的'}最新成功版本；新版本构建成功后自动生效，无需重新设置默认版本。已有 Sandbox 保持原版本。`}</p>
+      : `新项目默认使用${globalDefault ? globalDefault.name : '系统默认镜像'}。部署指定版本时使用该版本，否则使用最新成功版本。`}</p>
     {error && <p className="project-error" role="alert">{error}，仍可使用系统默认镜像。</p>}
   </fieldset>;
 }

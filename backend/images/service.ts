@@ -350,8 +350,11 @@ export class ImageCatalog {
     const version = image?.versions.find(value => value.id === versionId);
     if (!image || !version) throw new HttpError(404, '镜像或版本不存在');
     if (!version.revisionId) throw new HttpError(409, '旧 importedImage 无法通过新接口退休，请先迁移');
-    if (version.isDefault && deprecated) throw new HttpError(409, '请先切换 CoCell 默认 revision，再退休此版本');
+    if (deprecated && (version.isDefault || version.revisionId === this.options.defaultRevisionId))
+      throw new HttpError(409, '请先切换 CoCell 默认 revision，再退休此版本');
     const remote = await this.client.getTemplateRevision(version.revisionId);
+    if (remote.id !== version.revisionId || remote.templateId !== version.templateId)
+      throw new HttpError(502, `Cellbox 版本不匹配，期望 ${version.templateId}/${version.revisionId}，实际 ${remote.templateId}/${remote.id}`);
     const updated = await this.client.updateTemplateRevision(remote.id, {
       status: deprecated ? 'retired' : 'active', expectedGeneration: remote.generation,
     });

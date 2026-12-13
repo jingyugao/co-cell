@@ -275,3 +275,51 @@ test('default and explicit project creation preserve a deployment pin and reject
   await assert.rejects(catalog.setDefault(old.id, 'revision-1'), { status: 409 });
   assert.equal(f.defaultWrites.length, 1);
 });
+
+async function pinnedCatalog() {
+  const f = fixture();
+  const catalog = f.catalog({ defaultRevisionId: 'revision-1' });
+  const { id } = await catalog.addRepository({ name: 'System', category: '系统', repository: 'team/system' });
+  for (const index of [1, 2]) {
+    await catalog.sync(id, { tag: `v${index}` });
+    f.completeBuild(`build-${index}`);
+  }
+  await catalog.list();
+  const writes: string[] = [];
+  const update = f.client.updateTemplateRevision;
+  f.client.updateTemplateRevision = (revisionId, input) => {
+    writes.push(revisionId);
+    return update(revisionId, input);
+  };
+  return { catalog, id, client: f.client, writes };
+}
+
+test('a transient default lookup miss cannot allow retirement of the configured revision', async () => {
+  const { catalog, id, client, writes } = await pinnedCatalog();
+  const get = client.getTemplateRevision;
+  let missed = false;
+  client.getTemplateRevision = async revisionId => {
+    if (revisionId === 'revision-1' && !missed) {
+      missed = true;
+      throw new CellboxError('NOT_FOUND', 'temporary lookup miss');
+    }
+    return get(revisionId);
+  };
+  await assert.rejects(catalog.setDeprecated(id, 'revision-1', true), { status: 409 });
+  assert.equal(missed, true);
+  assert.deepEqual(writes, []);
+  await catalog.setDeprecated(id, 'revision-2', true);
+  assert.deepEqual(writes, ['revision-2']);
+  assert.equal((await get('revision-2')).status, 'retired');
+});
+
+test('retirement rejects a mismatched revision or template before updating Cellbox', async () => {
+  const { catalog, id, client, writes } = await pinnedCatalog();
+  const get = client.getTemplateRevision;
+  const otherTemplate = { ...await get('revision-2'), templateId: 'other' };
+  for (const mismatch of [await get('revision-1'), otherTemplate]) {
+    client.getTemplateRevision = async revisionId => revisionId === 'revision-2' ? mismatch : get(revisionId);
+    await assert.rejects(catalog.setDeprecated(id, 'revision-2', true), { status: 502 });
+    assert.deepEqual(writes, []);
+  }
+});

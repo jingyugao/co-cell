@@ -385,7 +385,9 @@ async function runProjectCommand(args: string[]) {
 }
 
 try {
-  if (process.argv[2] === '--proj') {
+  if (process.argv[2] === '--internal-local-exec') {
+    await import('./local-exec.ts');
+  } else if (process.argv[2] === '--proj') {
     await runExec(process.argv.slice(3), async server => {
       if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
       const origin = serverOrigin(server ?? process.env.COCELL_SERVER_URL ?? (await readIdentity())?.server);
@@ -418,10 +420,17 @@ try {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
       options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + takeoverHelp + '\n' + execHelp);
+    if (values.help) console.log('cocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + takeoverHelp + '\n' + execHelp);
+    else if (command === 'connect' && !path && !values.name) {
+      if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
+      const server = serverOrigin(origin);
+      const projects = await operatorRequest(server, '/api/projects');
+      if (!Array.isArray(projects)) throw new Error('CoCell 项目列表响应无效');
+      console.log(`已连接 ${server}，可访问 ${projects.length} 个项目`);
+    }
     else if (command === 'register' && path && !extra.length) await register(path, values.name, origin);
     else if (command === 'up' && !path && !values.name) await up(origin);
-    else throw new Error('用法：cocell register <path> [--name NAME] [--server URL] 或 cocell up');
+    else throw new Error('请运行 cocell --help 查看用法');
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : 'Connector 请求失败');

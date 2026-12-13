@@ -453,7 +453,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     worker.ready = (async () => {
     try {
       await worker.rpc('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } }, clientInfo: { name: 'cocell', version: '1' } });
-      const mcpServers = [{ name: 'cocell-user-input', command: process.execPath, args: [join(here, 'questions.mjs')], env: [
+      const mcpServers = [{ name: 'cocell-user-input', command: process.execPath, args: import.meta.cocellBundle ? [process.argv[1], '--internal-questions'] : [join(here, 'questions.mjs')], env: [
         { name: 'COCELL_QUESTION_URL', value: `http://127.0.0.1:${server.address().port}/internal/questions/${state.id}` },
         { name: 'COCELL_QUESTION_TOKEN', value: worker.token },
       ] }];
@@ -1160,7 +1160,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   } };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (!import.meta.cocellBundle && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const directory = process.env.COCELL_ACP_STATE_DIR || '/home/agent/workspace/.cocell/claude-acp';
   const runtime = await startClaudeAcpHost({ directory, command: process.env.COCELL_CLAUDE_ACP_COMMAND || 'claude-agent-acp' });
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void runtime.close().then(() => process.exit(0)); });

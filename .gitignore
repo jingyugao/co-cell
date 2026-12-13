@@ -2,6 +2,7 @@ node_modules/
 .deployment-chart/
 cellbox-source/
 dist/
+/co-cell-skill.tar.gz
 .env
 .env.*
 !.env.example

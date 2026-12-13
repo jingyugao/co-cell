@@ -215,8 +215,11 @@ async function createCellbox() {
   const modelProvider = new DirectModelProvider(models, false, (session, boxId) => agentModels.selection(session, session.settings, 'resume', boxId));
   const autoCheckpointAfterMs = Number(process.env.SANDBOX_AUTO_CHECKPOINT_AFTER_MS ?? 60 * 60 * 1000);
   if (!Number.isFinite(autoCheckpointAfterMs) || autoCheckpointAfterMs <= 0) throw new Error('SANDBOX_AUTO_CHECKPOINT_AFTER_MS must be positive');
+  // Image changes and defect turn admission also coordinate in single-instance mode.
+  const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
   const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.env.CELLBOX_PROFILE!, undefined,
-    () => webState.listProjects(), {defaultTemplateId:process.env.CELLBOX_TEMPLATE_ID,defaultRevisionId:process.env.CELLBOX_REVISION_ID});
+    () => webState.listProjects(), { defaultTemplateId: process.env.CELLBOX_TEMPLATE_ID,
+      defaultRevisionId: process.env.CELLBOX_REVISION_ID, coordinator: taskCoordinator });
   const projectSandboxes = new ProjectSandboxes(cellboxProvider, sandboxImage, sandboxImageIdentity.templateId, cellboxRuntime.lifecycle,
     async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
     async target => (await imageCatalog.acquireLatestSelection(
@@ -271,9 +274,6 @@ async function createCellbox() {
         directory: resolve(sharedDataRoot, 'runtime/conversation-exports'), logger: runtimeLog });
       const memory = new MemoryService({ repository: webState.memoryRepository, state: webState, materials,
         client: cellboxProvider.client, directory: resolve(sharedDataRoot, 'runtime/memory'), coordinator, logger: runtimeLog });
-      // Defect turn admission is shared even when the rest of the installation
-      // uses single-instance mode. CAS also fences a worker that loses its lease.
-      const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
       const projectDefects = new ProjectDefects(id => webState.getProject(id), manager, webState.defectRepairs, taskCoordinator,
         (url, options) => readMeegleDefects(url, systemTools, process.env.MEEGLE_DEFECT_RELATION_ID || undefined,
           process.env.MEEGLE_DEFECT_WORK_ITEM_TYPE || undefined, options));

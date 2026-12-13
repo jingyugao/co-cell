@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CellboxClient, CellboxError } from '../../packages/sandbox/src/providers/cellbox/client.js';
 import type { ManagedImage, AddImageRepositoryInput, RegistryAuth, SyncImageVersionInput, ProjectImageSelection, ImageVersionUsage, DefaultImageSelection } from '../../protocol/image-types.js';
 import type { Project } from '../../protocol/types.js';
+import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
 import type { HarnessImport } from '../../protocol/harness-types.js';
 import type { ImageCatalogStore, ImageRecord, ImageVersionRecord } from './store.js';
 import { isMountedImageRevision, prepareImageRequest } from './build-command.js';
@@ -28,7 +29,7 @@ export class ImageCatalog {
   private records = new Map<string, ImageRecord>();
   constructor(private store: ImageCatalogStore, private client: CellboxClient, private profileId: string,
     private registry: ImageRegistry = new DockerRegistryClient(), private projects: () => Project[] | Promise<Project[]> = () => [],
-    private options: { defaultTemplateId?: string; defaultRevisionId?: string } = {}) {}
+    private options: { defaultTemplateId?: string; defaultRevisionId?: string; coordinator: Pick<SharedCoordinator, 'tryAcquire'> }) {}
 
   async init() { await this.loadRecords(); }
   listHarnessReleases() { return this.client.listHarnessReleases(this.profileId); }
@@ -334,17 +335,34 @@ export class ImageCatalog {
     if (!version) throw new HttpError(409, '项目选择的 Cellbox revision 不可用');
     return { selection: await this.resolveVersion(image, version), release: async () => {} };
   }
+  // The default lives in MySQL while retirement lives in Cellbox. Serialize both
+  // checks and writes without holding a database transaction across the RPC.
+  private async changeRevision(imageId: string, action: (lease: SharedLease) => Promise<void>) {
+    const lease = await this.options.coordinator.tryAcquire('images:default-revision');
+    if (!lease) throw new HttpError(409, '镜像版本正在变更，请刷新后重试');
+    try {
+      await action(lease);
+      lease.assertHeld();
+    } finally { await lease.release(); }
+    return (await this.list()).find(value => value.id === imageId)!;
+  }
   async setDefault(imageId: string, versionId: string): Promise<ManagedImage> {
     if (this.options.defaultRevisionId) throw new HttpError(409, '部署配置 CELLBOX_REVISION_ID 已固定系统默认版本');
+    return this.changeRevision(imageId, lease => this.selectDefault(imageId, versionId, lease));
+  }
+  private async selectDefault(imageId: string, versionId: string, lease: SharedLease) {
     const images = await this.list();
     const image = images.find(value => value.id === imageId);
     const version = image?.versions.find(value => value.id === versionId);
     if (!image || !version) throw new HttpError(404, '镜像或版本不存在');
     const selection = await this.resolveVersion(image, version);
+    lease.assertHeld();
     await this.store.saveDefaultImage({ templateId: selection.templateId!, revisionId: selection.revisionId! });
-    return (await this.list()).find(value => value.id === imageId)!;
   }
   async setDeprecated(imageId: string, versionId: string, deprecated: boolean): Promise<ManagedImage> {
+    return this.changeRevision(imageId, lease => this.updateDeprecated(imageId, versionId, deprecated, lease));
+  }
+  private async updateDeprecated(imageId: string, versionId: string, deprecated: boolean, lease: SharedLease) {
     const images = await this.list();
     const image = images.find(value => value.id === imageId);
     const version = image?.versions.find(value => value.id === versionId);
@@ -355,9 +373,11 @@ export class ImageCatalog {
     const remote = await this.client.getTemplateRevision(version.revisionId);
     if (remote.id !== version.revisionId || remote.templateId !== version.templateId)
       throw new HttpError(502, `Cellbox 版本不匹配，期望 ${version.templateId}/${version.revisionId}，实际 ${remote.templateId}/${remote.id}`);
+    lease.assertHeld();
     const updated = await this.client.updateTemplateRevision(remote.id, {
       status: deprecated ? 'retired' : 'active', expectedGeneration: remote.generation,
     });
+    lease.assertHeld();
     const record = this.records.get(image.id);
     if (record) {
       const local = record.versions.find(value => value.revisionId === version.revisionId);
@@ -367,7 +387,6 @@ export class ImageCatalog {
         await this.save(record);
       }
     }
-    return (await this.list()).find(value => value.id === imageId)!;
   }
   async removeRepository(imageId: string): Promise<void> {
     await this.loadRecords();

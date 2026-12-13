@@ -56,8 +56,11 @@ export function mergeOrder(existing: string[], incoming: string[], older: boolea
   return older ? result.concat(pending, rest) : result.concat(rest, pending);
 }
 
-export function mergeSession(current: Session | null, incoming: Session, hostHistory = false, older = false): Session {
-  if (!current || current.id !== incoming.id || (incoming.settings.executionMode !== 'sandbox' && !hostHistory && incoming.hasMore === undefined)) return preserveClientFailures(incoming, current);
+export function mergeSession(current: Session | null, incoming: Session, hostHistory = false, older = false,
+  source: 'live' | 'catchup' | 'manual' = older ? 'manual' : 'live'): Session {
+  const claude = incoming.agentKind === 'claude-code';
+  if (!current || current.id !== incoming.id
+    || (!claude && incoming.settings.executionMode !== 'sandbox' && !hostHistory && incoming.hasMore === undefined)) return preserveClientFailures(incoming, current);
   if (current.threadId && current.threadId !== incoming.threadId) return incoming;
   const key = (turn: Turn) => turn.nativeTurnId ?? turn.id;
   const turns = new Map(current.turns.map(turn => [key(turn), turn]));
@@ -70,24 +73,14 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
     const old = aliases.get(turn.id);
     if (old && old !== slot) absorbed.add(old);
     received.push(slot);
-    const previous = turns.get(slot);
-    const previousInputs = previous?.additionalUserInputs;
-    const incomingInputs = turn.additionalUserInputs;
-    const additionalUserInputs = !previousInputs ? incomingInputs : !incomingInputs ? previousInputs
-      : previousInputs.every((value, index) => incomingInputs[index] === value) ? incomingInputs
-        : incomingInputs.every((value, index) => previousInputs[index] === value) ? previousInputs : incomingInputs;
-    const items = turn.items.length ? turn.items : previous?.items ?? turn.items;
-    const merged = previous ? { ...previous, ...turn,
-      ...(previous.turnOrigin === 'terminal' && turn.nativeTurnId && { turnOrigin: turn.turnOrigin }),
-      prompt: turn.prompt || previous.prompt,
-      ...(incoming.agentKind === 'claude-code' ? mergeClaudeSteers(previous, turn, items) : {
-        additionalUserInputs,
-        additionalUserInputPositions: additionalUserInputs === incomingInputs
-          ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
-      }), items } : turn;
-    turns.set(slot, merged);
-    aliases.set(merged.id, slot);
-    aliases.set(key(merged), slot);
+    const previous = turns.get(claude && old ? old : slot);
+    const merged = claude || source === 'manual'
+      ? reconcileHistoryTurn(turn, previous, claude, source === 'live')
+      : turn;
+    const next = !claude && previous ? mergeSdkTurn(previous, merged) : merged;
+    turns.set(slot, next);
+    aliases.set(next.id, slot);
+    aliases.set(key(next), slot);
   }
   const ordered = mergeOrder(order.filter(id => !absorbed.has(id)), received.filter(id => !absorbed.has(id)), older).map(id => turns.get(id)!);
   const steers = new Set(incoming.agentKind === 'claude-code'
@@ -99,10 +92,29 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
     historyRevision: incoming.historyRevision ?? current.historyRevision,
     historyNextCursor: current.historyNextCursor !== undefined && (current.historyNextCursor !== null || current.turns.length > 0)
       ? current.historyNextCursor : incoming.historyNextCursor };
+  if (claude && incoming.status === 'running' && incoming.turns.some(turn => turn.status === 'running')
+    && !merged.turns.some(turn => turn.status === 'running') && isTerminal(current.status))
+    merged.status = current.status;
   const answers: NativeUserInputAnswers = new Map();
   collectNativeUserInputAnswers(merged.turns, answers);
   merged.turns = merged.turns.map(turn => withNativeUserInput(turn, answers));
   return preserveClientFailures(merged, current);
+}
+
+function mergeSdkTurn(previous: Turn, turn: Turn): Turn {
+  const previousInputs = previous.additionalUserInputs;
+  const incomingInputs = turn.additionalUserInputs;
+  const additionalUserInputs = !previousInputs ? incomingInputs : !incomingInputs ? previousInputs
+    : previousInputs.every((value, index) => incomingInputs[index] === value) ? incomingInputs
+      : incomingInputs.every((value, index) => previousInputs[index] === value) ? previousInputs : incomingInputs;
+  const items = turn.items.length ? turn.items : previous.items;
+  return { ...previous, ...turn,
+    ...(previous.turnOrigin === 'terminal' && turn.nativeTurnId && { turnOrigin: turn.turnOrigin }),
+    prompt: turn.prompt || previous.prompt,
+    additionalUserInputs,
+    additionalUserInputPositions: additionalUserInputs === incomingInputs
+      ? turn.additionalUserInputPositions ?? previous.additionalUserInputPositions : previous.additionalUserInputPositions,
+    items };
 }
 
 function sameTurn(a: Turn, b: Turn): boolean {
@@ -151,15 +163,21 @@ function mergeClaudeSteers(current: Turn, incoming: Turn, items: ThreadItem[]): 
 function extendClaudeHistoryItem(current: ThreadItem, item: ThreadItem): ThreadItem {
   if ((current.type === 'agent_message' || current.type === 'reasoning') && item.type === current.type
     && item.text.length > current.text.length && item.text.startsWith(current.text)) return { ...current, text: item.text };
-  if (current.type === 'command_execution' && item.type === 'command_execution' && current.command === item.command
-    && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
-    && (!item.aggregated_output || item.aggregated_output.startsWith(current.aggregated_output))) {
-    return { ...current, status: item.status, aggregated_output: item.aggregated_output || current.aggregated_output };
+  if (current.type === 'command_execution' && item.type === 'command_execution') {
+    // The tool can finish before the prompt. Accept the final result over a
+    // preview, then allow only compatible extensions of that same result.
+    const finished = current.status !== 'in_progress';
+    if (finished && item.status !== current.status) return current;
+    if (current.command && item.command && item.command !== current.command) return finished ? current : item;
+    const output = item.aggregated_output;
+    return { ...current, ...item, command: item.command || current.command,
+      aggregated_output: output.startsWith(current.aggregated_output) || (!finished && item.status !== 'in_progress' && output)
+        ? output : current.aggregated_output };
   }
-  if (current.type === 'mcp_tool_call' && item.type === 'mcp_tool_call' && current.server === item.server && current.tool === item.tool
-    && item.status !== 'in_progress' && (current.status === 'in_progress' || current.status === item.status)
-    && (!current.result || !item.result || JSON.stringify(current.result) === JSON.stringify(item.result)))
-    return { ...current, status: item.status, result: current.result ?? item.result };
+  if (current.type === 'mcp_tool_call' && item.type === 'mcp_tool_call' && current.server === item.server && current.tool === item.tool) {
+    if (current.status === 'in_progress') return { ...item, result: item.result ?? current.result };
+    if (current.status === item.status && !current.result && item.result) return { ...current, result: item.result };
+  }
   return current;
 }
 
@@ -167,8 +185,8 @@ function extendClaudeHistoryItems(current: Turn, turn: Turn): ThreadItem[] {
   const nativeId = turn.nativeTurnId ?? turn.id;
   // Claude projects the user record as completed before all assistant records
   // arrive. IDs synthesized from record indexes cannot prove continuity.
-  const terminalWebPage = turn.nativeTurnId && turn.id === current.id && isTerminal(turn.status) && turn.status === current.status;
-  if ((turn.status !== 'completed' && !terminalWebPage) || nativeId !== (current.nativeTurnId ?? current.id)
+  const terminalWebPage = turn.id === current.id && isTerminal(turn.status) && turn.status === current.status;
+  if ((isTerminal(current.status) && turn.status !== 'completed' && !terminalWebPage) || nativeId !== (current.nativeTurnId ?? current.id)
     || nativeId.startsWith('native-record-')) return current.items;
 
   const items: ThreadItem[] = [];
@@ -240,36 +258,24 @@ function reconcileHistoryTurn(turn: Turn, current: Turn | undefined, claude: boo
     } : incomingNotice ?? currentNotice;
     const steers = nativeCopy ? mergeClaudeSteers(current, current, items) : mergeClaudeSteers(current, turn, items);
     return { ...current, items, ...steers, userInputRequests, taskNotification,
+      ...(live && !nativeCopy && turn.id === current.id && turn.prompt && { prompt: turn.prompt }),
       ...(!nativeCopy && turn.status === current.status && turn.completedAt && (!current.completedAt ||
         Date.parse(turn.completedAt) > Date.parse(current.completedAt)) && { completedAt: turn.completedAt }) };
   }
-  if (!isTerminal(turn.status)) return live ? turn : current;
-
-  const requests = new Map(current.userInputRequests?.filter(request => !request.blocking || request.status !== 'pending')
-    .map(request => [request.id, claude ? remapClaudeQuestion(request, current.items, turn.items) : request]));
+  const terminal = isTerminal(turn.status);
+  if (!live && !terminal) return current;
+  const items = claude ? extendClaudeHistoryItems(current, turn) : turn.items;
+  const requests = new Map(current.userInputRequests?.filter(request => !terminal || !request.blocking || request.status !== 'pending')
+    .map(request => [request.id, claude ? remapClaudeQuestion(request, current.items, items) : request]));
   for (const request of turn.userInputRequests ?? []) {
-    if (request.status === 'pending') continue;
+    if (terminal && request.status === 'pending') continue;
     const previous = requests.get(request.id);
-    if (!previous || previous.status === 'pending' || (previous.status === 'queued' && request.status === 'answered'))
-      requests.set(request.id, request);
+    if (!previous || previous.status === 'pending' || (previous.status === 'queued' && (request.status === 'answered' || (!terminal && request.status === 'queued'))))
+      requests.set(request.id, claude ? remapClaudeQuestion(request, turn.items, items) : request);
   }
+  if (claude) turn = { ...current, ...turn, items, prompt: turn.prompt || current.prompt, ...mergeClaudeSteers(current, turn, items) };
   return { ...turn, id: current.id, nativeTurnId: current.nativeTurnId ?? turn.nativeTurnId,
     userInputRequests: requests.size ? [...requests.values()] : undefined };
-}
-
-function reconcileHistoryPageTurns(current: Session, turns: Turn[], live = false): Turn[] {
-  const turnIndexes = new Map<string, number>();
-  current.turns.forEach((turn, index) => {
-    if (!turnIndexes.has(turn.id)) turnIndexes.set(turn.id, index);
-    if (turn.nativeTurnId && !turnIndexes.has(turn.nativeTurnId)) turnIndexes.set(turn.nativeTurnId, index);
-  });
-  const claude = current.agentKind === 'claude-code';
-  return turns.map(turn => {
-    const idMatch = turnIndexes.get(turn.id);
-    const nativeMatch = turn.nativeTurnId ? turnIndexes.get(turn.nativeTurnId) : undefined;
-    const index = idMatch ?? nativeMatch;
-    return reconcileHistoryTurn(turn, index === undefined ? undefined : current.turns[index], claude, live);
-  });
 }
 
 function historyBoundary(turns: Turn[], cursor: Session['historyNextCursor']): number {
@@ -305,9 +311,7 @@ function withinLoadedHistory(anchor: Session, incoming: Session, displayed: Sess
 }
 
 function mergeHostHistory(current: Session | null, incoming: Session, live = false, older = false): Session {
-  return mergeSession(current, current?.id === incoming.id && current.threadId === incoming.threadId
-    && incoming.agentKind === 'claude-code'
-    ? { ...incoming, turns: reconcileHistoryPageTurns(current, incoming.turns, live) } : incoming, true, older);
+  return mergeSession(current, incoming, true, older, live ? 'live' : 'catchup');
 }
 
 export async function reconcileHostHistory(current: Session, incoming: Session, fetchPage: (cursor: string) => Promise<SessionTurnPage>,
@@ -476,7 +480,7 @@ export class HostHistoryCoordinator {
       else if (!atBottom && bottom >= 0)
         turns = keepHistoryRange(turns, bottom, current.turns.filter(turn => turn.status === 'running'));
       beforeMerge?.();
-      const merged = mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, turns) }, true, true);
+      const merged = mergeSession(current, { ...current, turns }, true, true);
       const newest = anchor?.turns.at(-1);
       const closesGap = !atBottom && atVisibleCursor && newest && turns.some(turn => coversHistoryTurn(turn, newest));
       if (anchor && atBottom)
@@ -631,7 +635,7 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
       beforeMerge?.();
       setSession(current => {
         if (current?.id !== id) return current;
-        return { ...mergeSession(current, { ...current, turns: reconcileHistoryPageTurns(current, page.turns) }, true, true), hasMore: !!page.nextCursor, historyNextCursor: page.nextCursor };
+        return { ...mergeSession(current, { ...current, turns: page.turns }, true, true), hasMore: !!page.nextCursor, historyNextCursor: page.nextCursor };
       });
       return true;
     } catch (error) { if (selectedRef.current === id) onErrorRef.current(errorMessage(error)); return false; }

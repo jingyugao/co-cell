@@ -300,8 +300,9 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       } else if (message.method === 'session/update' && message.params?.sessionId === worker.sessionId) {
         const update = message.params.update;
         if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
+          const prompt = worker.promptTurn;
           void locked(state.id, () => {
-            if (!worker.retiring && applyUpdate(state, update)) scheduleFlush(state, worker);
+            if (!worker.retiring && applyUpdate(state, prompt, update)) scheduleFlush(state, worker);
           }).catch(() => { terminateWorker(worker); });
         }
       } else if (message.method === '$/cancel_request') {
@@ -319,9 +320,23 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     allWorkers.add(worker);
     return worker;
   }
-  function applyUpdate(state, update) {
-    const turn = [...state.turns].reverse().find(value => value.status === 'running');
-    if (!turn || !update) return false;
+  function updateOwner(state, prompt, update) {
+    // Declarations belong to the dispatched prompt. A patch may arrive after
+    // end_turn and carries no prompt ID. Never guess between reused IDs.
+    let owner;
+    if (update.sessionUpdate === 'tool_call_update') {
+      for (const turn of state.turns) {
+        if (!turn.items.some(item => item.id === update.toolCallId &&
+          (item.type === 'command_execution' || item.type === 'mcp_tool_call'))) continue;
+        if (owner) return;
+        owner = turn;
+      }
+    }
+    return owner ?? (prompt?.status === 'running' ? prompt : undefined);
+  }
+  function applyUpdate(state, prompt, update) {
+    const turn = updateOwner(state, prompt, update);
+    if (!turn) return false;
     const kind = update.sessionUpdate;
     if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && update.content?.type === 'text') {
       const text = update.content.text;
@@ -334,8 +349,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       return true;
     }
     if (kind !== 'tool_call' && kind !== 'tool_call_update') return false;
-    const id = String(update.toolCallId ?? '');
-    if (!id) return false;
+    const id = update.toolCallId;
+    if (typeof id !== 'string' || !id) return false;
     const tool = update._meta?.claudeCode?.toolName ?? update.name;
     let item = turn.items.find(value => value.id === id);
     let changed = false;
@@ -345,18 +360,24 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       turn.items.push(item);
       changed = true;
     }
+    if (item.type !== 'command_execution' && item.type !== 'mcp_tool_call') return false;
+    const finished = item.status !== 'in_progress';
+    if (finished && update.status && item.status !== update.status) return false;
     if (item.type === 'command_execution') {
-      if (typeof update.rawInput?.command === 'string' && item.command !== update.rawInput.command) {
+      if (finished && item.command && update.rawInput?.command && item.command !== update.rawInput.command) return false;
+      if ((!finished || !item.command) && typeof update.rawInput?.command === 'string' && item.command !== update.rawInput.command) {
         item.command = update.rawInput.command; changed = true;
       }
-      if (typeof update.rawOutput === 'string' && item.aggregated_output !== update.rawOutput) {
+      if (typeof update.rawOutput === 'string' && item.aggregated_output !== update.rawOutput
+        && (update.rawOutput.startsWith(item.aggregated_output)
+          || (!finished && ['completed', 'failed'].includes(update.status) && update.rawOutput))) {
         item.aggregated_output = update.rawOutput; changed = true;
       }
     } else if (item.type === 'mcp_tool_call') {
-      if (update.rawInput !== undefined && JSON.stringify(item.arguments) !== JSON.stringify(update.rawInput)) {
+      if (!finished && update.rawInput !== undefined && JSON.stringify(item.arguments) !== JSON.stringify(update.rawInput)) {
         item.arguments = update.rawInput; changed = true;
       }
-      if (update.rawOutput !== undefined) {
+      if ((!finished || !item.result) && update.rawOutput !== undefined) {
         const text = typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput);
         if (item.result?.content?.[0]?.text !== text) { item.result = { content: [{ type: 'text', text }] }; changed = true; }
       }

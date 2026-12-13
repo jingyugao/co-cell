@@ -40,9 +40,6 @@ import { estimateSessionCosts, type SessionCostBreakdown } from '../../util/bill
 import { MODEL_TOKEN_RATES } from '../../util/model-costs.js';
 import type { ImageCatalog } from '../images/service.js';
 import type { ProjectImageSelection } from '../../protocol/image-types.js';
-import { runTakeover } from './takeover.js';
-import type { TakeoverRequest } from '../../protocol/takeover.js';
-import type { AppServerReader } from '../execution/app-server-reader.js';
 import { querySandbox } from '../sandboxes/status.js';
 import { sandboxMounts } from '../../util/sandbox-mounts.js';
 import { projectWeekOf } from '../../util/project-types.js';
@@ -224,31 +221,6 @@ export class SessionManager {
   }
 
 	get remoteArchives() { return this.sandbox?.remoteArchives; }
-  private takeoverReader?: AppServerReader;
-  setTakeoverReader(reader: AppServerReader) { this.takeoverReader = reader; }
-
-  async takeover(projectId: string, sessionId: string, request: TakeoverRequest, signal: AbortSignal) {
-    const execute = () => runTakeover(projectId, sessionId, request, signal, {
-      lookup: async () => {
-        if (this.deleting.has(sessionId)) throw new HttpError(409, '会话正在删除');
-        const { sessions, projects } = await this.state.getSessionsWithProjects([sessionId]);
-        return { session: sessions[0], project: projects.get(projectId) };
-      },
-      observe: box => querySandbox(this.sandbox, box, true), reader: this.takeoverReader,
-      claude: this.claude, model: session => this.resolveClaudeModel(session), logger: this.logger,
-    });
-    if (request.action === 'status') return execute();
-    if (this.closing) throw new HttpError(503, '服务正在关闭');
-    let result!: Awaited<ReturnType<typeof execute>>;
-    const submit = () => this.writer.run(`native-input:${sessionId}`, async () => {
-      result = await this.nativeControl(sessionId, execute);
-      await this.touchActivity(sessionId, result.engine === 'claude-code' ? sessionId : result.threadId, result.observedAt);
-    });
-    if (this.coordinator) await this.coordinator.run(`session-input:${sessionId}`, submit);
-    else await submit();
-    return result;
-  }
-
   private claude?: ClaudeBoxClient;
   assertSandboxConfigured() {
     if (!this.sandbox) throw new SandboxNotConfiguredError();
@@ -1357,19 +1329,15 @@ export class SessionManager {
     return selected ? { ...fixed, model: selected.model, modelEntryId: selected.modelEntryId } : fixed;
   }
 
-  private async resolveClaudeModel(session: Session) {
+  private async boundClaudeModel(session: Session) {
+    await this.claude?.prepare(session);
     const runtimeDefault = session.settings.modelEntryId === sandboxClaudeDefault.modelEntryId;
     const settings = runtimeDefault ? (this.agentModels ? (await this.agentModels.config(session.projectId, session.sandbox?.id)).claudeDefaults
       : await this.claudeModels.claudeDefaultSelection()) : session.settings;
     if (!settings) throw new HttpError(409, '请先在项目 Agent 中配置 Claude Code');
-    return this.agentModels
+    const selected = this.agentModels
       ? (await this.agentModels.selection(session, settings, 'resume'))!
       : await this.claudeModels.claudeSelection(settings);
-  }
-
-  private async boundClaudeModel(session: Session) {
-    await this.claude?.prepare(session);
-    const selected = await this.resolveClaudeModel(session);
     // Pin a legacy name-only session once its channel can be identified unambiguously.
     if (!session.settings.modelEntryId) {
       session.settings.modelEntryId = selected.modelEntryId;

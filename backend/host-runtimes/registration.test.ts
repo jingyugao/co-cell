@@ -15,7 +15,7 @@ import { getRequestListener } from '@hono/node-server';
 import type { Pool } from 'mysql2/promise';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connectorV1 as v1, type HostRuntimeSummary, type WorkspaceRegistration } from '../../protocol/runtime-connector.js';
-import type { AppConfig, Project, Session, Turn } from '../../protocol/types.js';
+import type { AppConfig, Turn } from '../../protocol/types.js';
 import { createApp } from '../app.js';
 import { PROJECT_COLUMNS, SESSION_COLUMNS } from '../infra/storage/relational-records.js';
 import { MySqlWebStateStore } from '../infra/storage/web-state.js';
@@ -33,7 +33,7 @@ import { AppServerReader } from '../execution/app-server-reader.js';
 import { ClaudeBoxClient } from '../execution/claude-box.js';
 import { createNativeRelay } from '../execution/native-relay.js';
 import { BoxConnectorRuntime } from './box-runtime.js';
-import { runTakeover } from '../sessions/takeover.js';
+import type { Session } from '../../protocol/types.js';
 
 // Run the repository's actual DML on a private database. SQLite serializes these
 // transactions in place of InnoDB row locks. No operator database is contacted.
@@ -1029,12 +1029,10 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
     const message = JSON.parse(raw.toString());
     if (message.id === 900) { answerCodex(message.result); return; }
     if (message.id === undefined) return;
-    const result = ['thread/read', 'thread/resume'].includes(message.method)
-      ? { thread: { id: message.params.threadId, status: { type: 'idle' },
-        turns: [{ id: 'existing', status: 'completed', items: [{ type: 'agentMessage', text: 'history' }] }] } }
+    const result = message.method === 'thread/read' ? { thread: { id: message.params.threadId } }
       : message.method === 'model/list' ? { data: [{ id: 'fake-model' }] } : { data: [] };
     ws.send(JSON.stringify({ id: message.id, result }));
-    if (message.method === 'thread/resume' && message.params.threadId === first) {
+    if (message.method === 'thread/resume') {
       ws.send(JSON.stringify({ method: 'turn/started', params: { threadId: message.params.threadId } }));
       ws.send(JSON.stringify({ id: 900, method: 'item/tool/requestUserInput', params: { threadId: message.params.threadId } }));
     }
@@ -1046,18 +1044,12 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   const writeSent = new Promise<void>(resolve => { writeArrived = resolve; });
   const answers: unknown[] = [];
   let writes = 0;
-  const takeoverToken = randomUUID();
   const claudeUrl = await listen(createServer(async (request, response) => {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     const session = request.url?.split('/')[2];
     const json = (value: unknown) => response.end(JSON.stringify(value));
     response.setHeader('content-type', 'application/json');
-    if (request.url === '/sessions/' + second + '/writer') {
-      assert.equal(request.headers['x-cocell-takeover'], takeoverToken);
-      return json({ threadId: second, lastTurn: null, occupancy: 'idle', killable: false });
-    }
-    assert.equal(request.headers['x-cocell-takeover'], undefined);
     if (request.url === '/health') return json({ protocol: 'cocell-claude-acp-v1', active: false });
     if (request.url === '/model-defaults') return json({ model: 'fake-claude' });
     if (request.url?.endsWith('/answers')) { answers.push(JSON.parse(Buffer.concat(body).toString())); return json({}); }
@@ -1085,7 +1077,7 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   assert.equal(product.enablesNewBox(undefined), false);
   let credential = await product.provision({ projectId, boxId, boxGeneration: 1 });
   const daemonAbort = new AbortController();
-  const started = runBoxConnector({ boxId, signal: daemonAbort.signal, credential: async () => credential, codexUrl, claudeUrl, takeoverToken });
+  const started = runBoxConnector({ boxId, signal: daemonAbort.signal, credential: async () => credential, codexUrl, claudeUrl });
   const appServer = async (id: string) => {
     const endpoint = await product.appServer(id);
     assert.ok(endpoint);
@@ -1135,24 +1127,10 @@ test('one Box Connector carries concurrent Codex and Claude sessions through the
   assert.equal(snapshot?.snapshot.threadId, second);
   assert.equal(snapshot?.etag, '"snapshot-1"');
   assert.equal(claudeModel, 'fake-claude');
-  assert.equal((await claude.writerState(boxId, second, AbortSignal.timeout(3000))).threadId, second);
   assert.equal(await claude.snapshot(boxId, second, snapshot.etag), undefined);
   await claude.answer(boxId, { id: second, settings: { workingDirectory: '/work' } } as Session, undefined, 'turn', 'request', ['answer']);
   assert.deepEqual(answers, [{ ownerTurnId: 'turn', requestId: 'request', answers: ['answer'], cwd: '/work' }]);
   assert.equal((await store.boxScope({ projectId, boxId, boxGeneration: 1 })).generation, 1);
-
-  // The Box shares a Gateway with registered Hosts, but has its own writer protocol.
-  const sandbox = { id: boxId, generation: 1, status: 'ready' } as const;
-  const session = { id: randomUUID(), projectId, threadId: second, settings: { executionMode: 'sandbox' } } as Session;
-  const bind = t.mock.method(store, 'bindConversation');
-  const resumed = await runTakeover(projectId, session.id, { action: 'takeover', to: 'local' }, AbortSignal.timeout(3000), {
-    lookup: async () => ({ session, project: { id: projectId, sandbox } as Project }),
-    observe: async box => box, reader,
-  });
-  assert.equal(resumed.threadId, second);
-  assert.equal(resumed.occupancy, 'idle');
-  assert.equal(bind.mock.callCount(), 0);
-  assert.deepEqual(db.prepare('SELECT session_id FROM host_conversation_bindings').all(), []);
 
   const route = { projectId, boxId, boxGeneration: 1 };
   await assert.rejects(owner.requestBoxClaude({ ...route, projectId: randomUUID() },

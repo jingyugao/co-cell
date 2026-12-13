@@ -8,7 +8,6 @@ export interface ClaudeAcpHostOptions {
   agentModel?: unknown;
   host?: string;
   port?: number;
-  takeoverToken?: string;
   localToken?: string;
 }
 

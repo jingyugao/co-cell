@@ -12,7 +12,6 @@ import WebSocket from 'ws';
 import { z } from 'zod';
 import { connectorClose, connectorExecution, connectorV1 as v1, registerWorkspaceRequest, runtimeIdentity, serverFrame, workspaceRegistration, workspaceScope, type WorkspaceScope } from '../protocol/runtime-connector.ts';
 import type { ConnectorExecution } from './connector-execution.ts';
-import { takeoverAction, takeoverPath } from '../protocol/takeover.ts';
 import { projectCommand } from '../deploy/box-wrap/project-cli.mjs';
 
 const configDir = resolve(process.env.COCELL_CONNECTOR_HOME || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cocell'));
@@ -324,42 +323,6 @@ async function operatorRequest(origin: string, path: string, body?: unknown): Pr
   return await response.json();
 }
 
-const takeoverHelp = `cocell takeover-status <projectId> <sessionId>
-cocell takeover <projectId> <sessionId> --to <client|local> [--prompt TEXT] [--expected SNAPSHOT]
-cocell takeover-kill <projectId> <sessionId> --force --expected SNAPSHOT --reason TEXT
-通过 --server 或 COCELL_SERVER_URL 指定服务，使用 operator COCELL_ACCESS_TOKEN。
-client 返回 JSON 供调用方续写，local 在交互终端提示输入一次。执行端始终是原 Box。
-仅原生空闲时接管，人类占用时让位。运行中请由原写者对指定轮 steer 或追加消息请求自然收尾。
---expected 使用 takeover-status 的 snapshot。强杀要求 killable=true，仅限认证 Box Connector 上的专属 Claude worker，不自动接管。
-后台进程可能退出，可考虑 setsid 并自行管理日志与清理。`;
-
-async function runTakeoverCommand(command: string, args: string[]) {
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    server: { type: 'string' }, help: { type: 'boolean', short: 'h' }, expected: { type: 'string' },
-    to: { type: 'string' }, prompt: { type: 'string' }, force: { type: 'boolean' }, reason: { type: 'string' },
-  } });
-  const { server, help, ...options } = values;
-  if (help) return console.log(takeoverHelp);
-  const ids = z.tuple([z.guid(), z.guid()]).safeParse(positionals);
-  const status = command === 'takeover-status';
-  const input = takeoverAction.safeParse({ action: command === 'takeover' ? 'takeover' : 'kill', ...options });
-  if (!ids.success || (status ? Object.keys(options).length : !input.success)) throw new Error(takeoverHelp);
-  if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
-  const origin = serverOrigin(server ?? process.env.COCELL_SERVER_URL);
-  const path = takeoverPath(...ids.data);
-  const body = !status && input.success ? input.data : undefined;
-  const result = await operatorRequest(origin, path, body);
-  console.log(JSON.stringify(result));
-  if (body?.action === 'takeover' && body.to === 'local' && !body.prompt && process.stdin.isTTY) {
-    const { createInterface } = await import('node:readline/promises');
-    const terminal = createInterface({ input: process.stdin, output: process.stderr });
-    try {
-      const prompt = (await terminal.question('续写（留空退出）> ')).trim();
-      if (prompt) console.log(JSON.stringify(await operatorRequest(origin, path, { ...body, prompt, expected: result.snapshot })));
-    } finally { terminal.close(); }
-  }
-}
-
 async function runProjectCommand(args: string[]) {
   await projectCommand(args, async values => {
     const identity = await readIdentity();
@@ -412,15 +375,13 @@ try {
         },
       };
     });
-  } else if (['takeover', 'takeover-status', 'takeover-kill'].includes(process.argv[2])) {
-    await runTakeoverCommand(process.argv[2], process.argv.slice(3));
   } else if (process.argv[2] === 'project') {
     await runProjectCommand(process.argv.slice(3));
   } else {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
       options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + takeoverHelp + '\n' + execHelp);
+    if (values.help) console.log('cocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp);
     else if (command === 'connect' && !path && !values.name) {
       if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
       const server = serverOrigin(origin);

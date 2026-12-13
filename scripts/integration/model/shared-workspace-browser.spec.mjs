@@ -35,6 +35,7 @@ test('core: Codex and Claude Code share a browser project but keep independent h
   await page.goto('/#projects');
   const name = env.name('browser-handoff');
   env.singleProjectName = name;
+  await env.persist();
   const { id: projectId } = await createdBy('/api/projects', () => createThroughUI(page, name));
   assert.equal(env.projects.get(projectId), name);
   await expect(page).toHaveURL(url => url.pathname === `/projects/${projectId}` && !url.hash);

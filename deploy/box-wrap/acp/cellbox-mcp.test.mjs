@@ -70,6 +70,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(config, join(directory, '.claude'));
     const options = params._meta.claudeCode.options;
     assert.deepEqual(options.tools, []);
+    assert.doesNotMatch(options.systemPrompt, /sandbox_id/);
     assert.deepEqual(options.settingSources, []);
     assert.equal(options.strictMcpConfig, true);
     assert.deepEqual(params.mcpServers.map(s => s.name), ['cocell-user-input', 'cellbox']);
@@ -91,11 +92,47 @@ test('single Box MCP rejects other targets, traversal and mismatched execution r
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const { call } = cellboxTools({ ...target, cellboxUrl: 'http://127.0.0.1:' + server.address().port + '/proxy' });
-  const run = args => call({ name: 'command_run', arguments: { sandbox_id: 'current', command: 'pwd', ...args } });
+  const run = args => call({ name: 'command_run', arguments: { command: 'pwd', ...args } });
   await assert.rejects(run({ sandbox_id: 'box-b' }), /Invalid tool arguments/);
   await assert.rejects(run({ boxId: 'box-b' }), /Invalid tool arguments/);
+  await assert.rejects(call({ name: 'sandbox_connect', arguments: { sandbox_id: 'current' } }), /Invalid tool arguments/);
+  await assert.rejects(call({ name: 'file_write', arguments: { sandbox_id: 'box-b', path: 'x', content: '' } }), /Invalid tool arguments/);
+  await assert.rejects(call({ name: 'file_read', arguments: { sandbox_id: null, path: 'x' } }), /Invalid tool arguments/);
   await assert.rejects(call({ name: 'file_read', arguments: { sandbox_id: 'current', path: '../file' } }), /Invalid remote path/);
   assert.deepEqual(requests, []);
   await assert.rejects(run({}), /identity mismatch/);
   assert.deepEqual(requests, ['/proxy/v1/boxes/box-a', '/proxy/v1/boxes/box-a/execs', '/proxy/v1/execs/exec']);
+});
+
+test('the three basic OpenSandbox tools use only the bound workspace without model-supplied routing', async t => {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    if (req.url.includes('/files?')) return res.end('hello');
+    const values = {
+      '/v1/boxes/box-a': { id: 'box-a', phase: 'running', workspace: '/remote', generation: 3 },
+      '/v1/boxes/box-a/execs': { id: 'op', result: { execId: 'exec' } },
+      '/v1/execs/exec': { id: 'exec', boxId: 'box-a', operationId: 'op', state: 'exited', result: { stdout: 'hello', exitCode: 0 } },
+    };
+    res.end(JSON.stringify(values[req.url]));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { tools, call } = cellboxTools({ ...target, cellboxUrl: 'http://127.0.0.1:' + server.address().port });
+  assert.deepEqual(tools.map(t => [t.name, t.inputSchema.required]), [
+    ['command_run', ['command']], ['file_read', ['path']], ['file_write', ['path', 'content']],
+  ]);
+  for (const tool of tools) assert.ok(!Object.hasOwn(tool.inputSchema.properties, 'sandbox_id'));
+  assert.deepEqual(await call({ name: 'file_write', arguments: { path: 'x', content: 'hello' } }), { status: 'written' });
+  for (const args of [{ path: '/remote/x' }, { path: 'x', sandbox_id: 'current' }]) {
+    assert.deepEqual(await call({ name: 'file_read', arguments: args }), { path: args.path, content: 'hello' });
+  }
+  const result = await call({ name: 'command_run', arguments: { command: 'cat x' } });
+  assert.equal(result.logs.stdout[0].text, 'hello');
+  assert.equal(result.exit_code, 0);
+  assert.deepEqual(result.result, []);
+  assert.deepEqual(requests, [
+    ['PUT', '/v1/boxes/box-a/files?path=x'], ['GET', '/v1/boxes/box-a/files?path=x'], ['GET', '/v1/boxes/box-a/files?path=x'],
+    ['GET', '/v1/boxes/box-a'], ['POST', '/v1/boxes/box-a/execs'], ['GET', '/v1/execs/exec'],
+  ]);
 });

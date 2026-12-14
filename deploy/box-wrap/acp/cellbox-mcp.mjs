@@ -7,8 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const string = { type: 'string' };
 function tool(name, description, required, optional = {}) {
   return { name, description, inputSchema: { type: 'object', additionalProperties: false,
-    properties: { sandbox_id: { type: 'string', const: 'current' },
-      ...Object.fromEntries(required.map(key => [key, string])), ...optional }, required: ['sandbox_id', ...required] } };
+    properties: { ...Object.fromEntries(required.map(key => [key, string])), ...optional }, required } };
 }
 const tools = [
   tool('command_run', 'Run a foreground shell command in the remote workspace.', ['command'], { working_directory: string }),
@@ -40,9 +39,13 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
   const box = '/boxes/' + boxId;
   async function call({ name, arguments: args }) {
     const schema = tools.find(t => t.name === name)?.inputSchema;
-    if (!schema || args?.sandbox_id !== 'current' || schema.required.some(k => !(k in args))
-      || Object.entries(args).some(([k, v]) => !Object.hasOwn(schema.properties, k) || typeof v !== 'string'))
-      throw new Error('Invalid tool arguments. Use sandbox_id=current.');
+    // Older transcripts used the literal "current". Accept it on replay only
+    // as an inert alias; no argument participates in selecting the endpoint.
+    if (!schema || !args || typeof args !== 'object' || Array.isArray(args)
+      || schema.required.some(k => !Object.hasOwn(args, k))
+      || Object.entries(args).some(([k, v]) => k === 'sandbox_id' ? v !== 'current'
+        : !Object.hasOwn(schema.properties, k) || typeof v !== 'string'))
+      throw new Error('Invalid tool arguments.');
     const signal = AbortSignal.timeout(45_000);
     async function request(endpoint, init) {
       const response = await fetch(base + endpoint, { ...init, redirect: 'error', signal });
@@ -75,7 +78,7 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
       if (execution.state !== 'exited' || !execution.result) throw new Error('Unknown command outcome. Do not retry automatically.');
       const { exitCode, stdout, stderr, truncated } = execution.result;
       const log = (text, is_error) => text ? [{ text, timestamp: Date.now(), is_error }] : [];
-      return { id, exit_code: exitCode, logs: { stdout: log(stdout, false),
+      return { id, execution_count: null, result: [], error: null, complete: null, exit_code: exitCode, logs: { stdout: log(stdout, false),
         stderr: log((stderr || '') + (truncated ? '\n[Cellbox output truncated]' : ''), true) } };
     }
     const file = box + '/files?path=' + encodeURIComponent(workspacePath(cwd, args.path));

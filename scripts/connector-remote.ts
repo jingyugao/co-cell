@@ -9,7 +9,7 @@ const target = z.strictObject({
   execServerPort: z.number().int().min(1).max(65535).refine(value => value !== 40000).default(39001),
   authBearerToken: z.string().regex(/^[!-~]{1,4096}$/).optional(),
 });
-const config = z.strictObject({
+const endpoint = z.strictObject({
   cellboxUrl: z.string().transform((value, ctx) => {
     const url = URL.parse(value);
     if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(value)) {
@@ -18,6 +18,8 @@ const config = z.strictObject({
     }
     return url.href.replace(/\/+$/, '');
   }),
+});
+const explicit = endpoint.extend({
   projects: z.record(z.uuid(), target),
 }).refine(({ cellboxUrl, projects }) => {
   const boxes = Object.values(projects);
@@ -27,7 +29,40 @@ const config = z.strictObject({
   return boxes.length > 0 && new Set(boxes.map(box => box.boxId)).size === boxes.length;
 });
 
-export type RemoteBoxes = z.infer<typeof config>;
+const config = z.union([explicit, endpoint.extend({ autoBind: z.literal(true) })]);
+export type RemoteBoxes = z.infer<typeof explicit>;
+
+const inventory = z.array(z.object({
+  id: target.shape.boxId,
+  ownerKey: z.string().min(1),
+  phase: z.string().min(1),
+  workspace: target.shape.cwd,
+})).refine(rows => new Set(rows.map(row => row.id)).size === rows.length);
+
+// Discover once on startup. Cellbox returns the complete client inventory
+// when limit is omitted. Filtering by running alone would hide conflicting owners.
+export async function autoBindProjects(cellboxUrl: string, authorized: ReadonlySet<string>): Promise<RemoteBoxes> {
+  if (!authorized.size) throw new Error('自动绑定需要至少一个已登记的 Host 项目');
+  const response = await fetch(cellboxUrl + '/v1/boxes', { redirect: 'error', signal: AbortSignal.timeout(12_000) });
+  if (response.status !== 200 || response.headers.has('content-range')) {
+    await response.body?.cancel();
+    throw new Error('无法获取完整 Cellbox 清单');
+  }
+  const parsed = inventory.safeParse(await response.json().catch(() => null));
+  if (!parsed.success) throw new Error('Cellbox 清单无效，拒绝自动绑定');
+  const live = parsed.data.filter(box => box.phase !== 'deleted');
+  const projects: RemoteBoxes['projects'] = {};
+  for (const id of authorized) {
+    const matches = live.filter(box => box.ownerKey === 'project:' + id);
+    if (matches.length !== 1 || matches[0].phase !== 'running') {
+      console.error('已跳过 Host 项目 ' + id + '，未找到唯一且运行中的 Box');
+      continue;
+    }
+    projects[id] = target.parse({ boxId: matches[0].id, cwd: matches[0].workspace });
+  }
+  if (!Object.keys(projects).length) throw new Error('没有可自动绑定的 Box，请核对项目 ownerKey 和运行状态');
+  return { cellboxUrl, projects };
+}
 
 // Both the WebSocket and REST endpoints use the server's default client namespace.
 export function remoteTarget(remote: RemoteBoxes, projectId: string) {
@@ -39,7 +74,7 @@ export function remoteTarget(remote: RemoteBoxes, projectId: string) {
   return { boxId, cwd, execServerUrl: url.href, authBearerToken };
 }
 
-export async function readRemoteBoxes(home: string): Promise<RemoteBoxes | undefined> {
+export async function readRemoteBoxes(home: string): Promise<z.infer<typeof config> | undefined> {
   const file = await open(join(home, 'remote-boxes.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     .catch(error => { if (error.code !== 'ENOENT') throw error; });
   if (!file) {

@@ -505,7 +505,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           env: [{ name: 'COCELL_MCP_BOX', value: JSON.stringify(target) }] });
         session._meta = { claudeCode: { options: {
           tools: [], settingSources: [], strictMcpConfig: true,
-          systemPrompt: 'Work only in the remote Cellbox sandbox via the cellbox MCP tools. Use sandbox_id=current. Remote workspace: ' + target.cwd,
+          systemPrompt: 'Use the cellbox MCP tools for shell commands and files. This session is already bound to its remote workspace: ' + target.cwd,
         } } };
       }
       if (state.threadId) {

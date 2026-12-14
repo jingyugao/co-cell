@@ -12,7 +12,7 @@ import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { connectorClose, connectorExecution, connectorV1 as v1, registerWorkspaceRequest, runtimeIdentity, serverFrame, workspaceRegistration, workspaceScope, type WorkspaceScope } from '../protocol/runtime-connector.ts';
-import { readRemoteBoxes } from './connector-remote.ts';
+import { autoBindProjects, readRemoteBoxes } from './connector-remote.ts';
 import type { ConnectorExecution } from './connector-execution.ts';
 import { projectCommand } from '../deploy/box-wrap/project-cli.mjs';
 
@@ -325,7 +325,12 @@ async function connect(identity: Identity, signal: AbortSignal, pendingRemoval: 
 }
 
 const remoteHelp = `远程模式使用独立的 COCELL_CONNECTOR_HOME，先为每个项目 register 一个不同的本机空目录。
-在该配置目录写入 remote-boxes.json（0600），再运行 cocell up --remote-boxes。
+在该配置目录写入 remote-boxes.json（0600），以下两种方式任选一种，再运行 cocell up --remote-boxes。
+自动绑定 {"cellboxUrl":"http://127.0.0.1:8090","autoBind":true}
+Host 登记不创建 Box。由可信的 Box 创建方将 ownerKey 设为 project:<register 返回的 projectId>。
+启动时只选唯一未删除且运行中的 Box，自动读取工作区。新增或替换后重启刷新。
+ownerKey 仅为标签，自动绑定限可信的专用命名空间。普通托管项目的 Box 不会按名称关联到 Host 项目。
+已有 Box 缺少上述标签或需单独指定执行器端口与令牌时，保留显式配置。
 {"cellboxUrl":"http://127.0.0.1:8090","projects":{"<projectId>":{"boxId":"<box-id>","cwd":"/home/agent/workspace","execServerPort":39001}}}
 仅使用 Cellbox 默认客户端命名空间，HTTP 仅限可信网络。每个项目使用不同的运行中 Box，cwd 填 Box 工作区根目录。
 Codex 在各 Box 内运行 codex-exec-server --listen ws://127.0.0.1:39001，宿主与执行器版本保持一致。
@@ -342,8 +347,18 @@ async function up(server?: string, remoteBoxes = false) {
   const stateDirectory = join(configDir, 'execution');
   await privateDirectory(stateDirectory);
   const { ConnectorExecution } = await import('./connector-execution.ts');
-  const remote = await readRemoteBoxes(configDir);
+  let remote = await readRemoteBoxes(configDir);
   if (remoteBoxes !== Boolean(remote)) throw new Error('远程模式须同时指定 up --remote-boxes 和 remote-boxes.json');
+  if (remote && 'autoBind' in remote) {
+    const authorized = new Set<string>(), pending = new Set<string>();
+    for await (const scope of localScopes(pending)) {
+      if (!scope.projectId) continue;
+      try { await authorizeExecution(scope, pending); }
+      catch { console.error('已跳过无效的 Host 项目授权 ' + scope.projectId); continue; }
+      authorized.add(scope.projectId);
+    }
+    remote = await autoBindProjects(remote.cellboxUrl, authorized);
+  }
   const execution = await ConnectorExecution.create(stateDirectory, remote);
   const stop = new AbortController();
   const abort = () => stop.abort();

@@ -135,6 +135,38 @@ cocell doctor
 
 `--apm` 从固定路径升级。安装中断后使用同一发行包和参数重试。执行 `apm uninstall -g "$HOME/.local/share/cocell/apm/co-cell"` 可移除两个 Skill，保留 CLI 和配对信息。移除 CLI 时先停止 Connector，再删除 `~/.local/bin/cocell`。
 
+### 用 APM 安装含 CLI 的 Host 包
+
+工作站或已有原生引擎的 Box 都可用同一个 `co-cell-host-apm.tar.gz` 接入。Host 表示通过 `cocell up` 连接面板。无需启动 `co-cell serve`。需 Node.js 22.18+、Microsoft APM（已验证 0.40.1）和上述引擎环境，Claude Code 还需 `claude-agent-acp`。包内只有 APM 清单、Skill 和可执行 CLI，不附带登录信息，也不会自动注册或启动。原 `co-cell-apm.tar.gz` 仍只含 Skill 和清单。
+
+与上面的安装方式择一。先从 [Releases](https://github.com/jingyugao/co-cell/releases) 下载 Host 包，核对发布方 SHA-256。`--no-trust-bin` 不限制 Skill 里的脚本。首次安装前，按原来源卸载同名 APM 包，备份并移出手工安装的同名 Skill。不要使用 `--force`。在下载目录执行：
+
+```sh
+(
+  set -e
+  for dir in "$HOME/.agents" "${CODEX_HOME:-$HOME/.codex}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; do
+    path="$dir/skills/co-cell"
+    if [ -e "$path" ] || [ -L "$path" ]; then echo "已存在 $path" >&2; exit 1; fi
+  done
+  mkdir -p "$HOME/.local/share"
+  root="$HOME/.local/share/cocell-host"
+  mkdir "$root"
+  tar --no-same-owner -xzf co-cell-host-apm.tar.gz -C "$root"
+  apm install -g --target claude,codex "$root/co-cell-host"
+  for dir in "$HOME/.agents" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; do
+    cmp "$root/co-cell-host/skills/co-cell/scripts/cocell" "$dir/skills/co-cell/scripts/cocell"
+  done
+  export PATH="$HOME/.agents/skills/co-cell/scripts:$PATH"
+  test "$(command -v cocell)" = "$HOME/.agents/skills/co-cell/scripts/cocell"
+  cocell --version
+  cocell doctor
+)
+```
+
+上面的 PATH 仅在安装检查时生效。确认版本与所选发行标签一致后，在启动 Connector 的 shell 执行 `export PATH="$HOME/.agents/skills/co-cell/scripts:$PATH"`，再按上文登记 Host。为服务进程保留相同的 PATH 顺序，避免旧 CLI 优先。也可直接执行 `"$HOME/.agents/skills/co-cell/scripts/cocell" up`。
+
+升级时等任务结束，停止 Connector，确认源目录只含上次解包的原始文件。将已验证的新包解到同一 `~/.local/share/cocell-host`，再执行 `apm install -g --target claude,codex "$HOME/.local/share/cocell-host/co-cell-host"`，复核路径和版本后重启。卸载用 `apm uninstall -g "$HOME/.local/share/cocell-host/co-cell-host"`，两端 Skill 及内含 CLI 一起移除，解包源、配对信息和其他位置的 CLI 保留。
+
 ## 快速开始
 
 开发环境需要 Node.js 22.18+、pnpm 10、Docker，以及可用的模型认证和 API 入口。执行 Agent 任务还需准备包含 Node.js 和 Codex CLI 的 CellBox 镜像；使用 gVisor 时还需配置 runsc、CNI 和 helper。

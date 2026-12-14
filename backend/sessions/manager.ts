@@ -2164,7 +2164,6 @@ export class SessionManager {
 
   async restoreArchivedProject(id: string, imageVersionId?: string): Promise<ProjectSummary> {
     await this.runProjectSandboxOperation(id, 'restore', { imageVersionId, archivedProject: true });
-    await this.ensureCoordinatorAfterLifecycle(id);
     return this.readProject(id);
   }
 
@@ -2251,7 +2250,7 @@ export class SessionManager {
     const result = await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
       this.runProjectSandboxOperation(id, kind, options));
     if ((!result || !result.replay && result.receipt.status === 'succeeded')
-        && (kind === 'create' || kind === 'restore' || kind === 'resume')) await this.ensureCoordinatorAfterLifecycle(id);
+        && (kind === 'create' || kind === 'resume')) await this.ensureCoordinatorAfterLifecycle(id);
     return result ? { sandboxOperation: result.receipt } : {};
   }
 

@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { access, link, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { z } from 'zod';
@@ -44,7 +44,16 @@ export function visibleHostError(error: unknown): ErrorData {
 async function executable(command: string) {
   const paths = isAbsolute(command) ? [command] : [...(process.env.PATH ?? '').split(delimiter), join(homedir(), '.local', 'bin')]
     .filter(isAbsolute).map(directory => join(directory, command));
-  for (const file of paths) if (await access(file, constants.X_OK).then(() => true, () => false)) return file;
+  for (const file of paths) {
+    if (await stat(file).then(info => info.isFile(), () => false)
+      && await access(file, constants.X_OK).then(() => true, () => false)) return file;
+  }
+}
+
+export async function hostCommands() {
+  const [codex, acp, claude] = await Promise.all([executable('codex'),
+    executable(process.env.COCELL_CLAUDE_ACP_COMMAND || 'claude-agent-acp'), executable('claude')]);
+  return { codex, acp, claude };
 }
 
 async function readRecord<T>(file: string): Promise<T | undefined> {
@@ -74,8 +83,7 @@ async function publish(file: string, value: unknown, exclusive = false) {
 
 export class ConnectorExecution {
   static async create(directory: string) {
-    const [codex, acp, claude] = await Promise.all([executable('codex'),
-      executable(process.env.COCELL_CLAUDE_ACP_COMMAND || 'claude-agent-acp'), executable('claude')]);
+    const { codex, acp, claude } = await hostCommands();
     const bindings = join(directory, 'bindings');
     await mkdir(bindings, { recursive: true, mode: 0o700 });
     return new ConnectorExecution(directory, codex, acp, claude);

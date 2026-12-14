@@ -7,11 +7,13 @@ description: Use the CoCell operator CLI to check connectivity or run Claude, Co
 
 ## Check the installation
 
-Run `cocell --version` and `cocell doctor` for offline diagnostics. A Host needs a local pairing and `cocell up`, with `codex` or both `claude` and `claude-agent-acp`. Keep operator credentials on the controller. Missing Host tools on a controller are fine.
+For the Host APM package, use the absolute path to `scripts/cocell` beside this SKILL.md. To use the short commands below, put its scripts directory first on PATH and check that `command -v cocell` resolves there. Confirm `cocell --version` matches the installed release. If the bundled CLI is missing or mismatched, stop and repair the installation. Do not fall back to another CLI.
+
+For a standalone installation, use `~/.local/bin/cocell` if it is outside PATH. Run `cocell --version` and `cocell doctor` for offline diagnostics. A Host needs a local pairing and `cocell up`, with `codex` or both `claude` and `claude-agent-acp`. Keep operator credentials on the controller. Missing Host tools on a controller are fine.
 
 ## Connect from the controller
 
-Use only on the operator host. The standalone `cocell` CLI is required. Run `cocell connect` to verify access using `COCELL_SERVER_URL` (HTTPS origin) and the operator's `COCELL_ACCESS_TOKEN`. Use `~/.local/bin/cocell` if the CLI is outside PATH. The check saves no credentials. If either variable is missing, ask the operator to set it in the environment that launches the agent. Never print the token or ask for it in chat.
+Use only on the operator host. Run `cocell connect` to verify access using `COCELL_SERVER_URL` (HTTPS origin) and the operator's `COCELL_ACCESS_TOKEN`. The check saves no credentials. If either variable is missing, ask the operator to set it in the environment that launches the agent. Never print the token or ask for it in chat.
 
 ## Run a task on a remote Host
 

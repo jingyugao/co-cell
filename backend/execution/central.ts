@@ -1,3 +1,5 @@
+import { environmentInstructions, workspaceContext } from './workspace-context.js';
+import type { CellboxClient } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import { ExecTunnels } from './exec-tunnel.js';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -46,17 +48,17 @@ function validOwner(projectId: string, owner?: string) {
 // The backend already owns project authorization and sandbox lifecycle. It never
 // accepts a workspace, endpoint, credential or Box selector from an API caller.
 export class CentralRuntime extends ConnectorSessions {
-  static async start(options: CentralOptions, coordinator: SharedCoordinator, state: State, provider: DirectModelProvider, instructions: Instructions) {
+  static async start(options: CentralOptions, coordinator: SharedCoordinator, state: State, provider: DirectModelProvider, instructions: Instructions, files: CellboxClient) {
     const lease = await coordinator.tryAcquire('cocell-central-runtime');
     if (!lease) throw new Error('Another Central Runtime is already running');
     try {
       await mkdir(options.directory, { recursive: true, mode: 0o700 });
-      const executor = await ConnectorExecution.create(options.directory, { cellboxUrl: options.cellboxUrl, projects: {} });
+      const executor = await ConnectorExecution.create(options.directory, { cellboxUrl: options.cellboxUrl, projects: {} }, true);
       if (!executor.engines.includes('codex') || !executor.engines.includes('claude-code'))
         throw new Error('Central Runtime requires Codex, Claude Code and Claude ACP');
       const credentials = await mkdtemp(join(tmpdir(), 'cocell-central-'));
       const tunnels = await ExecTunnels.listen(options.cellboxUrl, EXEC_SERVER_PORT, process.env.CELLBOX_CLIENT_ID);
-      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials, instructions, tunnels);
+      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials, instructions, tunnels, files);
       lease.signal.addEventListener('abort', () => { void runtime.close(); }, { once: true });
       lease.assertHeld();
       return runtime;
@@ -64,7 +66,7 @@ export class CentralRuntime extends ConnectorSessions {
   }
 
   private constructor(readonly includes: (id: string) => boolean, private state: State, private provider: DirectModelProvider,
-    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string, private instructions: Instructions, private tunnels: ExecTunnels) { super(); }
+    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string, private instructions: Instructions, private tunnels: ExecTunnels, private files: CellboxClient) { super(); }
 
   protected async bind(session: Session, nativeId: string) {
     // In particular, Claude's native ID may only become available in the first snapshot.
@@ -91,8 +93,16 @@ export class CentralRuntime extends ConnectorSessions {
     const workspace = executionWorkspace.parse({ projectId: id, workspaceId, path: cwd });
     const op = executionOperation.parse(operation);
     const deadline = AbortSignal.any([this.lease.signal, AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]);
-    const instructions = op.action === 'submit' || op.action === 'answer' && op.agentKind === 'claude-code'
+    const profile = op.action === 'submit' || op.action === 'answer' && op.agentKind === 'claude-code'
       ? await this.instructions(project.agentProfileId ?? 'default') : undefined;
+    const instructions = profile && profile + '\n\n' + environmentInstructions(cwd);
+    const context = op.action === 'submit'
+      ? await workspaceContext(this.files, boxId, cwd, owner => validOwner(project.id, owner), deadline)
+        .catch(error => {
+          deadline.throwIfAborted();
+          if (error instanceof HttpError) throw error;
+          throw new HttpError(503, '远程项目规则读取失败，请检查 Sandbox 状态');
+        }) : undefined;
     let provider;
     if (op.action === 'submit' && op.agentKind === 'codex') {
       provider = await this.provider.threadOptions(session, boxId, async (name, value) => {
@@ -105,12 +115,13 @@ export class CentralRuntime extends ConnectorSessions {
       });
       if (!provider.modelProvider || !provider.model) throw new HttpError(409, '请先为项目选择 Codex 模型渠道');
       const { permissionMode, modelReasoningEffort, collaborationMode, fastMode } = session.settings;
-      provider = { ...provider, developerInstructions: instructions, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
+      provider = { ...provider, developerInstructions: instructions, workspaceContext: context, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
     }
     const transport = op.action === 'submit' && op.agentKind === 'codex' ? this.tunnels.enter(project.id, boxId) : undefined;
     try {
       return await this.executor.execute(workspace, op, deadline, {
-        codexTransport: transport?.url, box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId, instructions, provider, claudeEffort: session.settings.claudeEffort,
+        codexTransport: transport?.url, box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId,
+        instructions, profileInstructions: profile, workspaceContext: context, provider, claudeEffort: session.settings.claudeEffort,
       });
     } catch (error) {
       deadline.throwIfAborted();

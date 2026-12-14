@@ -12,7 +12,8 @@ import { remoteTarget, type RemoteBoxes } from './connector-remote.ts';
 
 type Workspace = z.infer<typeof executionWorkspace> & { remoteBox?: RemoteBoxes['projects'][string] };
 // In-process only, never accepted over the Host Connector wire.
-type ManagedExecution = { codexTransport?: string; box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider; instructions?: string; claudeEffort?: string };
+type ManagedExecution = { codexTransport?: string; box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider;
+  instructions?: string; profileInstructions?: string; workspaceContext?: string; claudeEffort?: string };
 type Kind = HostExecutionOperation['agentKind'];
 type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
 type ErrorData = { status: number; code: string; message: string };
@@ -86,7 +87,7 @@ async function publish(file: string, value: unknown, exclusive = false) {
 }
 
 export class ConnectorExecution {
-  static async create(directory: string, remote?: RemoteBoxes) {
+  static async create(directory: string, remote?: RemoteBoxes, central = false) {
     if (remote) {
       directory = join(directory, 'remote');
       await mkdir(join(directory, 'codex-home'), { recursive: true, mode: 0o700 });
@@ -94,7 +95,7 @@ export class ConnectorExecution {
     const { codex, acp, claude } = await hostCommands();
     const bindings = join(directory, 'bindings');
     await mkdir(bindings, { recursive: true, mode: 0o700 });
-    return new ConnectorExecution(directory, codex, acp, claude, remote);
+    return new ConnectorExecution(directory, codex, acp, claude, remote, central);
   }
 
   private codex?: Promise<ConnectorCodex>;
@@ -107,10 +108,12 @@ export class ConnectorExecution {
   private readonly acpCommand?: string;
   private readonly claudeCommand?: string;
   private readonly remote?: RemoteBoxes;
+  private readonly central: boolean;
   readonly engines: Kind[];
 
-  private constructor(directory: string, codexCommand?: string, acpCommand?: string, claudeCommand?: string, remote?: RemoteBoxes) {
+  private constructor(directory: string, codexCommand?: string, acpCommand?: string, claudeCommand?: string, remote?: RemoteBoxes, central = false) {
     this.remote = remote;
+    this.central = central;
     this.directory = directory;
     this.codexCommand = codexCommand;
     this.acpCommand = acpCommand;
@@ -160,7 +163,7 @@ export class ConnectorExecution {
       const clear = () => {
         if (this.codexServer === server) this.codexServer = undefined;
       };
-      const server = ConnectorCodex.start(this.codexCommand, clear, this.remote && join(this.directory, 'codex-home')).catch(error => { clear(); throw error; });
+      const server = ConnectorCodex.start(this.codexCommand, clear, this.remote && join(this.directory, 'codex-home'), this.central).catch(error => { clear(); throw error; });
       this.codexServer = server;
     }
     const invalidate = () => {
@@ -286,7 +289,7 @@ export class ConnectorExecution {
     if (!this.engines.includes(kind)) throw unavailable();
     if (this.remote && target) {
       const endpoint = kind === 'codex' ? target.execServerUrl : this.remote.cellboxUrl + '/v1/boxes/' + target.boxId;
-      if ('sessionId' in operation) await this.pinTarget(workspace, kind, operation.sessionId, endpoint, target.cwd, managed?.instructions);
+      if ('sessionId' in operation) await this.pinTarget(workspace, kind, operation.sessionId, endpoint, target.cwd, managed?.profileInstructions ?? managed?.instructions);
       const path = kind === 'codex' ? target.cwd : join(this.directory, workspace.workspaceId + '-' + workspace.projectId, 'workspace');
       if (kind === 'claude-code') await mkdir(path, { recursive: true, mode: 0o700 });
       workspace = { ...workspace, path, remoteBox: managed?.box };
@@ -394,7 +397,7 @@ export class ConnectorExecution {
         }
         if (operation.action === 'submit') {
           return this.claudeCall(workspace, path + '/turns', signal, { cwd: workspace.path, id: operation.requestId,
-            prompt: operation.prompt, ...claudeConfig, permissionMode, effort: managed?.claudeEffort, instructions: managed?.instructions }, beforeDispatch);
+            prompt: operation.prompt, workspaceContext: managed?.workspaceContext, ...claudeConfig, permissionMode, effort: managed?.claudeEffort, instructions: managed?.instructions }, beforeDispatch);
         }
         if (operation.action === 'stop') return this.claudeCall(workspace, path + '/stop', signal, {}, beforeDispatch);
         return this.claudeCall(workspace, path + '/answers', signal, { cwd: workspace.path,

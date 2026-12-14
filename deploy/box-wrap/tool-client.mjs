@@ -15,16 +15,19 @@ function readCatalog() {
 }
 const builtin = name === 'help' ? input[0] : name;
 if (builtin === 'serve') {
+  const skipBootstrap = input.length === 1 && input[0] === '--skip-tool-credential-bootstrap';
+  const usage = 'Usage: co-cell serve [--skip-tool-credential-bootstrap]';
   if (name === 'help' || input.length === 1 && ['--help', '-h'].includes(input[0])) {
-    console.log('Usage: co-cell serve\nStart the CoCell Harness in a Cellbox workload.');
-  } else if (input.length) {
-    console.error('Usage: co-cell serve');
+    console.log(usage + '\nStart the CoCell Harness. Skip bootstrap only when the entrypoint manages credentials.');
+  } else if (input.length && !skipBootstrap) {
+    console.error(usage);
     process.exitCode = 2;
   } else {
     try {
       const { runHarness } = await import(process.env.COCELL_HARNESS_BIN ? '../../harness-entry.mjs' : './harness-entry.mjs');
       const { runBoxConnector, hasBoxConnector, readBoxCredential } = await import('./cellbox-connector.mjs');
-      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential, bootstrapToolCredentials });
+      process.exitCode = await runHarness({ runBoxConnector, hasBoxConnector, readBoxCredential,
+        bootstrapToolCredentials: skipBootstrap ? async () => {} : bootstrapToolCredentials });
     } catch {
       // Startup errors may include native arguments, provider settings or credentials.
       console.error('co-cell serve: Harness startup or shutdown failed');

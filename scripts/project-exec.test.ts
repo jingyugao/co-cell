@@ -84,7 +84,7 @@ test('real CLI, local supervisor and operator Box routes preserve execution iden
   assert.equal(receipt.result.stdout, '好'.repeat(21845));
   assert.equal(receipt.result.stderr, '');
   assert.deepEqual(await run(...args), receipt);
-  assert.deepEqual(calls, [{ expectedGeneration: 9, cwd: '/workspace', timeoutMs: 30000,
+  assert.deepEqual(calls, [{ expectedGeneration: 9, timeoutMs: 30000,
     argv: ['/var/lib/cellbox/shared/harness/versions/' + revision + '/agent-cli/claude', '-p', 'a b', '--json'] }]);
   central = true;
   await assert.rejects(run('box', 'claude', '-p', 'task'), /cocell session run .* --engine claude-code/);

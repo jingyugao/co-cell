@@ -81,7 +81,7 @@ export function installProjectExec(app: Hono, token: string, deps: BoxExec) {
     if (!await store.write(input, receipt, true)) return c.json((await existing())!);
     // Continue persisting the operation even when the HTTP caller disconnects.
     try {
-      const op = await client.exec(boxId, { expectedGeneration: box.generation, cwd: box.workspace,
+      const op = await client.exec(boxId, { expectedGeneration: box.generation,
         argv, timeoutMs: input.timeoutMs }, AbortSignal.timeout(15_000));
       const running: ExecReceipt = { ...receipt, operationId: op.id, execId: op.result?.execId, state: 'running' };
       await store.write(input, running);

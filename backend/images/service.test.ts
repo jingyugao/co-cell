@@ -7,7 +7,7 @@ import { CellboxClient, CellboxError, type CellboxOperation, type CellboxTemplat
 import type { DefaultImageSelection } from '../../protocol/image-types.js';
 import type { Project } from '../../protocol/types.js';
 import type { ImageRecord } from './store.js';
-import { MemoryCoordinator } from '../infra/storage/coordination.js';
+import { MemoryCoordinator, MySqlCoordinator } from '../infra/storage/coordination.js';
 import { ImageCatalog } from './service.js';
 
 function fixture(seed: ImageRecord[] = []) {
@@ -56,9 +56,10 @@ function fixture(seed: ImageRecord[] = []) {
       return operation;
     },
     async getTemplateRevision(id: string) { const value = revisions.get(id); if (!value) throw new CellboxError('NOT_FOUND', 'revision missing'); return value; },
-    async updateTemplateRevision(id: string, input: { status: 'active' | 'retired'; expectedGeneration: number }) {
+    async updateTemplateRevision(id: string, input: { status?: 'active' | 'retired'; expectedGeneration: number }) {
       const value = revisions.get(id)!;
-      const updated = { ...value, status: input.status, generation: value.generation + 1, updatedAt: '2026-10-18T01:00:00.000Z' };
+      if (input.expectedGeneration !== value.generation) throw new CellboxError('CONFLICT', 'Revision generation changed', 409);
+      const updated = { ...value, status: input.status ?? value.status, generation: value.generation + 1, updatedAt: '2026-10-18T01:00:00.000Z' };
       revisions.set(id, updated); return updated;
     },
     async getOperation(id: string) { const value = operations.get(id); if (!value) throw new CellboxError('NOT_FOUND', 'operation missing'); return value; },
@@ -68,7 +69,7 @@ function fixture(seed: ImageRecord[] = []) {
     resolveTag: async (_repository: string, tag: string) => `sha256:${(tag === 'v1' ? '1' : '2').repeat(64)}`,
   };
   const coordinator = new MemoryCoordinator();
-  const catalog = (options: { defaultTemplateId?: string; defaultRevisionId?: string } = {}) => new ImageCatalog(store, client, 'profile-test', registry, undefined, { coordinator, ...options });
+  const catalog = (options: { coordinator?: MySqlCoordinator; defaultTemplateId?: string; defaultRevisionId?: string } = {}) => new ImageCatalog(store, client, 'profile-test', registry, undefined, { coordinator, ...options });
   return { catalog, coordinator, client, documents, templates, revisions, operations, builds, templateUpdates, defaultWrites,
     setUnknownNextBuild() { unknownNextBuild = true; },
     completeBuild(id: string) {
@@ -135,7 +136,7 @@ test('startup changes an interrupted submitting record to unknown without sendin
   assert.equal(f.builds.length, 0);
 });
 
-test('CoCell default selection is local and does not change Cellbox stable or warm settings', async () => {
+test('CoCell default selection advances only revision metadata and preserves stable and warm settings', async () => {
   const f = fixture();
   const catalog = f.catalog();
   const repository = await catalog.addRepository({ name: 'Go', category: '开发', repository: 'team/go' });
@@ -144,6 +145,8 @@ test('CoCell default selection is local and does not change Cellbox stable or wa
   const version = (await catalog.list()).find(image => image.id === repository.id)!.versions.find(value => value.revisionId)!;
   await catalog.setDefault(repository.id, version.id);
   assert.deepEqual(f.defaultWrites.at(-1), { templateId: repository.templateId, revisionId: version.revisionId });
+  assert.equal(f.revisions.get(version.revisionId!)!.generation, 2);
+  assert.equal(f.revisions.get(version.revisionId!)!.warmSlots, 0);
   assert.equal(f.documents.get(repository.id)?.defaultVersionId, undefined, 'global default does not become a repository restore default');
   assert.deepEqual(f.templateUpdates, []);
 });
@@ -384,4 +387,118 @@ test('losing the image lease during validation prevents the default write', asyn
   };
   await assert.rejects(catalog.setDefault(id, 'revision-1'), /Coordinator is closed/);
   assert.deepEqual(f.defaultWrites, []);
+});
+
+async function dynamicCatalog() {
+  const f = fixture();
+  const peer = f.catalog();
+  const { id } = await peer.addRepository({ name: 'Node', category: '开发', repository: 'team/node' });
+  for (const index of [1, 2]) {
+    await peer.sync(id, { tag: `v${index}` });
+    f.completeBuild(`build-${index}`);
+  }
+  await peer.setDefault(id, 'revision-1');
+  return { ...f, peer, id };
+}
+
+function retiringReplica(disconnected = () => false) {
+  return new MySqlCoordinator('mysql://localhost/test', {
+    heartbeatMs: 60_000,
+    connectionFactory: async () => ({
+      async query(sql) {
+        if (disconnected()) throw new Error('lost connection');
+        if (sql.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+        if (sql.includes('IS_USED_LOCK')) return [[{ owner_id: 1, connection_id: 1 }], []];
+        return [[{ released: 1 }], []];
+      },
+      async end() {},
+    }),
+  });
+}
+
+test('a late retirement cannot retire the default selected after its lock was lost', async () => {
+  const f = await dynamicCatalog();
+  const owner = retiringReplica();
+  const entered = barrier(), resume = barrier();
+  const update = f.client.updateTemplateRevision;
+  f.client.updateTemplateRevision = async (id, input) => {
+    if (input.status === 'retired') { entered.open(); await resume.wait; }
+    return update(id, input);
+  };
+  const pending = f.catalog({ coordinator: owner }).setDeprecated(f.id, 'revision-2', true);
+  await entered.wait;
+  try {
+    await owner.close();
+    await f.peer.setDefault(f.id, 'revision-2');
+  } finally { resume.open(); }
+  await assert.rejects(pending, { code: 'CONFLICT' });
+  assert.equal((await f.peer.acquireDefaultSelection()).selection.revisionId, 'revision-2');
+  assert.equal(f.revisions.get('revision-2')!.status, 'active');
+});
+
+test('a disconnected writer cannot retire using the new generation before the heartbeat notices', async t => {
+  const f = await dynamicCatalog();
+  let disconnected = false;
+  const owner = retiringReplica(() => disconnected);
+  t.after(() => owner.close());
+  const get = f.client.getTemplateRevision;
+  f.client.getTemplateRevision = async id => {
+    f.client.getTemplateRevision = get;
+    disconnected = true;
+    await f.peer.setDefault(f.id, id);
+    return get(id);
+  };
+  await assert.rejects(f.catalog({ coordinator: owner }).setDeprecated(f.id, 'revision-2', true), /lease connection was lost/);
+  assert.equal(f.revisions.get('revision-2')!.status, 'active');
+});
+
+test('a concurrent selection cannot overwrite a pending default change', async () => {
+  const f = await dynamicCatalog();
+  const entered = barrier(), resume = barrier();
+  const update = f.client.updateTemplateRevision;
+  f.client.updateTemplateRevision = async (id, input) => {
+    assert.deepEqual(input, { expectedGeneration: 1 });
+    entered.open();
+    await resume.wait;
+    return update(id, input);
+  };
+  const pending = f.peer.setDefault(f.id, 'revision-2');
+  await entered.wait;
+  try { await assert.rejects(f.catalog().setDefault(f.id, 'revision-1'), { status: 409 }); }
+  finally { resume.open(); await pending; }
+  assert.equal(f.defaultWrites.at(-1)?.revisionId, 'revision-2');
+});
+
+test('default selection fails closed on retirement, incompatible responses and unknown PATCH outcomes', async () => {
+  const f = await dynamicCatalog();
+  const revision = f.revisions.get('revision-2')!;
+  const update = f.client.updateTemplateRevision;
+  const select = () => f.peer.setDefault(f.id, revision.id);
+  f.client.updateTemplateRevision = async () => assert.fail('invalid generation must not be sent');
+  const get = f.client.getTemplateRevision;
+  for (const generation of [0, 0.5, Number.MAX_SAFE_INTEGER]) {
+    f.client.getTemplateRevision = async () => ({ ...revision, generation });
+    await assert.rejects(select(), { status: 502 });
+  }
+  f.client.getTemplateRevision = get;
+  for (const invalid of [{}, { generation: 2, status: 'retired' as const }, { generation: 2, templateId: 'other' },
+    { generation: 2, image: 'different' }, { generation: 2, profileId: 'other' }]) {
+    f.client.updateTemplateRevision = async () => ({ ...revision, ...invalid });
+    await assert.rejects(select(), { status: 502 });
+  }
+  let calls = 0;
+  f.client.updateTemplateRevision = async (id, input) => {
+    calls++;
+    await update(id, input);
+    throw new Error('response lost');
+  };
+  await assert.rejects(select(), /response lost/);
+  assert.equal(calls, 1);
+  f.client.updateTemplateRevision = async (id, input) => {
+    await update(id, { expectedGeneration: input.expectedGeneration, status: 'retired' });
+    return update(id, input);
+  };
+  await assert.rejects(select(), { code: 'CONFLICT' });
+  assert.equal(f.defaultWrites.length, 1);
+  assert.equal((await f.peer.acquireDefaultSelection()).selection.revisionId, 'revision-1');
 });

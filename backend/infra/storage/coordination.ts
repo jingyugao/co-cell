@@ -10,6 +10,7 @@ export interface SharedLease {
   readonly [mysqlQuery]?: QueryConnection['query'];
   readonly signal: AbortSignal;
   assertHeld(): void;
+  confirmHeld(): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -199,6 +200,12 @@ export class MySqlCoordinator implements SharedCoordinator {
       void context.with(ROOT_CONTEXT, () => lease.release());
     };
     lease = {
+      async confirmHeld() {
+        lease.assertHeld();
+        // An earlier heartbeat may have been sent before the caller's read.
+        await checkOwnership();
+        lease.assertHeld();
+      },
       async [mysqlQuery](sql, values) {
         // mysql2 may leave a pending command unresolved even after destroy().
         // A shutdown must also skip RELEASE_LOCK queued behind that command.
@@ -241,25 +248,25 @@ export class MySqlCoordinator implements SharedCoordinator {
       },
     };
     let reusable = false;
+    const checkOwnership = async () => {
+      try {
+        const heartbeatQuery = lease[mysqlQuery]!('SELECT IS_USED_LOCK(?) AS owner_id, CONNECTION_ID() AS connection_id', [lock]);
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        const [rows] = await Promise.race([
+          heartbeatQuery,
+          new Promise<never>((_resolve, reject) => {
+            timeout = setTimeout(() => reject(new Error('timeout')), this.options.heartbeatTimeoutMs ?? Math.max(100, (this.options.heartbeatMs ?? 5_000) * 2));
+            timeout.unref?.();
+          }),
+        ]).finally(() => { if (timeout) clearTimeout(timeout); });
+        const row = (rows as Array<{ owner_id: number | null; connection_id: number }>)[0];
+        if (!row || row.owner_id === null || Number(row.owner_id) !== Number(row.connection_id))
+          lose(new Error('Coordination lease was lost'));
+      } catch { lose(new Error('Coordination lease connection was lost'), true); }
+    };
     heartbeat = setInterval(() => {
       if (!held || checking) return;
-      checking = (async () => {
-        try {
-          const heartbeatQuery = connection.query('SELECT IS_USED_LOCK(?) AS owner_id, CONNECTION_ID() AS connection_id', [lock]);
-          let timeout: ReturnType<typeof setTimeout> | undefined;
-          const [rows] = await Promise.race([
-            heartbeatQuery,
-            new Promise<never>((_resolve, reject) => {
-              timeout = setTimeout(() => reject(new Error('timeout')), this.options.heartbeatTimeoutMs ?? Math.max(100, (this.options.heartbeatMs ?? 5_000) * 2));
-              timeout.unref?.();
-            }),
-          ]).finally(() => { if (timeout) clearTimeout(timeout); });
-          const row = (rows as Array<{ owner_id: number | null; connection_id: number }>)[0];
-          if (!row || row.owner_id === null || Number(row.owner_id) !== Number(row.connection_id))
-            lose(new Error('Coordination lease was lost'));
-        } catch { lose(new Error('Coordination lease connection was lost'), true); }
-        finally { checking = undefined; }
-      })();
+      checking = checkOwnership().finally(() => { checking = undefined; });
     }, this.options.heartbeatMs ?? 5_000);
     heartbeat.unref?.();
     this.leases.add(lease);
@@ -366,6 +373,7 @@ export class MemoryCoordinator implements SharedCoordinator {
     const thisCoordinator = this;
     const lease: ActiveLease = {
       key, signal: controller.signal, controller,
+      async confirmHeld() { lease.assertHeld(); },
       assertHeld() {
         if (!held) throw controller.signal.reason instanceof Error ? controller.signal.reason : new Error('Coordination lease is no longer held');
       },

@@ -255,7 +255,7 @@ export class ImageCatalog {
     if (!image || !version) throw new HttpError(404, '镜像或版本不存在');
     return this.resolveVersion(image, version);
   }
-  private async resolveVersion(image: ManagedImage, version: ManagedImage['versions'][number]): Promise<ProjectImageSelection> {
+  private async activeRevision(version: ManagedImage['versions'][number]) {
     if (version.migrationRequired || !version.revisionId || !version.templateId)
       throw new HttpError(409, '此旧 importedImage 尚未迁移到 Cellbox revision，不能用于新项目');
     if (version.deprecatedAt) throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
@@ -265,6 +265,10 @@ export class ImageCatalog {
       throw new HttpError(502, `Cellbox 版本不匹配，期望 ${version.templateId}/${version.revisionId}，实际 ${remote.templateId}/${remote.id}`);
     if (remote.status !== 'active') throw new HttpError(409, 'Cellbox revision 已退休，请选择生效中的版本');
     if (!isMountedImageRevision(remote, this.profileId)) throw new HttpError(409, '请选择使用挂载式 Guest 的基础镜像版本');
+    return remote;
+  }
+  private async resolveVersion(image: ManagedImage, version: ManagedImage['versions'][number]): Promise<ProjectImageSelection> {
+    const remote = await this.activeRevision(version);
     return { imageId: image.id, imageName: image.name, category: image.category, versionId: version.id,
       version: version.version, templateId: remote.templateId, revisionId: remote.id, image: remote.image };
   }
@@ -355,9 +359,19 @@ export class ImageCatalog {
     const image = images.find(value => value.id === imageId);
     const version = image?.versions.find(value => value.id === versionId);
     if (!image || !version) throw new HttpError(404, '镜像或版本不存在');
-    const selection = await this.resolveVersion(image, version);
+    const remote = await this.activeRevision(version);
+    const generation = remote.generation;
+    if (!Number.isSafeInteger(generation) || generation < 1 || generation >= Number.MAX_SAFE_INTEGER)
+      throw new HttpError(502, 'Cellbox revision generation 无效');
+    // Advance metadata only. A retirement already in flight from a former lock
+    // owner must either win the CAS first or fail with its old generation.
     lease.assertHeld();
-    await this.store.saveDefaultImage({ templateId: selection.templateId!, revisionId: selection.revisionId! }, lease);
+    const updated = await this.client.updateTemplateRevision(remote.id, { expectedGeneration: generation });
+    if (updated.id !== remote.id || updated.templateId !== remote.templateId || updated.image !== remote.image
+        || updated.status !== 'active' || updated.generation !== generation + 1 || !isMountedImageRevision(updated, this.profileId))
+      throw new HttpError(502, 'Cellbox 未确认活动版本的 generation 已更新，默认版本未更改');
+    lease.assertHeld();
+    await this.store.saveDefaultImage({ templateId: remote.templateId, revisionId: remote.id }, lease);
   }
   async setDeprecated(imageId: string, versionId: string, deprecated: boolean): Promise<ManagedImage> {
     return this.changeRevision(imageId, lease => this.updateDeprecated(imageId, versionId, deprecated, lease));
@@ -373,6 +387,9 @@ export class ImageCatalog {
     const remote = await this.client.getTemplateRevision(version.revisionId);
     if (remote.id !== version.revisionId || remote.templateId !== version.templateId)
       throw new HttpError(502, `Cellbox 版本不匹配，期望 ${version.templateId}/${version.revisionId}，实际 ${remote.templateId}/${remote.id}`);
+    // A disconnected writer may read the successor's generation before its
+    // heartbeat notices. Verify ownership on the lock connection after the GET.
+    if (deprecated && !this.options.defaultRevisionId) await lease.confirmHeld();
     lease.assertHeld();
     const updated = await this.client.updateTemplateRevision(remote.id, {
       status: deprecated ? 'retired' : 'active', expectedGeneration: remote.generation,

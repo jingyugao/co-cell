@@ -362,3 +362,28 @@ test('MySQL run rejects an action result if its lease was lost before completion
   assert.ok(checks > 0);
   await coordinator.close();
 });
+
+test('shutdown discards the connection during an unacknowledged ownership check', async () => {
+  let entered!: () => void;
+  const checking = new Promise<void>(resolve => { entered = resolve; });
+  let releases = 0;
+  const coordinator = new MySqlCoordinator('mysql://localhost/test', {
+    heartbeatMs: 60_000,
+    connectionFactory: async () => ({
+      async query(sql) {
+        if (sql.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+        if (sql.includes('IS_USED_LOCK')) { entered(); return new Promise(() => {}); }
+        releases++;
+        return [[{ released: 1 }], []];
+      },
+      async end() {},
+    }),
+  });
+  const lease = await coordinator.tryAcquire('images:default-revision');
+  assert.ok(lease);
+  const pending = lease.confirmHeld();
+  await checking;
+  await coordinator.close();
+  assert.equal(releases, 0);
+  await assert.rejects(pending, /Coordinator is closed/);
+});

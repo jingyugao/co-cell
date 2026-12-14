@@ -421,13 +421,19 @@ try {
       const origin = serverOrigin(server ?? process.env.COCELL_SERVER_URL);
       return (path, body) => operatorRequest(origin, path, body, signal);
     });
+  } else if (process.argv[2] === 'up' && process.argv[3] === '--cellbox') {
+    if (process.argv.length !== 4) throw new Error('用法：cocell up --cellbox');
+    const { hostCommands } = await import('./connector-execution.ts');
+    const { runCellbox } = await import('../deploy/box-wrap/harness-entry.mjs');
+    const connector = await import('../deploy/box-wrap/cellbox-connector.mjs');
+    process.exitCode = await runCellbox(await hostCommands(), connector);
   } else if (process.argv[2] === 'project') {
     await runProjectCommand(process.argv.slice(3));
   } else {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
       options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell --version\ncocell doctor [--server URL] (仅本机检查)\ncocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp + '\n' + sessionHelp);
+    if (values.help) console.log('cocell --version\ncocell doctor [--server URL] (仅本机检查)\ncocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell up --cellbox (仅供已绑定的受管 Box 启动)\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp + '\n' + sessionHelp);
     else if (command === 'doctor' && !path && !values.name) await doctor(values.server);
     else if (command === 'connect' && !path && !values.name) {
       if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');

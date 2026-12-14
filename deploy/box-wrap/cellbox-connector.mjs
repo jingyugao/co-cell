@@ -60,7 +60,7 @@ async function httpResult(response) {
   return { status: response.status, headers, body: Buffer.concat(parts, length).toString('base64') };
 }
 
-function connect(config, { codexUrl, claudeUrl, signal, onHealthy }) {
+function connect(config, { codexUrl, claudeUrl, signal, onHealthy, canOpen, onDisconnect }) {
   const socket = new WebSocket(gatewayAddress(config.url), wire.subprotocol, {
     headers: { Authorization: 'Bearer ' + config.credential }, maxPayload: wire.maxFrameBytes,
     handshakeTimeout: wire.openMs, perMessageDeflate: false,
@@ -78,6 +78,7 @@ function connect(config, { codexUrl, claudeUrl, signal, onHealthy }) {
       clearInterval(heartbeat);
       for (const channel of channels.values()) channel.close();
       channels.clear();
+      if (healthy) onDisconnect?.();
       resolve(healthy);
     });
     if (signal.aborted) stop();
@@ -168,7 +169,7 @@ function connect(config, { codexUrl, claudeUrl, signal, onHealthy }) {
       const existing = channels.get(id);
       if (frame.type === 'open') {
         if (existing) { stop(); return; }
-        if (channels.size >= wire.maxChannels) send({ type: 'closed', code: 'RUNTIME_BUSY' }, id);
+        if ((canOpen && (!healthy || !canOpen())) || channels.size >= wire.maxChannels) send({ type: 'closed', code: 'RUNTIME_BUSY' }, id);
         else if (frame.service === 'codex-ws') openCodex(id, frame.protocols);
         else openClaude(id, frame.request);
       } else if (frame.type === 'cancel' && existing) finish(id, existing);
@@ -180,7 +181,7 @@ function connect(config, { codexUrl, claudeUrl, signal, onHealthy }) {
 export async function runBoxConnector({ boxId, signal, sharedDirectory,
   credential = signal => readBoxCredential(boxId, sharedDirectory, signal),
   codexUrl = 'ws://127.0.0.1:4500', claudeUrl = 'http://127.0.0.1:4501',
-  log = () => {}, onHealthy,
+  log = () => {}, onHealthy, canOpen, onDisconnect,
 }) {
   // Unassigned Warm Boxes have no bound identity and never consult the slot.
   if (!isBoxId(boxId)) return;
@@ -190,7 +191,7 @@ export async function runBoxConnector({ boxId, signal, sharedDirectory,
       const config = await credential(signal);
       if (!config) { await delay(5_000, undefined, { signal }); continue; }
       signal.throwIfAborted();
-      if (await connect(config, { codexUrl, claudeUrl, signal, onHealthy })) backoff = 500;
+      if (await connect(config, { codexUrl, claudeUrl, signal, onHealthy, canOpen, onDisconnect })) backoff = 500;
       if (!signal.aborted) log('Box Connector disconnected; retrying');
     } catch {
       if (!signal.aborted) log('Box Connector unavailable; retrying');

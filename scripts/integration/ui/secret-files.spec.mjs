@@ -197,6 +197,7 @@ test('opening and closing a script preview from the tool editor preserves the un
   await toolScriptPage(page, { tools: [tool], onDefinitionWrite: body => saved.push(body) });
   await page.getByRole('article', { name: tool.name, exact: true }).getByRole('button', { name: '编辑', exact: true }).click();
   const editor = page.getByRole('dialog', { name: `编辑工具：${tool.name}`, exact: true });
+  await expect(editor.getByLabel('执行时限（毫秒）')).toHaveCount(0);
   const draftArgs = '["--draft-option"]';
   await editor.getByRole('textbox', { name: '启动参数（JSON 字符串数组）', exact: true }).fill(draftArgs);
   await editor.getByRole('textbox', { name: '主凭据文件路径', exact: true }).fill('.fixture/draft-config');
@@ -211,6 +212,7 @@ test('opening and closing a script preview from the tool editor preserves the un
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0].args).toEqual(['--draft-option']);
   expect(saved[0].credentialPath).toBe('.fixture/draft-config');
+  expect(saved[0].timeoutMs).toBe(tool.timeoutMs);
 });
 
 test('shared script usage lists each referencing tool and hook purpose', async ({ page, ui }) => {

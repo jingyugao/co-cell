@@ -48,6 +48,17 @@ if(args.includes('fail')){process.stderr.write('native failure\\n');process.exit
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('a legacy tool deadline does not interrupt an authorized command', { timeout: 5000 }, async () => {
+  const listeners = process.listenerCount('SIGTERM');
+  const result = await runProtectedTool('fixture', [], {
+    config, agentHome: tmpdir(),
+    fetch: async () => Response.json({ tool: 'fixture', args: [], home: '/home/debug',
+      execution: execution({ executable: 'sh', args: ['-c', 'sleep 0.25; exit 17'], timeoutMs: 100 }) }),
+  });
+  assert.equal(result, 17);
+  assert.equal(process.listenerCount('SIGTERM'), listeners);
+});
+
 test('dynamic execution metadata and credential paths are validated before spawn', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-tool-boundary-'));
   const binaryRoot = join(root, 'bin'); await mkdir(binaryRoot);

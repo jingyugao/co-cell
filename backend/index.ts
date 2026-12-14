@@ -45,7 +45,7 @@ import { NotificationStore } from './notifications/store.js';
 import { createApp } from './app.js';
 import { SessionManager } from './sessions/manager.js';
 import { centralSettings, CentralRuntime } from './execution/central.js';
-import { enableCentralEngines } from './sandboxes/central-runtime.js';
+import { enableCentralEngines, selectedExecution } from './sandboxes/central-runtime.js';
 import { ContainerCodexRuntime } from './execution/container-runtime.js';
 import { AppServerReader } from './execution/app-server-reader.js';
 import { HostGateway } from './host-runtimes/gateway.js';
@@ -209,7 +209,8 @@ async function createCellbox() {
   const appServerReader: AppServerReader = new AppServerReader(id => cellboxRuntime.appServer(id),
     error => { void runtimeLog.write({ event: 'sandbox.access_release_failed', error }); }, multiApi ? 0 : undefined);
   const runtimePolicy = central && { centralRuntime: central.includes,
-    isCentralBox: (boxId: string): boolean => manager.isCentralBox(boxId) };
+    isCentralBox: (boxId: string): boolean => manager.isCentralBox(boxId),
+    preserveOnConnect: (boxId: string) => manager.isCompletedBox(boxId) };
   const cellboxRuntime=new CellboxRuntimeIntegration({...runtimePolicy,agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,
     extensions: [{ name: 'native-app-server-connections', pre: async context => {
       if (context.sandboxId && ['pause', 'checkpoint', 'destroy'].includes(context.action)) {
@@ -261,7 +262,10 @@ async function createCellbox() {
     resolveProject: async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
     logger: runtimeLog, baseUrl: process.env.OPENAI_BASE_URL, modelConfig, configOverrides,
     appServer, appServerReader, connector: boxConnector, paths:CELLBOX_PRODUCT_PATHS, prepareRemote:(handle,target,signal,info)=>cellboxRuntime.prepare(handle,target,signal,info),
-    upgradeHarness: (id, revision) => cellboxRuntime.upgradeHarness(id, revision),
+    upgradeHarness: async (id, revision) => {
+      if (manager.isCompletedBox(id) && manager.isCentralBox(id)) await appServerReader.closeIdle(id);
+      return cellboxRuntime.upgradeHarness(id, revision);
+    },
     remoteArchives:cellboxRuntime.remoteArchives,
     serviceAccess:(id:string,port:number)=>cellboxProvider.getServiceAccess(id,port) });
   const archivedReclaimAfterMs = Number(process.env.SANDBOX_ARCHIVED_RECLAIM_AFTER_MS ?? 24 * 60 * 60 * 1000);
@@ -277,7 +281,7 @@ async function createCellbox() {
     connect(manager: SessionManager) {
       const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session),
         (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal), (id, path, request) => boxConnector.claude(id, path, request));
-      if (centralRuntime) manager.setCentralRuntime(centralRuntime);
+      if (centralRuntime) manager.setCentralRuntime(centralRuntime, id => selectedExecution(sharedDataRoot, id));
       manager.setClaudeRuntime(claude);
       manager.setAgentModels(agentModels);
       manager.setProjectFileReader(createProjectFileReader(cellboxProvider.client, (project, path, request) =>
@@ -303,7 +307,7 @@ async function createCellbox() {
       const reconcileProjects = async () => {
         await manager.refreshSharedState();
         for (const project of manager.listProjects()) {
-          if (project.status === 'archived' || !project.sandbox) continue;
+          if (project.status !== 'active' || !project.sandbox || project.workspaceId || project.executionMode !== 'sandbox') continue;
           const reconcile = async () => {
             await manager.refreshSharedState();
             if (manager.list().some(session => session.projectId === project.id && session.status === 'running')) return;

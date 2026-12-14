@@ -13,6 +13,7 @@ import type { BoxConnectorRuntime } from '../host-runtimes/box-runtime.js';
 import type { SharedCoordinator } from '../infra/storage/coordination.js';
 
 export interface SandboxRuntimeConfigOptions extends CentralPolicy {
+  preserveOnConnect?: (boxId: string) => boolean;
   agentRuntime?: AgentRuntime;
   provider: CellboxSandboxProvider;
   credentialSlots?: Record<string, string>;
@@ -52,6 +53,8 @@ export class SandboxRuntimeConfig {
       if (context.sandboxId && !this.central(context)) await this.options.agentRuntime?.requireInstalled(context.sandboxId);
     },
     post: async context => {
+      // A file download or preview must not replace a completed project's workload.
+      if (context.action === 'connect' && context.sandboxId && this.options.preserveOnConnect?.(context.sandboxId)) return;
       if (['create', 'connect', 'restore', 'reconcile'].includes(context.action)) await this.sync(context);
       if (context.action === 'resume' && context.sandboxId && (this.central(context) || await this.options.connector?.binding(context.sandboxId)))
         await this.sync(context);

@@ -231,15 +231,32 @@ export class SessionManager {
   supportsCentralRuntime(id: string) {
     // Provisioning and explicit restores select an engine before publishing the new Box.
     const project = this.projects.find(id);
+    const mode = project?.sandbox && this.completedBoxes.get(project.sandbox.id);
     return Boolean(project && project.executionMode === 'sandbox' && !project.workspaceId
-      && project.name.trim().toLowerCase() !== 'system');
+      && project.name.trim().toLowerCase() !== 'system' && mode !== 'legacy' && mode !== 'unknown');
   }
   isCentralBox(boxId: string) {
     return this.projects.list().some(project => project.executionMode === 'sandbox'
       && project.sandbox?.id === boxId && this.central?.includes(project.id));
   }
   private central?: CentralRuntime;
-  setCentralRuntime(runtime: CentralRuntime) { this.central = runtime; }
+  private readonly completedBoxes = new Map<string, 'central' | 'legacy' | 'unknown'>();
+  private selectedExecution?: (boxId: string) => Promise<boolean>;
+  setCentralRuntime(runtime: CentralRuntime, selectedExecution?: (boxId: string) => Promise<boolean>) {
+    this.central = runtime;
+    this.selectedExecution = selectedExecution;
+  }
+  isCompletedBox(id: string) { return this.completedBoxes.has(id); }
+
+  private async rememberCompletedBox(project: Project) {
+    if (project.status !== 'completed' || !project.sandbox || !this.selectedExecution || !this.central?.includes(project.id)) return;
+    const box = project.sandbox.id;
+    try { this.completedBoxes.set(box, await this.selectedExecution(box) ? 'central' : 'legacy'); }
+    catch (error) {
+      this.completedBoxes.set(box, 'unknown');
+      void this.logger?.write({ event: 'sandbox.completed_selector_unavailable', projectId: project.id, error });
+    }
+  }
   private centralSession(session: Session) {
     return session.settings.executionMode === 'sandbox' && session.projectId && this.central?.includes(session.projectId) ? this.central : undefined;
   }
@@ -468,6 +485,8 @@ export class SessionManager {
   async init() {
     await this.state.init(Boolean(this.sandbox));
     await this.projects.init(Boolean(this.sandbox));
+    // Resolve the actual execution authority before hydrating sessions or sweeping old projects.
+    if (this.selectedExecution) for (const project of this.projects.list()) await this.rememberCompletedBox(project);
     for (const stored of await this.state.listSessions()) {
       const session = this.externalSession(stored) ? sessionMetadata(stored) : stored;
       this.savedSessions.set(session.id, structuredClone(session));
@@ -2155,11 +2174,39 @@ export class SessionManager {
       // A restore-to-active request must serialize with automatic archival,
       // including across API replicas. Ordinary metadata edits remain available.
       await this.withProjectOperation(id, async () => {
-        await this.projects.update(id, input);
+        const previous = this.projects.get(id);
+        if (previous.status === 'completed' && input.status === 'active' && previous.sandbox) {
+          await this.reactivateCompletedBox(previous);
+        }
+        const current = await this.projects.update(id, input);
+        if (previous.sandbox && current.status === 'active') this.completedBoxes.delete(previous.sandbox.id);
+        if (previous.status !== 'completed') await this.rememberCompletedBox(current);
       });
       return this.readProject(id);
     }
     return this.updateProjectLocal(id, input);
+  }
+
+  private async reactivateCompletedBox(project: Project) {
+    const id = project.sandbox!.id;
+    const mode = this.completedBoxes.get(id);
+    if (!mode || mode === 'central') return;
+    if (mode === 'unknown') {
+      // An explicit retry can recover after the mount or a lost switch response is resolved.
+      let central;
+      try { central = await this.selectedExecution!(id); }
+      catch { throw new HttpError(409, '无法确认已完成项目的运行版本'); }
+      this.completedBoxes.set(id, central ? 'central' : 'legacy');
+    }
+    const box = await querySandbox(this.sandbox, project.sandbox!);
+    if (box.status === 'paused' || box.phase === 'failed' || box.phase === 'deleted') return;
+    if (box.status !== 'ready' || !this.sandbox?.upgradeHarness || await this.sandboxBusy(project))
+      throw new HttpError(409, '项目中仍有运行中的任务或无法切换执行服务');
+    await this.assertClaudeProjectIdle(project);
+    // Paused Boxes switch on resume. A running Box must switch before admitting a central session.
+    this.completedBoxes.set(id, 'central');
+    try { await this.sandbox.upgradeHarness(id); }
+    catch (error) { this.completedBoxes.set(id, 'unknown'); throw error; }
   }
 
   private async updateProjectLocal(id: string, input: ProjectUpdate): Promise<ProjectSummary> {
@@ -2376,11 +2423,14 @@ export class SessionManager {
 
   private async sandboxBusy(project: Project) {
     if (!project.sandbox) return false;
+    if (this.completedBoxes.get(project.sandbox.id) === 'unknown') return true;
     if (this.central?.includes(project.id)) return this.central.busy(project.id, project.sandbox.id);
     return !this.sandbox?.hasActiveThreads || await this.sandbox.hasActiveThreads(project.sandbox);
   }
 
   private async assertClaudeProjectIdle(project: Project): Promise<void> {
+    if (project.sandbox && this.completedBoxes.get(project.sandbox.id) === 'unknown')
+      throw new HttpError(409, '无法确认已完成项目的运行版本');
     if (this.central?.includes(project.id)) {
       if (await this.sandboxBusy(project)) throw new HttpError(409, '项目中仍有运行中的任务');
       return;

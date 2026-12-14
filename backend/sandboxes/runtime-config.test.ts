@@ -9,6 +9,7 @@ import { SandboxLifecycle } from '@co-cell/sandbox';
 import type { CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import { CellboxError } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import type { SecretService } from '../secrets/service.js';
+import { selectedExecution } from './central-runtime.js';
 import { SandboxRuntimeConfig } from './runtime-config.js';
 import type { BoxConnectorRuntime } from '../host-runtimes/box-runtime.js';
 import type { BoxCredential, BoxRoute } from '../../protocol/cellbox-connector.mjs';
@@ -389,11 +390,16 @@ test('central projects pin only the executor, activate staged boxes and retry fa
   } });
   const lifecycle = new SandboxLifecycle([new SandboxRuntimeConfig({ ...fake.options, sharedDataRoot: shared,
     centralRuntime: project => project === 'project-one',
+    preserveOnConnect: boxId => boxId === id,
     agentRuntime: { install: assert.fail, selectForBox: assert.fail, requireInstalled: assert.fail } as never,
   }).extension]);
   const context = { resourceKey: 'project:project-one', sandboxId: id };
   await lifecycle.run({ ...context, action: 'create' }, async () => {});
+  assert.equal(await selectedExecution(shared, id), true);
   await writeFile(pin, 'b'.repeat(64));
+  await assert.rejects(selectedExecution(shared, id), /ENOENT/);
+  await lifecycle.run({ ...context, action: 'connect' }, async () => {});
+  assert.equal(await readFile(pin, 'utf8'), 'b'.repeat(64));
   await assert.rejects(fake.reconcile(lifecycle), (error: Error) => error.cause instanceof Error && error.cause.message === 'lost switch response');
   fail = false;
   await lifecycle.run({ ...context, action: 'resume' }, async () => {});
@@ -413,6 +419,7 @@ test('central projects pin only the executor, activate staged boxes and retry fa
   phase = 'staged';
   await lifecycle.run({ ...context, action: 'create', metadata: { deferAgentInstall: 'true' } }, async () => {});
   assert.equal((await readFile(pin, 'utf8')).trim(), engine);
+  assert.equal(await selectedExecution(shared, id), false);
   await lifecycle.run({ ...context, action: 'restore' }, async () => {});
   await lifecycle.run({ ...context, resourceKey: 'project:project-one:oss-restore:example', action: 'activate' }, async () => {
     assert.equal((await readFile(pin, 'utf8')).trim(), revision);

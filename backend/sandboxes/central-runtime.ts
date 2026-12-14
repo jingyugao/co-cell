@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +17,23 @@ export function usesCentralRuntime(policy: CentralPolicy, id: string, ownerKey?:
   // A staged restore candidate isn't the project's active Box yet.
   const project = /^project:([^:]+)/.exec(ownerKey ?? '')?.[1];
   return Boolean(policy.isCentralBox?.(id) || project && policy.centralRuntime?.(project));
+}
+
+// A completed Box may still use the full Harness, or an older exec-only revision.
+export async function selectedExecution(shared: string, boxId: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(boxId)) throw new Error('Invalid Box ID');
+  const revision = await readFile(join(shared, 'harness', 'boxes', boxId), 'utf8').then(value => value.trim()).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (revision === undefined) { await requireHarnessRelease(shared); return false; }
+  if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error('Invalid Harness revision');
+  try { await access(join(shared, 'harness', 'versions', revision, 'exec-only.mjs'), constants.R_OK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    await requireHarnessRelease(shared, revision);
+    return false;
+  }
+  return true;
 }
 
 async function executionRelease(shared: string) {

@@ -93,6 +93,15 @@ Cellbox 不管理业务任务、对话、Skill 或项目语义；CoCell 不重�
 
 统一 Agent 构建、多 Binding 和热替换能力仍在持续演进；当前交付状态以实际实现和测试记录为准。
 
+### 已绑定 Box 的可选启动方式
+
+专用 Linux 镜像可在 `agent.yaml` 的 `spec.cmd` 指向自备入口，由入口执行 `exec /path/to/cocell up --cellbox`。使用与 Host 相同的 CLI 包，直接指定包内脚本或安装后的绝对路径，避免命中旧的同名工具。默认模板仍使用 `co-cell serve`。
+
+- 保留控制端的受管安装流程和只读挂载。激活前需要完成 Agent 安装、共享 `runtime/config.json`、Box 绑定标记和 Guest 保护槽 `@connector` 的分发。无需 `register`，不要传入 Host 配对码、操作员令牌或 `--server`。
+- 使用独立的非 root 用户环境，设置 `HOME=/home/agent`，工作区为 `$HOME/workspace`。准备 Node.js 22.18+，将原生 `codex`、`claude` 和 `claude-agent-acp` 放入可信 PATH。新 HOME 使用 APM 时，安装前先执行 `mkdir -p "$HOME/workspace/.cocell/codex" && ln -sT "$HOME/workspace/.cocell/codex" "$HOME/.codex"`。APM 可能已创建空目录，此时仅在确认属于本次安装后用 `rmdir "$HOME/.codex"` 移除空目录再创建链接。保留已有用户配置。
+- CLI 先等 Gateway 认证心跳，再启动仅监听 Box 内回环的 Codex 与 ACP 服务。引擎就绪后才接收通道并写入 Guest 指定的 ready 文件。保留 Box 项目身份和已有生命周期，缺少绑定时直接退出。
+- 该入口不安装工具、登录环境或凭据。需要 Codex 受管提供商密钥、原有工具初始化、未绑定的预热 Box 时，请继续使用 `co-cell serve`。遇到不支持的 Codex 凭据配置会拒绝启动，不会自动切换入口。
+
 ## 一个项目如何使用 CoCell
 
 1. **创建项目**：填写目标或关联需求，准备项目知识与工具配置。

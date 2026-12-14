@@ -90,4 +90,10 @@ test('real CLI, local supervisor and operator Box routes preserve execution iden
     JSON.parse(error.stdout).state === 'unknown' && !error.stderr.includes('sensitive'));
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1].argv, ['lost', 'a b']);
+
+  // Even a loopback operator endpoint must not grant a local shell in remote mode.
+  await writeFile(join(env.COCELL_CONNECTOR_HOME, 'remote-boxes.json'), JSON.stringify({
+    cellboxUrl: 'http://127.0.0.1:8090', projects: { [local.id]: { boxId: 'box-a', cwd: '/workspace' } },
+  }), { mode: 0o600 });
+  await assert.rejects(run(local.id, '--json', '--', 'true'), /禁止 --proj 本机执行/);
 });

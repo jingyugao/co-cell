@@ -18,6 +18,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const envNames = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL']);
+const remoteEnv = new Set(['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy']);
 const effortLevels = new Set(['default', 'low', 'medium', 'high', 'xhigh', 'max']);
 const permissionModes = new Set(['default', 'acceptEdits', 'plan', 'bypassPermissions']);
 const timestamp = () => new Date().toISOString();
@@ -25,12 +27,16 @@ const latestForegroundTurn = turns => turns.findLast(turn => turn.turnOrigin !==
 const inputText = value => [{ type: 'text', text: value }];
 const failure = (status, message, code) => Object.assign(new Error(message), { status, code });
 
-/** The process lives in the Box and owns the adapter independently of HTTP clients. */
+/** The Box or Host Connector owns this adapter independently of HTTP clients. */
 export async function startClaudeAcpHost({ directory, workspace, agentHome, sharedDirectory, command = 'claude-agent-acp', claude, agentModel,
-  host = '127.0.0.1', port = 4501, localToken } = {}) {
+  host = '127.0.0.1', port = 4501, localToken, remote } = {}) {
   if (!directory || !isAbsolute(directory)) throw new Error('An absolute ACP state directory is required');
   const local = localToken !== undefined;
-  const configDirectory = local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
+  if (remote && !local) throw new Error('Remote Claude execution requires a local Connector');
+  const configDirectory = remote ? join(directory, '.claude')
+    : local ? resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : join(dirname(directory), 'claude');
+  // Keep the binding fixed across worker restarts and pass only the MCP fields.
+  const target = remote && Object.freeze({ boxId: remote.boxId, cwd: remote.cwd, cellboxUrl: remote.cellboxUrl });
   const readNotifications = createClaudeNotificationReader(configDirectory);
   const readHistory = createClaudeHistoryReader(configDirectory);
   const background = createClaudeBackgroundTasks({ workspace, configDirectory, command: claude,
@@ -222,10 +228,16 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
   }
   function workerEnv(extra, managed = false) {
     if (extra !== undefined && (!extra || typeof extra !== 'object' || Array.isArray(extra))) throw failure(400, '模型配置无效');
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('CODEX_') && !key.startsWith('CELLBOX_') && !key.startsWith('COCELL_') && !key.startsWith('OPENAI_') && !key.startsWith('ANTHROPIC_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' && key !== 'NODE_OPTIONS' && key !== 'NODE_PATH' && key !== 'LD_PRELOAD' && key !== 'LD_LIBRARY_PATH'));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      remote ? remoteEnv.has(key) : !key.startsWith('CODEX_') && !key.startsWith('CELLBOX_') && !key.startsWith('COCELL_') && !key.startsWith('OPENAI_') && !key.startsWith('ANTHROPIC_') && key !== 'CLAUDE_CODE_OAUTH_TOKEN' && key !== 'NODE_OPTIONS' && key !== 'NODE_PATH' && key !== 'LD_PRELOAD' && key !== 'LD_LIBRARY_PATH'));
     if (agentHome) env.HOME = agentHome;
+    if (remote) {
+      env.HOME = directory;
+      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+      env.ENABLE_TOOL_SEARCH = 'false';
+    }
     if (claude) env.CLAUDE_CODE_EXECUTABLE = claude;
-    if (process.env.COCELL_HARNESS_BIN) env.COCELL_HARNESS_BIN = process.env.COCELL_HARNESS_BIN;
+    if (!remote && process.env.COCELL_HARNESS_BIN) env.COCELL_HARNESS_BIN = process.env.COCELL_HARNESS_BIN;
     if (sharedDirectory) env.PATH = sharedToolPath(sharedDirectory, env.PATH);
     env.CLAUDE_CONFIG_DIR = configDirectory;
     if (local && !managed) for (const key of [...envNames, 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODEL_OPTION', 'CLAUDE_CODE_OAUTH_TOKEN']) {
@@ -472,17 +484,36 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     worker = createWorker(state, env);
     worker.ready = (async () => {
     try {
-      await worker.rpc('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } }, clientInfo: { name: 'cocell', version: '1' } });
+      const initialized = await worker.rpc('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } }, clientInfo: { name: 'cocell', version: '1' } });
+      // Older ACP agents can silently ignore the SDK tool restrictions in _meta.
+      // Check before creating or loading a session, even in bypassPermissions mode.
+      if (remote) {
+        const info = initialized?.agentInfo;
+        const version = /^(\d+)\.(\d+)\.(\d+)$/.exec(info?.version);
+        if (info?.name !== '@agentclientprotocol/claude-agent-acp' || !version ||
+            (Number(version[1]) === 0 && Number(version[2]) < 109))
+          throw new Error('远程 Claude 需要 @agentclientprotocol/claude-agent-acp 0.109.0 或更新版本');
+      }
       const mcpServers = [{ name: 'cocell-user-input', command: process.execPath, args: import.meta.cocellBundle ? [process.argv[1], '--internal-questions'] : [join(here, 'questions.mjs')], env: [
         { name: 'COCELL_QUESTION_URL', value: `http://127.0.0.1:${server.address().port}/internal/questions/${state.id}` },
         { name: 'COCELL_QUESTION_TOKEN', value: worker.token },
       ] }];
+      const session = { cwd: state.cwd, mcpServers };
+      if (target) {
+        mcpServers.push({ name: 'cellbox', command: process.execPath,
+          args: import.meta.cocellBundle ? [process.argv[1], '--internal-cellbox-mcp'] : [join(here, 'cellbox-mcp.mjs')],
+          env: [{ name: 'COCELL_MCP_BOX', value: JSON.stringify(target) }] });
+        session._meta = { claudeCode: { options: {
+          tools: [], settingSources: [], strictMcpConfig: true,
+          systemPrompt: 'Work only in the remote Cellbox sandbox via the cellbox MCP tools. Use sandbox_id=current. Remote workspace: ' + target.cwd,
+        } } };
+      }
       if (state.threadId) {
         if (local) await locked(state.id, () => requireTerminalIdle(state));
-        await worker.rpc('session/load', { sessionId: state.threadId, cwd: state.cwd, mcpServers });
+        await worker.rpc('session/load', { sessionId: state.threadId, ...session });
         worker.sessionId = state.threadId;
       } else {
-        const created = await worker.rpc('session/new', { cwd: state.cwd, mcpServers });
+        const created = await worker.rpc('session/new', session);
         if (!created?.sessionId) throw new Error('Claude ACP 未返回会话 ID');
         worker.sessionId = created.sessionId;
         await locked(state.id, async () => {
@@ -667,7 +698,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       const { model } = await readClaudeModelSettings(configDirectory);
       return { model, supportsPermissionModes: true };
     }
-    if (local && req.method === 'POST' && url.pathname === '/conversations/list') {
+    if (local && !remote && req.method === 'POST' && url.pathname === '/conversations/list') {
       const body = await requestBody(req);
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'cursor')) throw failure(400, '请求格式无效');
       return nativeConversations(body.cursor);
@@ -832,12 +863,12 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
     const body = await requestBody(req, group === 'sessions' && action === 'stop');
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure(400, '请求格式无效');
     if (group === 'sessions' && action === 'reattach') {
-      if (!local) throw failure(404, '未找到');
+      if (!local || remote) throw failure(404, '未找到');
       if (Object.keys(body).length !== 1 || typeof body.terminateExternal !== 'string' ||
         !/^[a-f0-9]{64}$/.test(body.terminateExternal)) throw failure(400, '结束 Claude 进程的确认凭据无效');
       return locked(id, () => reattach(sessions.get(id), body.terminateExternal));
     }
-    if (local && group === 'sessions' && action === 'import') {
+    if (local && !remote && group === 'sessions' && action === 'import') {
       if (Object.keys(body).some(key => key !== 'sourceNativeId')) throw failure(400, '请求格式无效');
       const nativeId = body.sourceNativeId;
       ensureId(nativeId);

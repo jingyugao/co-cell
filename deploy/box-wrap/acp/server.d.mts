@@ -9,6 +9,7 @@ export interface ClaudeAcpHostOptions {
   host?: string;
   port?: number;
   localToken?: string;
+  remote?: { boxId: string; cwd: string; cellboxUrl: string };
 }
 
 export function startClaudeAcpHost(options: ClaudeAcpHostOptions): Promise<{ port: number; close(): Promise<void> }>;

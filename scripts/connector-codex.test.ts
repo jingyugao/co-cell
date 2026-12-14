@@ -28,6 +28,7 @@ class AppServer extends EventEmitter {
   turnError?: Error;
   async request(method: string, params: any) {
     this.requests.push({ method, params });
+    if (method === 'environment/status') return { status: 'ready' };
     if (method === 'model/list') return params.cursor ? { data: [{ model: 'alternate-model', isDefault: false }] }
       : { data: [{ model: 'local-model', isDefault: true }, { model: 'hidden-model', hidden: true }], nextCursor: 'second' };
     if (method === 'thread/list') return { data: [
@@ -293,4 +294,68 @@ test('Claude pagination is opt-in and an old connector response remains readable
     await connector.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('remote Codex keeps same-path Box threads separate across create, cold resume and active steering', async () => {
+  const client = new AppServer();
+  const codex = Reflect.construct(ConnectorCodex, [client, undefined, true]) as ConnectorCodex;
+  const a = codex.forBox({ boxId: 'one', cwd, execServerUrl: 'ws://127.0.0.1:8111/' });
+  const b = codex.forBox({ boxId: 'two', cwd, execServerUrl: 'ws://127.0.0.1:8112/' });
+  const request = client.request.bind(client);
+  let selected: any;
+  client.request = async (method, params) => {
+    const response = await request(method, params);
+    if (method === 'thread/start') {
+      selected = params.environments;
+      return { thread: { id: nativeId, cwd, environments: selected } };
+    }
+    if (method === 'thread/resume') return { thread: { id: nativeId, cwd, modelProvider: 'native', environments: [] } };
+    if (method === 'thread/settings/update') client.status = 'idle';
+    if (response.thread && client.status !== 'notLoaded') Object.assign(response.thread, { environments: selected });
+    return response;
+  };
+  await assert.rejects(codex.create(cwd), { code: 'WORKSPACE_DENIED' });
+  await a.create(cwd);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].cwd, cwd);
+  assert.equal(selected[0].environmentId, client.requests.find(call => call.method === 'environment/add')?.params.environmentId);
+  await a.submit(cwd, nativeId, 'first');
+  for (const method of ['thread/settings/update', 'turn/start'])
+    assert.deepEqual(client.requests.find(call => call.method === method)?.params.environments, selected);
+  client.status = 'active';
+  await assert.rejects(b.submit(cwd, nativeId, 'wrong'), { code: 'WORKSPACE_DENIED' });
+  await assert.rejects(b.history(cwd, nativeId), { code: 'WORKSPACE_DENIED' });
+  await assert.rejects(a.discover(cwd), { code: 'WORKSPACE_DENIED' });
+  await assert.rejects(a.validateImport(cwd, nativeId), { code: 'WORKSPACE_DENIED' });
+  assert.ok(!client.requests.some(call => call.method === 'turn/steer' || call.method === 'thread/list'));
+  assert.equal(await a.submit(cwd, nativeId, 'follow up'), 'turn');
+  assert.equal(client.listenerCount('request'), 1);
+  assert.equal(client.requests.filter(call => call.method === 'environment/add').length, 1);
+});
+
+test('remote Codex never dispatches to a missing executor or accepts a local environment', async () => {
+  const client = new AppServer();
+  const codex = Reflect.construct(ConnectorCodex, [client, undefined, true]) as ConnectorCodex;
+  const a = codex.forBox({ boxId: 'one', cwd, execServerUrl: 'ws://127.0.0.1:8111/' });
+  let started = false;
+  let offline = true;
+  let disconnected = false;
+  const request = client.request.bind(client);
+  client.request = async (method, params) => {
+    const response = await request(method, params);
+    if (disconnected && method === 'environment/status') return { status: 'disconnected' };
+    if (offline && method === 'environment/add') throw new Error('unreachable');
+    if (method === 'thread/resume') Object.assign(response.thread!, { environments: [{ environmentId: 'local', cwd }] });
+    return response;
+  };
+  await assert.rejects(a.create(cwd, () => { started = true; }));
+  assert.equal(started, false);
+  assert.ok(!client.requests.some(call => call.method === 'thread/start'));
+  offline = false;
+  disconnected = true;
+  await assert.rejects(a.submit(cwd, nativeId, 'offline'), { code: 'ENGINE_UNAVAILABLE' });
+  assert.ok(!client.requests.some(call => call.method === 'thread/resume'));
+  disconnected = false;
+  await assert.rejects(a.submit(cwd, nativeId, 'never'), { code: 'WORKSPACE_DENIED' });
+  assert.ok(!client.requests.some(call => call.method === 'turn/start'));
 });

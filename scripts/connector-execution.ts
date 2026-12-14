@@ -8,6 +8,7 @@ import { claudeHistoryCursorPrefix, connectorExecution, type executionWorkspace,
 import { claudeBackgroundPath } from '../protocol/claude-background-tasks.ts';
 import { startClaudeAcpHost } from '../deploy/box-wrap/acp/server.mjs';
 import { ConnectorCodex } from './connector-codex.ts';
+import { remoteTarget, type RemoteBoxes } from './connector-remote.ts';
 
 type Workspace = z.infer<typeof executionWorkspace>;
 type Kind = HostExecutionOperation['agentKind'];
@@ -32,6 +33,7 @@ export function visibleHostError(error: unknown): ErrorData {
   if (error instanceof HostOperationError) return { status: error.status, code: error.code, message: error.message };
   const details = error as { status?: number; code?: string } | undefined;
   switch (details?.code) {
+    case 'ENGINE_UNAVAILABLE': return { status: 503, code: details.code, message: '远端执行环境暂不可用' };
     case 'WORKSPACE_DENIED': return { status: 403, code: details.code, message: '原生会话不属于已登记工作目录' };
     case 'SESSION_ACTIVE': return { status: 409, code: details.code, message: '原生会话仍被占用，请结束原 CLI 写入后重试' };
     case 'ACTIVITY_UNKNOWN': return { status: 409, code: details.code, message: '无法确认原生会话已空闲' };
@@ -82,11 +84,15 @@ async function publish(file: string, value: unknown, exclusive = false) {
 }
 
 export class ConnectorExecution {
-  static async create(directory: string) {
+  static async create(directory: string, remote?: RemoteBoxes) {
+    if (remote) {
+      directory = join(directory, 'remote');
+      await mkdir(join(directory, 'codex-home'), { recursive: true, mode: 0o700 });
+    }
     const { codex, acp, claude } = await hostCommands();
     const bindings = join(directory, 'bindings');
     await mkdir(bindings, { recursive: true, mode: 0o700 });
-    return new ConnectorExecution(directory, codex, acp, claude);
+    return new ConnectorExecution(directory, codex, acp, claude, remote);
   }
 
   private codex?: Promise<ConnectorCodex>;
@@ -98,14 +104,36 @@ export class ConnectorExecution {
   private readonly codexCommand?: string;
   private readonly acpCommand?: string;
   private readonly claudeCommand?: string;
+  private readonly remote?: RemoteBoxes;
   readonly engines: Kind[];
 
-  private constructor(directory: string, codexCommand?: string, acpCommand?: string, claudeCommand?: string) {
+  private constructor(directory: string, codexCommand?: string, acpCommand?: string, claudeCommand?: string, remote?: RemoteBoxes) {
+    this.remote = remote;
     this.directory = directory;
     this.codexCommand = codexCommand;
     this.acpCommand = acpCommand;
     this.claudeCommand = claudeCommand;
     this.engines = [...(codexCommand ? ['codex' as const] : []), ...(acpCommand && claudeCommand ? ['claude-code' as const] : [])];
+  }
+
+  acceptsProject(projectId?: string) {
+    return !this.remote || Boolean(projectId && this.remote.projects[projectId]);
+  }
+
+  private async pinTarget(workspace: Workspace, kind: Kind, sessionId: string, endpoint: string, cwd: string) {
+    // Pin before dispatch, including Claude sessions without a native ID and interrupted writes.
+    const file = join(this.directory, 'bindings', 'target-' + sessionId + '.json');
+    const target = { projectId: workspace.projectId, workspaceId: workspace.workspaceId, kind, endpoint, cwd };
+    let saved = await readRecord<typeof target>(file);
+    if (!saved) {
+      try { await publish(file, target, true); return; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        saved = await readRecord<typeof target>(file);
+      }
+    }
+    if (saved?.projectId !== target.projectId || saved.workspaceId !== target.workspaceId ||
+        saved.kind !== kind || saved.endpoint !== endpoint || saved.cwd !== cwd) throw conflict();
   }
 
   private codexClient() {
@@ -115,7 +143,7 @@ export class ConnectorExecution {
       const clear = () => {
         if (this.codexServer === server) this.codexServer = undefined;
       };
-      const server = ConnectorCodex.start(this.codexCommand, clear).catch(error => { clear(); throw error; });
+      const server = ConnectorCodex.start(this.codexCommand, clear, this.remote && join(this.directory, 'codex-home')).catch(error => { clear(); throw error; });
       this.codexServer = server;
     }
     const invalidate = () => {
@@ -126,6 +154,12 @@ export class ConnectorExecution {
     return started;
   }
 
+  private claudeTarget(projectId: string) {
+    if (!this.remote) return;
+    const { boxId, cwd } = this.remote.projects[projectId];
+    return { cellboxUrl: this.remote.cellboxUrl, boxId, cwd };
+  }
+
   private claudeHost(workspace: Workspace) {
     if (!this.acpCommand || !this.claudeCommand) throw unavailable();
     const key = workspace.workspaceId + '-' + workspace.projectId;
@@ -133,6 +167,7 @@ export class ConnectorExecution {
     if (existing) return existing;
     const token = randomBytes(32).toString('base64url');
     const started = startClaudeAcpHost({ directory: join(this.directory, key, 'claude'), workspace: workspace.path,
+      remote: this.claudeTarget(workspace.projectId),
       host: '127.0.0.1', port: 0, command: this.acpCommand, claude: this.claudeCommand, localToken: token })
       .then(runtime => ({ ...runtime, token })).catch(error => { this.claudeHosts.delete(key); throw error; });
     this.claudeHosts.set(key, started);
@@ -226,7 +261,21 @@ export class ConnectorExecution {
   async execute(workspace: Workspace, operation: HostExecutionOperation, signal: AbortSignal) {
     signal.throwIfAborted();
     const kind = operation.agentKind;
+    const target = this.remote && remoteTarget(this.remote, workspace.projectId);
+    if (this.remote && (!target || operation.action === 'discover' || operation.action === 'import' || operation.action === 'claude-reattach'))
+      throw new HostOperationError(403, 'WORKSPACE_DENIED', '远程 Connector 未授权此项目或操作');
     if (!this.engines.includes(kind)) throw unavailable();
+    if (this.remote && target) {
+      const endpoint = kind === 'codex' ? target.execServerUrl : this.remote.cellboxUrl + '/v1/boxes/' + target.boxId;
+      if ('sessionId' in operation) await this.pinTarget(workspace, kind, operation.sessionId, endpoint, target.cwd);
+      const path = kind === 'codex' ? target.cwd : join(this.directory, workspace.workspaceId + '-' + workspace.projectId, 'workspace');
+      if (kind === 'claude-code') await mkdir(path, { recursive: true, mode: 0o700 });
+      workspace = { ...workspace, path };
+    }
+    const codexForWorkspace = async () => {
+      const client = await this.codexClient();
+      return target ? client.forBox(target) : client;
+    };
     if (operation.action === 'claude-defaults') return this.claudeCall(workspace, '/model-defaults', signal);
     if (operation.action === 'codex-models') return (await this.codexClient()).models();
     if (operation.action === 'discover') {
@@ -242,7 +291,7 @@ export class ConnectorExecution {
     };
     if (operation.action === 'claude-background-tasks' || operation.action === 'claude-background-log') {
       const binding = await readBinding();
-      if (binding && operation.nativeId && binding.nativeId !== operation.nativeId) throw conflict();
+      if (operation.nativeId && (binding || target) && binding?.nativeId !== operation.nativeId) throw conflict();
       const log = operation.action === 'claude-background-log' ? operation : undefined;
       return this.claudeCall(workspace, claudeBackgroundPath(operation.sessionId, log, binding?.nativeId ?? operation.nativeId), signal);
     }
@@ -251,7 +300,7 @@ export class ConnectorExecution {
       if (kind === 'codex') {
         if (!binding) return { nativeId: null, turns: [], nextCursor: null };
         return { nativeId: binding.nativeId,
-          ...await (await this.codexClient()).history(workspace.path, binding.nativeId, operation.cursor, operation.limit) };
+          ...await (await codexForWorkspace()).history(workspace.path, binding.nativeId, operation.cursor, operation.limit) };
       }
       try {
         // Older servers ignore Claude cursors and need the legacy complete
@@ -307,7 +356,7 @@ export class ConnectorExecution {
       return await this.operation(directory, operation.requestId, receipt, signal, async beforeDispatch => {
         signal.throwIfAborted();
         if (kind === 'codex') {
-          const codex = await this.codexClient();
+          const codex = await codexForWorkspace();
           if (operation.action === 'submit') {
             const nativeId = binding?.nativeId ?? await this.operation(directory, 'create', kind, signal, async beforeCreate => {
               const id = await codex.create(workspace.path, beforeCreate);

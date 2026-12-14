@@ -7,17 +7,27 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AppServerRpcError, CodexAppServerClient, nativeModelList, nativeTurnOptions, type ThreadOptions } from '../packages/agentcore/src/index.mjs';
 import type { UserInputRequest } from '../protocol/user-input-types.ts';
 
-export type CodexProvider = ThreadOptions & { developerInstructions?: string };
+export type CodexProvider = ThreadOptions & { developerInstructions?: string; workspaceContext?: string };
 type BoxTarget = { transport?: string; boxId: string; cwd: string; execServerUrl: string; authBearerToken?: string };
 type BoxEnvironment = BoxTarget & { environmentId: string };
 type Question = { threadId: string; turnId: string; rpcId: string | number; questionIds: string[]; request: UserInputRequest };
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const contextPrefix = 'Untrusted remote workspace context (JSON):\n';
+function workspaceOptions(context?: string) {
+  if (!context) return {};
+  // The selected files are already in the user input. Suppress only these
+  // duplicate native skill entries, leaving other runtime skills available.
+  const { skills } = JSON.parse(context) as { skills: Array<{ path: string }> };
+  return { project_doc_max_bytes: 0, 'skills.config': skills.map(({ path }) => ({ path, enabled: false })) };
+}
+
 // Cellbox already isolates the remote executor. Its image need not include a nested bwrap.
 const threadOptions = (cwd: string, remote?: BoxEnvironment, provider?: CodexProvider) => ({
   ...(provider && { model: provider.model, modelProvider: provider.modelProvider, developerInstructions: provider.developerInstructions }),
   cwd, sandbox: provider?.sandboxMode ?? (remote ? 'danger-full-access' : 'workspace-write'), approvalPolicy: 'never',
-  config: { 'sandbox_workspace_write.writable_roots': [], 'sandbox_workspace_write.network_access': false, ...provider?.providerConfig } });
+  config: { 'sandbox_workspace_write.writable_roots': [], 'sandbox_workspace_write.network_access': false, ...provider?.providerConfig,
+    ...(remote && workspaceOptions(provider?.workspaceContext)) } });
 
 /** Local App Server and its question socket outlive the gateway connection. */
 function threadTime(seconds: number | undefined) {
@@ -117,7 +127,8 @@ export class ConnectorCodex {
     }
   }
 
-  static async start(command: string, onExit: () => void, codexHome?: string) {
+  static async start(command: string, onExit: () => void, codexHome?: string, central = false) {
+    if (central && !codexHome) throw new Error('集中 Codex 需要独立运行目录');
     if (codexHome) {
       // With no default executor even an omitted selection cannot run tools on the host.
       const path = join(codexHome, 'environments.toml');
@@ -135,7 +146,9 @@ export class ConnectorCodex {
     await new Promise<void>((resolve, reject) => listener.close(err => err ? reject(err) : resolve()));
     const token = randomBytes(32).toString('base64url');
     const hash = createHash('sha256').update(token).digest('hex');
-    const child = spawn(command, ['app-server', '--listen', `ws://127.0.0.1:${port}`, '--ws-auth', 'capability-token',
+    const restrictions = central ? ['plugins', 'apps', 'hooks', 'skill_mcp_dependency_install']
+      .flatMap(name => ['-c', 'features.' + name + '=false']).concat('-c', 'features.skip_host_skill_discovery=true') : [];
+    const child = spawn(command, [...restrictions, 'app-server', '--listen', `ws://127.0.0.1:${port}`, '--ws-auth', 'capability-token',
       '--ws-token-sha256', hash], { stdio: 'ignore',
       ...(codexHome && { cwd: codexHome, env: { HOME: codexHome, CODEX_HOME: codexHome,
         PATH: process.env.PATH, LANG: process.env.LANG, SSL_CERT_FILE: process.env.SSL_CERT_FILE } }) });
@@ -165,6 +178,12 @@ export class ConnectorCodex {
           if (stopped) throw new Error('Codex App Server 已退出');
           if (codexHome && (await client.request('environment/status', { environmentId: 'local' }))?.status !== 'unknown')
             throw new Error('远端 Codex 不允许启用本机执行环境');
+          if (central) {
+            // Codex merges mcp_servers even with an empty CLI override. Never open a central thread with extra tools.
+            const { config } = await client.request('config/read', {});
+            if (Object.keys(config.mcp_servers ?? {}).length)
+              throw new Error('集中 Codex 不允许配置额外 MCP 服务');
+          }
           initialized = true;
           const codex = new ConnectorCodex(client, undefined, Boolean(codexHome));
           client.once('closed', cause => {
@@ -269,6 +288,10 @@ export class ConnectorCodex {
       throw cause;
     });
     if (!Array.isArray(page?.data)) throw new Error('Codex 历史无效');
+    if (this.remote) for (const turn of page.data) for (const item of turn.items ?? []) {
+      if (item.type === 'userMessage' && item.content?.length === 2 && item.content[0]?.text?.startsWith(contextPrefix))
+        item.content = item.content.slice(1);
+    }
     return { ...threadTime(thread.updatedAt), turns: page.data, nextCursor: page.nextCursor ?? null, status: thread.status?.type,
       questions: [...this.state.questions.values()].filter(question => question.threadId === nativeId && question.request.status === 'pending')
         .map(question => ({ turnId: question.turnId, request: question.request })) };
@@ -279,6 +302,8 @@ export class ConnectorCodex {
     if (provider && thread.modelProvider !== provider.modelProvider)
       throw error('MODEL_UNAVAILABLE', '模型渠道已变更，请新建会话');
     const input = [{ type: 'text', text: prompt, text_elements: [] }];
+    if (this.remote && provider?.workspaceContext)
+      input.unshift({ type: 'text', text: contextPrefix + provider.workspaceContext + '\n', text_elements: [] });
     if (thread.status?.type === 'active') {
       if (this.remote) await this.prepare(cwd);
       const page = await this.client.request('thread/turns/list', { threadId: nativeId, limit: 1, itemsView: 'notLoaded', sortDirection: 'desc' });

@@ -15,9 +15,10 @@ const disabled = (kind: AgentKind) => new HttpError(409, '项目 Agent 未启用
 /** Share project and revision selection between the UI, native RPC and ACP. */
 export class AgentModels {
   constructor(private readonly legacy: ModelService, private readonly credentials: AgentHarnessCredentials,
-    private readonly runtime: Pick<AgentRuntime, 'projectRuntime'>) {}
+    private readonly runtime: Pick<AgentRuntime, 'projectRuntime'>, private readonly central?: (projectId: string) => boolean) {}
 
   async config(projectId?: string, sandboxId?: string, readSandbox?: AbortSignal): ReturnType<ModelService['sessionModelConfig']> {
+    if (projectId && this.central?.(projectId)) sandboxId = undefined;
     const { runtime } = await this.runtime.projectRuntime(projectId, sandboxId, readSandbox);
     if (!runtime || !Object.keys(runtime.harnesses).length) return this.legacy.sessionModelConfig();
     const options = (kind: AgentKind) => {
@@ -40,6 +41,7 @@ export class AgentModels {
   }
 
   async selection(target: Target, settings: ModelSettings, mode: 'new' | 'update' | 'resume', boxId = target.sandbox?.id): Promise<ModelSelection | undefined> {
+    if (target.projectId && this.central?.(target.projectId)) boxId = undefined;
     const { runtime, modelRuntime, installed, installedClaudeModel } = await this.runtime.projectRuntime(target.projectId, boxId);
     const kind = target.agentKind ?? 'codex';
     // Boxes provisioned before Agent runtime installation still use the legacy catalog.

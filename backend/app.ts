@@ -177,7 +177,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       claudeDefaults: sandboxClaude ? sandboxClaudeDefault : catalog.claudeDefaults,
       models: [...new Set(modelOptions.map(option => option.model))],
       defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
-      capabilities: { ...config.capabilities, codex: Boolean(catalog.defaults.model),
+      capabilities: { ...config.capabilities, ...(project?.centralRuntime && { nativeWebSocket: false }), codex: Boolean(catalog.defaults.model),
         claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length),
         claudePermissionModes: nativeClaude?.supportsPermissionModes } });
   });

@@ -7,7 +7,7 @@ import type { ProjectSummary, Session, SessionTurnPage, SubmitTurnResponse } fro
 export const sessionHelp = `cocell session run PROJECT_ID --engine codex|claude-code (--message TEXT | --stdin)
 cocell session result SESSION_ID --turn-id ID
 选项：--server URL --timeout-ms N（默认 120000，最多 300000）--json
-使用 COCELL_SERVER_URL 和 operator COCELL_ACCESS_TOKEN。在指定 Host 新建独立会话。
+使用 COCELL_SERVER_URL 和 operator COCELL_ACCESS_TOKEN。在已登记的 Host 或集中运行的 Sandbox 项目中新建独立会话。
 标准输出仅含回复或 JSON，标识输出到 stderr。超时不停止任务，请用 result 查询，勿重复 run。`;
 
 type Request = (path: string, body?: unknown) => Promise<unknown>;
@@ -25,7 +25,7 @@ async function readPrompt() {
 async function readTurn(request: Request, id: string, turnId: string) {
   const path = '/api/sessions/' + id;
   const session = await request(path) as Session;
-  if (session.id !== id || session.settings.executionMode !== 'local') throw new Error('会话不匹配');
+  if (session.id !== id || !['local', 'sandbox'].includes(session.settings.executionMode ?? '')) throw new Error('会话不匹配');
   if (session.historyError) throw new Error(session.historyError);
   let page: SessionTurnPage = { turns: session.turns, nextCursor: session.historyNextCursor ?? null };
   const seen = new Set<string>();
@@ -64,17 +64,20 @@ export async function runSession(args: string[], connect: (server: string | unde
   try {
     if (action === 'run') {
       const project = await request('/api/projects/' + id) as ProjectSummary;
-      if (project.id !== id || !project.workspaceId || project.status !== 'active' || project.hostExecution !== 'connector'
-        || project.hostRuntime?.status !== 'online' || !project.hostRuntime.engines?.some(engine => engine === agentKind))
-        throw new Error('目标必须是支持所选引擎的在线 Host 项目');
+      const central = project.centralRuntime && project.executionMode === 'sandbox' && !project.workspaceId;
+      const availableHost = project.workspaceId && project.hostExecution === 'connector'
+        && project.hostRuntime?.status === 'online' && project.hostRuntime.engines?.some(engine => engine === agentKind);
+      if (project.id !== id || project.status !== 'active' || !(central || availableHost))
+        throw new Error('目标必须是集中运行的 Sandbox 项目或支持所选引擎的在线 Host 项目');
+      if (central && project.sandbox?.status !== 'ready') await request('/api/projects/' + id + '/sandbox/ensure-awake', {});
       const clientRequestId = randomUUID();
       console.error('request-id', clientRequestId);
       const session = await request('/api/sessions', { projectId: id, agentKind, clientRequestId }) as Session;
       sessionId = z.uuid().parse(session.id);
       console.error('session-id', sessionId);
-      if (session.projectId !== id || session.agentKind !== agentKind || session.settings.executionMode !== 'local'
+      if (session.projectId !== id || session.agentKind !== agentKind || session.settings.executionMode !== (central ? 'sandbox' : 'local')
         || session.status !== 'idle' || session.threadId !== null || session.archivedAt || session.turns.length)
-        throw new Error('未获得指定 Host 的空闲新会话');
+        throw new Error('未获得指定项目的空闲新会话');
       // A second run would start another session. Never replay an ambiguous submission.
       try {
         const result = await request('/api/sessions/' + sessionId + '/turns', { prompt, clientRequestId }) as SubmitTurnResponse;

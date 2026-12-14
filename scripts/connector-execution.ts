@@ -7,10 +7,12 @@ import type { z } from 'zod';
 import { claudeHistoryCursorPrefix, connectorExecution, type executionWorkspace, type HostExecutionOperation } from '../protocol/runtime-connector.ts';
 import { claudeBackgroundPath } from '../protocol/claude-background-tasks.ts';
 import { startClaudeAcpHost } from '../deploy/box-wrap/acp/server.mjs';
-import { ConnectorCodex } from './connector-codex.ts';
+import { ConnectorCodex, type CodexProvider } from './connector-codex.ts';
 import { remoteTarget, type RemoteBoxes } from './connector-remote.ts';
 
-type Workspace = z.infer<typeof executionWorkspace>;
+type Workspace = z.infer<typeof executionWorkspace> & { remoteBox?: RemoteBoxes['projects'][string] };
+// In-process only, never accepted over the Host Connector wire.
+type ManagedExecution = { box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider; claudeEffort?: string };
 type Kind = HostExecutionOperation['agentKind'];
 type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
 type ErrorData = { status: number; code: string; message: string };
@@ -120,6 +122,12 @@ export class ConnectorExecution {
     return !this.remote || Boolean(projectId && this.remote.projects[projectId]);
   }
 
+  async hasTarget(projectId: string, workspaceId: string, sessionId: string) {
+    if (!this.remote || !/^[a-f0-9-]{36}$/i.test(sessionId)) throw conflict();
+    const saved = await readRecord<Pick<Workspace, 'projectId' | 'workspaceId'>>(join(this.directory, 'bindings', 'target-' + sessionId + '.json'));
+    return saved?.projectId === projectId && saved.workspaceId === workspaceId;
+  }
+
   private async pinTarget(workspace: Workspace, kind: Kind, sessionId: string, endpoint: string, cwd: string) {
     // Pin before dispatch, including Claude sessions without a native ID and interrupted writes.
     const file = join(this.directory, 'bindings', 'target-' + sessionId + '.json');
@@ -154,9 +162,9 @@ export class ConnectorExecution {
     return started;
   }
 
-  private claudeTarget(projectId: string) {
+  private claudeTarget(workspace: Workspace) {
     if (!this.remote) return;
-    const { boxId, cwd } = this.remote.projects[projectId];
+    const { boxId, cwd } = workspace.remoteBox ?? this.remote.projects[workspace.projectId];
     return { cellboxUrl: this.remote.cellboxUrl, boxId, cwd };
   }
 
@@ -167,7 +175,7 @@ export class ConnectorExecution {
     if (existing) return existing;
     const token = randomBytes(32).toString('base64url');
     const started = startClaudeAcpHost({ directory: join(this.directory, key, 'claude'), workspace: workspace.path,
-      remote: this.claudeTarget(workspace.projectId),
+      remote: this.claudeTarget(workspace),
       host: '127.0.0.1', port: 0, command: this.acpCommand, claude: this.claudeCommand, localToken: token })
       .then(runtime => ({ ...runtime, token })).catch(error => { this.claudeHosts.delete(key); throw error; });
     this.claudeHosts.set(key, started);
@@ -258,10 +266,12 @@ export class ConnectorExecution {
     return join(this.directory, 'bindings', `${kind}-${nativeId.toLowerCase()}.json`);
   }
 
-  async execute(workspace: Workspace, operation: HostExecutionOperation, signal: AbortSignal) {
+  async execute(workspace: Workspace, operation: HostExecutionOperation, signal: AbortSignal, managed?: ManagedExecution) {
     signal.throwIfAborted();
     const kind = operation.agentKind;
-    const target = this.remote && remoteTarget(this.remote, workspace.projectId);
+    if (this.closing || managed && !this.remote) throw unavailable();
+    const remote = managed && this.remote ? { cellboxUrl: this.remote.cellboxUrl, projects: { [workspace.projectId]: managed.box } } : this.remote;
+    const target = remote && remoteTarget(remote, workspace.projectId);
     if (this.remote && (!target || operation.action === 'discover' || operation.action === 'import' || operation.action === 'claude-reattach'))
       throw new HostOperationError(403, 'WORKSPACE_DENIED', '远程 Connector 未授权此项目或操作');
     if (!this.engines.includes(kind)) throw unavailable();
@@ -270,7 +280,7 @@ export class ConnectorExecution {
       if ('sessionId' in operation) await this.pinTarget(workspace, kind, operation.sessionId, endpoint, target.cwd);
       const path = kind === 'codex' ? target.cwd : join(this.directory, workspace.workspaceId + '-' + workspace.projectId, 'workspace');
       if (kind === 'claude-code') await mkdir(path, { recursive: true, mode: 0o700 });
-      workspace = { ...workspace, path };
+      workspace = { ...workspace, path, remoteBox: managed?.box };
     }
     const codexForWorkspace = async () => {
       const client = await this.codexClient();
@@ -287,6 +297,8 @@ export class ConnectorExecution {
     const readBinding = async () => {
       const value = await readRecord<NativeBinding>(join(directory, 'binding.json'));
       if (value && (value.sessionId !== operation.sessionId || value.projectId !== workspace.projectId || value.kind !== kind)) throw conflict();
+      if (managed?.nativeId && managed.nativeId !== value?.nativeId)
+        throw new HostOperationError(409, 'BINDING_CONFLICT', '此会话未绑定当前集中运行时，请新建会话');
       return value;
     };
     if (operation.action === 'claude-background-tasks' || operation.action === 'claude-background-log') {
@@ -359,12 +371,12 @@ export class ConnectorExecution {
           const codex = await codexForWorkspace();
           if (operation.action === 'submit') {
             const nativeId = binding?.nativeId ?? await this.operation(directory, 'create', kind, signal, async beforeCreate => {
-              const id = await codex.create(workspace.path, beforeCreate);
+              const id = await codex.create(workspace.path, beforeCreate, managed?.provider);
               await this.bind(directory, { projectId: workspace.projectId, sessionId: operation.sessionId, kind, nativeId: id });
               return id;
             });
             signal.throwIfAborted();
-            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, operation.codexModel, beforeDispatch, !binding?.requestId) };
+            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, operation.codexModel, beforeDispatch, !binding?.requestId, managed?.provider) };
           }
           if (!binding) return {};
           if (operation.action === 'stop') await codex.stop(workspace.path, binding.nativeId, beforeDispatch);
@@ -373,11 +385,11 @@ export class ConnectorExecution {
         }
         if (operation.action === 'submit') {
           return this.claudeCall(workspace, path + '/turns', signal, { cwd: workspace.path, id: operation.requestId,
-            prompt: operation.prompt, ...claudeConfig, permissionMode }, beforeDispatch);
+            prompt: operation.prompt, ...claudeConfig, permissionMode, effort: managed?.claudeEffort }, beforeDispatch);
         }
         if (operation.action === 'stop') return this.claudeCall(workspace, path + '/stop', signal, {}, beforeDispatch);
         return this.claudeCall(workspace, path + '/answers', signal, { cwd: workspace.path,
-          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig, permissionMode }, beforeDispatch);
+          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig, permissionMode, effort: managed?.claudeEffort }, beforeDispatch);
       });
     } finally { this.writing.delete(key); }
   }

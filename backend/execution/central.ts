@@ -1,0 +1,135 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { z } from 'zod';
+import { managedCodexPermissions } from '../../packages/agentcore/src/index.mjs';
+import { executionOperation, executionWorkspace, type HostExecutionOperation } from '../../protocol/runtime-connector.js';
+import type { Session } from '../../protocol/types.js';
+import { ConnectorExecution, visibleHostError } from '../../scripts/connector-execution.js';
+import { HttpError } from '../../util/errors.js';
+import { ConnectorSessions } from '../host-runtimes/execution.js';
+import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
+import type { WebStateStore } from '../infra/storage/web-state.js';
+import type { DirectModelProvider } from '../models/direct-provider.js';
+
+export const EXEC_SERVER_PORT = 39001;
+
+export function centralSettings(env: NodeJS.ProcessEnv) {
+  const enabled = z.enum(['0', '1']).parse(env.COCELL_CENTRAL_RUNTIME ?? '0') === '1';
+  const ids = env.COCELL_CENTRAL_RUNTIME_PROJECT_IDS?.trim();
+  const projects = ids ? new Set(ids.split(',').map(id => z.uuid().parse(id.trim()))) : undefined;
+  if (!enabled && projects) throw new Error('COCELL_CENTRAL_RUNTIME_PROJECT_IDS requires COCELL_CENTRAL_RUNTIME=1');
+  if (!enabled) return;
+  const directory = resolve(env.COCELL_CENTRAL_RUNTIME_DIR || '/app/data/central-runtime');
+  if (directory === '/app/shared' || directory.startsWith('/app/shared/')) throw new Error('Central Runtime requires private storage');
+  const url = new URL(env.CELLBOX_API_URL!);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+    throw new Error('Invalid Cellbox server address');
+  return { directory, cellboxUrl: url.href.replace(/\/+$/, ''), includes: (id: string) => !projects || projects.has(id) };
+}
+
+type CentralOptions = NonNullable<ReturnType<typeof centralSettings>>;
+type State = Pick<WebStateStore, 'getProject' | 'saveSession' | 'listProjectSessions'>;
+const workspaceKey = (id: string, boxId: string) => createHash('sha256').update(JSON.stringify([id, boxId])).digest('hex');
+
+function validOwner(projectId: string, owner?: string) {
+  const prefix = 'project:' + projectId;
+  if (!owner || owner === prefix) return true;
+  const [scope, id, kind, key, step, ...extra] = owner.split(':');
+  return scope === 'project' && id === projectId && (kind === 'restore' || kind === 'oss-restore')
+    && z.uuid().safeParse(key).success && step === 'restore' && !extra.length;
+}
+
+// The backend already owns project authorization and sandbox lifecycle. It never
+// accepts a workspace, endpoint, credential or Box selector from an API caller.
+export class CentralRuntime extends ConnectorSessions {
+  static async start(options: CentralOptions, coordinator: SharedCoordinator, state: State, provider: DirectModelProvider) {
+    const lease = await coordinator.tryAcquire('cocell-central-runtime');
+    if (!lease) throw new Error('Another Central Runtime is already running');
+    try {
+      await mkdir(options.directory, { recursive: true, mode: 0o700 });
+      const executor = await ConnectorExecution.create(options.directory, { cellboxUrl: options.cellboxUrl, projects: {} });
+      if (!executor.engines.includes('codex') || !executor.engines.includes('claude-code'))
+        throw new Error('Central Runtime requires Codex, Claude Code and Claude ACP');
+      const credentials = await mkdtemp(join(tmpdir(), 'cocell-central-'));
+      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials);
+      lease.signal.addEventListener('abort', () => { void runtime.close(); }, { once: true });
+      lease.assertHeld();
+      return runtime;
+    } catch (error) { await lease.release(); throw error; }
+  }
+
+  private constructor(readonly includes: (id: string) => boolean, private state: State, private provider: DirectModelProvider,
+    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string) { super(); }
+
+  protected async bind(session: Session, nativeId: string) {
+    // In particular, Claude's native ID may only become available in the first snapshot.
+    await this.state.saveSession({ ...session, threadId: nativeId }, session, true);
+  }
+
+  protected async request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {
+    this.lease.assertHeld();
+    const id = session.projectId;
+    const project = id && this.includes(id) ? await this.state.getProject(id) : undefined;
+    if (!project || project.id !== id || project.removedAt || project.workspaceId || project.executionMode !== 'sandbox'
+        || session.settings.executionMode !== 'sandbox' || !project.sandbox || project.sandbox.creation
+        || !validOwner(project.id, project.sandbox.ownerKey))
+      throw new HttpError(409, '项目尚未绑定可用的 Sandbox');
+    const { id: boxId } = project.sandbox;
+    if (!/^[a-z0-9][-a-z0-9]{0,54}$/.test(boxId)) throw new HttpError(409, '项目 Sandbox 标识无效');
+    const cwd = project.workingDirectory;
+    const workspaceId = workspaceKey(project.id, boxId);
+    if (!await this.executor.hasTarget(project.id, workspaceId, session.id)) {
+      if (session.threadId) throw new HttpError(409, '此会话不属于当前集中运行环境，请新建会话');
+      if (operation.action === 'history') return { nativeId: null, turns: [], nextCursor: null };
+      if (operation.action !== 'submit') throw new HttpError(409, '会话尚未提交任务');
+    }
+    const workspace = executionWorkspace.parse({ projectId: id, workspaceId, path: cwd });
+    const op = executionOperation.parse(operation);
+    const deadline = AbortSignal.any([this.lease.signal, AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]);
+    let provider;
+    if (op.action === 'submit' && op.agentKind === 'codex') {
+      provider = await this.provider.threadOptions(session, boxId, async (name, value) => {
+        const path = join(this.credentials, name);
+        await writeFile(path, value, { mode: 0o600, flag: 'wx' }).catch(error => {
+          // DirectModelProvider derives the name from the entire channel, including the key.
+          if (error.code !== 'EEXIST') throw error;
+        });
+        return path;
+      });
+      if (!provider.modelProvider || !provider.model) throw new HttpError(409, '请先为项目选择 Codex 模型渠道');
+      const { permissionMode, modelReasoningEffort, collaborationMode, fastMode } = session.settings;
+      provider = { ...provider, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
+    }
+    try {
+      return await this.executor.execute(workspace, op, deadline, {
+        box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId, provider, claudeEffort: session.settings.claudeEffort,
+      });
+    } catch (error) {
+      deadline.throwIfAborted();
+      const visible = visibleHostError(error);
+      throw new HttpError(visible.status, visible.message);
+    }
+  }
+
+  async busy(projectId: string, boxId: string) {
+    this.lease.assertHeld();
+    const workspace = workspaceKey(projectId, boxId);
+    const signal = AbortSignal.timeout(10_000);
+    for (const session of await this.state.listProjectSessions(projectId)) {
+      if (!await this.executor.hasTarget(projectId, workspace, session.id)) continue;
+      const page = await this.history(session, undefined, 1, signal);
+      if (page.status === 'active' || page.turns.some(turn => turn.status === 'running')) return true;
+    }
+    return false;
+  }
+
+  private closing?: Promise<void>;
+  close() {
+    return this.closing ??= this.executor.close().finally(async () => {
+      try { await rm(this.credentials, { force: true, recursive: true }); }
+      finally { await this.lease.release(); }
+    });
+  }
+}

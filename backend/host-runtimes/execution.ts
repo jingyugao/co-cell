@@ -42,26 +42,10 @@ function verify<T>(schema: z.ZodType<T>, value: unknown) {
   return result.data;
 }
 
-export class RegisteredHostExecution {
-  constructor(private readonly gateway: HostGateway) {}
-
-  get store() { return this.gateway.store; }
-
-  async claudeDefaults(projectId: string, signal: AbortSignal) {
-    return verify(claudeModelDefaults, await this.gateway.dispatch(projectId, { action: 'claude-defaults', agentKind: 'claude-code' }, signal));
-  }
-
-  async codexModels(projectId: string, signal: AbortSignal) {
-    return verify(nativeCodexModels, await this.gateway.dispatch(projectId, { action: 'codex-models', agentKind: 'codex' }, signal));
-  }
-
-  async discover(projectId: string, agentKind: AgentKind, cursor?: string, signal?: AbortSignal): Promise<NativeConversationPage> {
-    return verify(candidatePage, await this.gateway.dispatch(projectId, { action: 'discover', agentKind, cursor }, signal));
-  }
-
-  async import(projectId: string, sessionId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
-    return verify(binding, await this.gateway.dispatch(projectId, { action: 'import', sessionId, agentKind, sourceNativeId, requestId }));
-  }
+/** The trusted dispatch and binding store differ, the native conversation protocol does not. */
+export abstract class ConnectorSessions {
+  protected abstract request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal): Promise<unknown>;
+  protected abstract bind(session: Session, nativeId: string): Promise<void>;
 
   async history(session: Session, cursor?: string, limit?: number, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -95,7 +79,7 @@ export class RegisteredHostExecution {
     signal?.throwIfAborted();
     const result = verify(history, raw);
     if (session.threadId && session.threadId !== result.nativeId) throw new HttpError(409, 'Host 原生会话绑定与保存记录不符');
-    if (!session.threadId && result.nativeId) await this.store.bindConversation(session, result.nativeId);
+    if (!session.threadId && result.nativeId) await this.bind(session, result.nativeId);
     const turns = kind === 'codex' ? result.turns.map(mapAppServerTurn).reverse() : result.turns as Turn[];
     for (const question of result.questions ?? []) {
       const turn = turns.find(value => value.id === question.turnId || value.nativeTurnId === question.turnId);
@@ -111,7 +95,7 @@ export class RegisteredHostExecution {
       ...(session.agentKind !== 'claude-code' && isNativeCodexModel(session.settings) && { codexModel: session.settings.model }) }));
     if (result.nativeId) {
       if (session.threadId && session.threadId !== result.nativeId) throw new HttpError(409, 'Host 原生会话绑定与保存记录不符');
-      if (!session.threadId) await this.store.bindConversation(session, result.nativeId);
+      if (!session.threadId) await this.bind(session, result.nativeId);
     }
     return result;
   }
@@ -140,7 +124,34 @@ export class RegisteredHostExecution {
       await this.request(session, { action: 'claude-reattach', sessionId: session.id, agentKind: 'claude-code', terminateExternal }));
   }
 
-  private request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {
+}
+
+export class RegisteredHostExecution extends ConnectorSessions {
+  constructor(private readonly gateway: HostGateway) { super(); }
+
+  get store() { return this.gateway.store; }
+
+  async claudeDefaults(projectId: string, signal: AbortSignal) {
+    return verify(claudeModelDefaults, await this.gateway.dispatch(projectId, { action: 'claude-defaults', agentKind: 'claude-code' }, signal));
+  }
+
+  async codexModels(projectId: string, signal: AbortSignal) {
+    return verify(nativeCodexModels, await this.gateway.dispatch(projectId, { action: 'codex-models', agentKind: 'codex' }, signal));
+  }
+
+  async discover(projectId: string, agentKind: AgentKind, cursor?: string, signal?: AbortSignal): Promise<NativeConversationPage> {
+    return verify(candidatePage, await this.gateway.dispatch(projectId, { action: 'discover', agentKind, cursor }, signal));
+  }
+
+  async import(projectId: string, sessionId: string, agentKind: AgentKind, sourceNativeId: string, requestId: string) {
+    return verify(binding, await this.gateway.dispatch(projectId, { action: 'import', sessionId, agentKind, sourceNativeId, requestId }));
+  }
+
+  protected async bind(session: Session, nativeId: string) {
+    await this.store.bindConversation(session, nativeId);
+  }
+
+  protected request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {
     if (!session.projectId) throw new HttpError(403, '会话没有已授权的 Host 项目');
     return this.gateway.dispatch(session.projectId, operation, signal);
   }

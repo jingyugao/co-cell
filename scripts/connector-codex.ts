@@ -4,17 +4,19 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AppServerRpcError, CodexAppServerClient, nativeModelList } from '../packages/agentcore/src/index.mjs';
+import { AppServerRpcError, CodexAppServerClient, nativeModelList, nativeTurnOptions, type ThreadOptions } from '../packages/agentcore/src/index.mjs';
 import type { UserInputRequest } from '../protocol/user-input-types.ts';
 
+export type CodexProvider = ThreadOptions;
 type BoxTarget = { boxId: string; cwd: string; execServerUrl: string; authBearerToken?: string };
 type BoxEnvironment = BoxTarget & { environmentId: string };
 type Question = { threadId: string; turnId: string; rpcId: string | number; questionIds: string[]; request: UserInputRequest };
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 // Cellbox already isolates the remote executor. Its image need not include a nested bwrap.
-const threadOptions = (cwd: string, remote?: BoxEnvironment) => ({ cwd, sandbox: remote ? 'danger-full-access' : 'workspace-write', approvalPolicy: 'never',
-  config: { 'sandbox_workspace_write.writable_roots': [], 'sandbox_workspace_write.network_access': false } });
+const threadOptions = (cwd: string, remote?: BoxEnvironment, provider?: CodexProvider) => ({
+  ...(provider && { model: provider.model, modelProvider: provider.modelProvider }), cwd, sandbox: provider?.sandboxMode ?? (remote ? 'danger-full-access' : 'workspace-write'), approvalPolicy: 'never',
+  config: { 'sandbox_workspace_write.writable_roots': [], 'sandbox_workspace_write.network_access': false, ...provider?.providerConfig } });
 
 /** Local App Server and its question socket outlive the gateway connection. */
 function threadTime(seconds: number | undefined) {
@@ -239,12 +241,12 @@ export class ConnectorCodex {
     return { nativeId, ...threadTime(thread.updatedAt), title: String(thread.name || thread.preview || 'Codex 对话').slice(0, 100) };
   }
 
-  async create(cwd: string, beforeDispatch?: () => void) {
+  async create(cwd: string, beforeDispatch?: () => void, provider?: CodexProvider) {
     const selection = await this.prepare(cwd);
     // The socket may have closed while the caller persisted the creation receipt.
     if (this.state.closed) throw new Error('Codex App Server 已关闭');
     beforeDispatch?.();
-    const result = await this.client.request('thread/start', { ...threadOptions(cwd, this.remote), ...selection });
+    const result = await this.client.request('thread/start', { ...threadOptions(cwd, this.remote, provider), ...selection });
     this.checkSelection(result?.thread);
     if (!uuid.test(result?.thread?.id ?? '') || result.thread.cwd !== cwd) throw new Error('Codex 创建会话结果无效');
     return result.thread.id as string;
@@ -265,8 +267,10 @@ export class ConnectorCodex {
         .map(question => ({ turnId: question.turnId, request: question.request })) };
   }
 
-  async submit(cwd: string, nativeId: string, prompt: string, model?: string, beforeDispatch?: () => void, createdHere = false) {
+  async submit(cwd: string, nativeId: string, prompt: string, model?: string, beforeDispatch?: () => void, createdHere = false, provider?: CodexProvider) {
     const thread = await this.thread(cwd, nativeId);
+    if (provider && thread.modelProvider !== provider.modelProvider)
+      throw error('MODEL_UNAVAILABLE', '模型渠道已变更，请新建会话');
     const input = [{ type: 'text', text: prompt, text_elements: [] }];
     if (thread.status?.type === 'active') {
       if (this.remote) await this.prepare(cwd);
@@ -281,8 +285,8 @@ export class ConnectorCodex {
     if (model && !(await this.models()).some(candidate => candidate.model === model))
       throw error('MODEL_UNAVAILABLE', '当前 Codex 运行时不再提供所选模型');
     const selection = await this.prepare(cwd);
-    const resumed = await this.client.request('thread/resume', { threadId: nativeId, ...threadOptions(cwd, this.remote), excludeTurns: true,
-      ...(thread.modelProvider ? { modelProvider: thread.modelProvider } : {}), ...(thread.model ? { model: thread.model } : {}) }).catch(cause => {
+    const resumed = await this.client.request('thread/resume', { threadId: nativeId, ...threadOptions(cwd, this.remote, provider), excludeTurns: true,
+      ...(thread.modelProvider ? { modelProvider: thread.modelProvider } : {}), ...(!provider && thread.model ? { model: thread.model } : {}) }).catch(cause => {
       if (cause instanceof AppServerRpcError) {
         if (/\balready has an active writer\b/i.test(cause.rpc.message)) throw error('SESSION_ACTIVE', '原生会话正在使用');
         // A new thread is loaded but cannot be resumed until its first turn creates a rollout.
@@ -300,7 +304,8 @@ export class ConnectorCodex {
       this.checkSelection(await this.thread(cwd, nativeId));
     } else this.checkSelection(resumed.thread);
     beforeDispatch?.();
-    const result = await this.client.request('turn/start', { threadId: nativeId, input, ...selection, ...(model ? { model } : {}) });
+    const options = provider ? nativeTurnOptions(provider) : model ? { model } : {};
+    const result = await this.client.request('turn/start', { threadId: nativeId, input, ...selection, ...options });
     if (typeof result?.turn?.id !== 'string') throw new Error('Codex 任务接收状态未知');
     return result.turn.id as string;
   }

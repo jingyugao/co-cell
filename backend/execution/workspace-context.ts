@@ -54,6 +54,7 @@ export async function workspaceContext(client: Files, boxId: string, cwd: string
     const parent = posix.dirname(dirs.at(-1)!);
     dirs.push(parent === '.' ? '' : parent);
   }
+  let incomplete = !!dirs.at(-1) && posix.dirname(dirs.at(-1)!) !== '.';
   if (dirs.at(-1)) dirs.push('');
   const rules: Entry[] = [], skills: Skill[] = [];
   let remaining = 24 * 1024;
@@ -62,15 +63,18 @@ export async function workspaceContext(client: Files, boxId: string, cwd: string
     const entries = listings[i];
     const file = (name: string) => entries.some(entry => !entry.directory && entry.name === name);
     for (const name of [file('AGENTS.override.md') ? 'AGENTS.override.md' : 'AGENTS.md', 'CLAUDE.md']) {
-      if (!remaining || !file(name)) continue;
+      if (!file(name)) continue;
+      if (!remaining) { incomplete = true; continue; }
       const path = posix.join(dir, name);
       const source = await prefix(path, Math.min(remaining, 8192));
       if (!source) continue;
+      if (source.truncated) incomplete = true;
       remaining -= source.bytes.length;
       rules.push({ path: posix.join(box.workspace, path), text: source.bytes.toString('utf8'), ...(source.truncated && { truncated: true }) });
     }
     for (const root of ['.agents', '.claude']) {
-      if (!entries.some(entry => entry.directory && entry.name === root) || skills.length >= 16) continue;
+      if (!entries.some(entry => entry.directory && entry.name === root)) continue;
+      if (skills.length >= 16) { incomplete = true; continue; }
       const folder = posix.join(dir, root, 'skills');
       const packages = await client.listFiles(boxId, folder, signal).catch(error => {
         // Guest reports an absent optional directory as 400, an absent file as 404.
@@ -78,7 +82,8 @@ export async function workspaceContext(client: Files, boxId: string, cwd: string
         throw error;
       });
       const names = packages.filter(entry => entry.directory && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(entry.name)
-        && !skills.some(skill => skill.name === entry.name)).map(entry => entry.name).sort().slice(0, 16 - skills.length);
+        && !skills.some(skill => skill.name === entry.name)).map(entry => entry.name).sort();
+      if (names.length > 16 - skills.length) { incomplete = true; names.length = 16 - skills.length; }
       const descriptions = await Promise.all(names.map(async name => {
         const path = posix.join(folder, name, 'SKILL.md');
         const source = await prefix(path, 4096);
@@ -89,5 +94,7 @@ export async function workspaceContext(client: Files, boxId: string, cwd: string
   }
   signal.throwIfAborted();
   // Send empty lists too: clear stale rules and suppress separate native discovery.
-  return JSON.stringify({ rules: rules.reverse(), skills });
+  return JSON.stringify({ rules: rules.reverse(), skills, ...(incomplete && {
+    incomplete: 'Some rules, ancestors or skills may be omitted. Check applicable files and .agents/skills or .claude/skills in the Box as needed.',
+  }) });
 }

@@ -600,7 +600,8 @@ test('remote rules follow cwd and refresh without changing trusted instructions 
   const read = () => workspaceContext(client, 'box-a', '/work/app', key => key === 'project:a', AbortSignal.timeout(2000));
   const result = await read();
   assert.doesNotMatch(result, /private/);
-  const { rules, skills } = JSON.parse(result);
+  const { rules, skills, incomplete } = JSON.parse(result);
+  assert.match(incomplete, /omitted/);
   assert.deepEqual(rules, [{ path: '/work/AGENTS.md', text: 'root' },
     { path: '/work/app/CLAUDE.md', text: 'x'.repeat(8192), truncated: true },
     { path: '/work/app/AGENTS.override.md', text: 'near' }]);
@@ -611,6 +612,11 @@ test('remote rules follow cwd and refresh without changing trusted instructions 
   files.set('app/AGENTS.override.md', 'updated rule');
   assert.match(await read(), /updated rule/);
   assert.doesNotMatch(environmentInstructions('/work/app'), /updated rule/);
+  files.clear();
+  for (let i = 0; i < 17; ++i) files.set('app/.agents/skills/task-' + i + '/SKILL.md', 'not injected');
+  const limited = JSON.parse(await read());
+  assert.equal(limited.skills.length, 16);
+  assert.match(limited.incomplete, /omitted/);
   files.clear();
   assert.deepEqual(JSON.parse(await read()), { rules: [], skills: [] });
 });

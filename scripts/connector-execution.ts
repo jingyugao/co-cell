@@ -12,7 +12,7 @@ import { remoteTarget, type RemoteBoxes } from './connector-remote.ts';
 
 type Workspace = z.infer<typeof executionWorkspace> & { remoteBox?: RemoteBoxes['projects'][string] };
 // In-process only, never accepted over the Host Connector wire.
-type ManagedExecution = { box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider; claudeEffort?: string };
+type ManagedExecution = { box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider; instructions?: string; claudeEffort?: string };
 type Kind = HostExecutionOperation['agentKind'];
 type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
 type ErrorData = { status: number; code: string; message: string };
@@ -128,10 +128,11 @@ export class ConnectorExecution {
     return saved?.projectId === projectId && saved.workspaceId === workspaceId;
   }
 
-  private async pinTarget(workspace: Workspace, kind: Kind, sessionId: string, endpoint: string, cwd: string) {
+  private async pinTarget(workspace: Workspace, kind: Kind, sessionId: string, endpoint: string, cwd: string, instructions?: string) {
     // Pin before dispatch, including Claude sessions without a native ID and interrupted writes.
     const file = join(this.directory, 'bindings', 'target-' + sessionId + '.json');
-    const target = { projectId: workspace.projectId, workspaceId: workspace.workspaceId, kind, endpoint, cwd };
+    const instructionDigest = instructions && createHash('sha256').update(instructions).digest('hex');
+    const target = { projectId: workspace.projectId, workspaceId: workspace.workspaceId, kind, endpoint, cwd, instructionDigest };
     let saved = await readRecord<typeof target>(file);
     if (!saved) {
       try { await publish(file, target, true); return; }
@@ -142,6 +143,8 @@ export class ConnectorExecution {
     }
     if (saved?.projectId !== target.projectId || saved.workspaceId !== target.workspaceId ||
         saved.kind !== kind || saved.endpoint !== endpoint || saved.cwd !== cwd) throw conflict();
+    if (instructionDigest && saved.instructionDigest !== instructionDigest)
+      throw new HostOperationError(409, 'BINDING_CONFLICT', '项目 Agent 指令或技能版本已变化，请新建会话');
   }
 
   private codexClient() {
@@ -277,7 +280,7 @@ export class ConnectorExecution {
     if (!this.engines.includes(kind)) throw unavailable();
     if (this.remote && target) {
       const endpoint = kind === 'codex' ? target.execServerUrl : this.remote.cellboxUrl + '/v1/boxes/' + target.boxId;
-      if ('sessionId' in operation) await this.pinTarget(workspace, kind, operation.sessionId, endpoint, target.cwd);
+      if ('sessionId' in operation) await this.pinTarget(workspace, kind, operation.sessionId, endpoint, target.cwd, managed?.instructions);
       const path = kind === 'codex' ? target.cwd : join(this.directory, workspace.workspaceId + '-' + workspace.projectId, 'workspace');
       if (kind === 'claude-code') await mkdir(path, { recursive: true, mode: 0o700 });
       workspace = { ...workspace, path, remoteBox: managed?.box };
@@ -385,11 +388,11 @@ export class ConnectorExecution {
         }
         if (operation.action === 'submit') {
           return this.claudeCall(workspace, path + '/turns', signal, { cwd: workspace.path, id: operation.requestId,
-            prompt: operation.prompt, ...claudeConfig, permissionMode, effort: managed?.claudeEffort }, beforeDispatch);
+            prompt: operation.prompt, ...claudeConfig, permissionMode, effort: managed?.claudeEffort, instructions: managed?.instructions }, beforeDispatch);
         }
         if (operation.action === 'stop') return this.claudeCall(workspace, path + '/stop', signal, {}, beforeDispatch);
         return this.claudeCall(workspace, path + '/answers', signal, { cwd: workspace.path,
-          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig, permissionMode, effort: managed?.claudeEffort }, beforeDispatch);
+          ownerTurnId: operation.turnId, requestId: operation.inputId, answers: operation.answers, ...claudeConfig, permissionMode, effort: managed?.claudeEffort, instructions: managed?.instructions }, beforeDispatch);
       });
     } finally { this.writing.delete(key); }
   }

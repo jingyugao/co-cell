@@ -227,7 +227,8 @@ async function createCellbox() {
   if (!Number.isFinite(autoCheckpointAfterMs) || autoCheckpointAfterMs <= 0) throw new Error('SANDBOX_AUTO_CHECKPOINT_AFTER_MS must be positive');
   // Image changes and defect turn admission also coordinate in single-instance mode.
   const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
-  const centralRuntime = central && await CentralRuntime.start(central, taskCoordinator, webState, modelProvider);
+  const centralRuntime = central && await CentralRuntime.start(central, taskCoordinator, webState, modelProvider,
+    id => agents.centralInstructions(id, process.env.COCELL_ENGINE_RELEASE!));
   const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.env.CELLBOX_PROFILE!, undefined,
     () => webState.listProjects(), { defaultTemplateId: process.env.CELLBOX_TEMPLATE_ID,
       defaultRevisionId: process.env.CELLBOX_REVISION_ID, coordinator: taskCoordinator });

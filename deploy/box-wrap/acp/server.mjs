@@ -505,7 +505,8 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
           env: [{ name: 'COCELL_MCP_BOX', value: JSON.stringify(target) }] });
         session._meta = { claudeCode: { options: {
           tools: [], settingSources: [], strictMcpConfig: true,
-          systemPrompt: 'Use the cellbox MCP tools for shell commands and files. This session is already bound to its remote workspace: ' + target.cwd,
+          systemPrompt: 'Use the cellbox MCP tools for shell commands and files. This session is already bound to its remote workspace: ' + target.cwd
+            + (config.instructions ? '\n\n' + config.instructions : ''),
         } } };
       }
       if (state.threadId) {
@@ -922,7 +923,7 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
         body.env = { ...body.env, ...env, ...(body.model ? { ANTHROPIC_MODEL: body.model } : {}) };
       }
     }
-    const promptConfig = { env: body.env, model: body.model, effort: body.effort ?? 'default', permissionMode: body.permissionMode };
+    const promptConfig = { ...(remote && { instructions: body.instructions }), env: body.env, model: body.model, effort: body.effort ?? 'default', permissionMode: body.permissionMode };
     const answerConfig = body.env !== undefined || body.model !== undefined || body.effort !== undefined
       || body.permissionMode !== undefined ? promptConfig : undefined;
     const operation = await locked(id, async () => {

@@ -103,6 +103,14 @@ test('Agent profiles migrate effective rules once, publish isolated revisions an
     const selected = await catalog.setCoCellSkill(clone.id, false, current.revision);
     assert.notEqual(selected.revision, current.revision);
     assert.equal(selected.coCellSkillEnabled, false);
+    const builtin = join(root, 'harness/versions', sha, 'product/cocell/skills/builtin');
+    await mkdir(builtin, { recursive: true });
+    await writeFile(join(builtin, 'SKILL.md'), '---\ndescription: bundled helper\n---\nprivate body');
+    const context = await catalog.centralInstructions(initial.id, sha);
+    assert.ok(context.includes('/var/lib/cellbox/shared/agents/versions/' + initial.revision + '/assets/skills/review/SKILL.md'));
+    assert.ok(context.includes('bundled helper') && !context.includes('private body') && !context.includes(root));
+    const isolated = await catalog.centralInstructions(clone.id, sha);
+    assert.ok(isolated.includes(selected.revision) && !isolated.includes('bundled') && !isolated.includes(initial.revision));
     assert.equal(await catalog.coCellSkillEnabled(current.revision), true);
     await assert.rejects(catalog.setCoCellSkill(clone.id, true, current.revision), /Agent 已修改/);
     const copied = await catalog.create('copy', '', clone.id);

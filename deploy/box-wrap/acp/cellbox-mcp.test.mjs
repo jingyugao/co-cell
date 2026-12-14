@@ -47,7 +47,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     try {
       const url = 'http://127.0.0.1:' + host.port + '/sessions/' + session;
       const id = randomUUID();
-      const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt }) });
+      const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt, instructions: 'project-skill-index' }) });
       assert.equal(response.status, 200);
       await t.waitFor(async () => {
         const snapshot = await (await fetch(url, { headers })).json();
@@ -71,6 +71,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const options = params._meta.claudeCode.options;
     assert.deepEqual(options.tools, []);
     assert.doesNotMatch(options.systemPrompt, /sandbox_id/);
+    assert.match(options.systemPrompt, /project-skill-index/);
     assert.deepEqual(options.settingSources, []);
     assert.equal(options.strictMcpConfig, true);
     assert.deepEqual(params.mcpServers.map(s => s.name), ['cocell-user-input', 'cellbox']);

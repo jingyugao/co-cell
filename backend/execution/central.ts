@@ -29,6 +29,7 @@ export function centralSettings(env: NodeJS.ProcessEnv) {
   return { directory, cellboxUrl: url.href.replace(/\/+$/, ''), includes: (id: string) => !projects || projects.has(id) };
 }
 
+type Instructions = (agentId: string) => Promise<string>;
 type CentralOptions = NonNullable<ReturnType<typeof centralSettings>>;
 type State = Pick<WebStateStore, 'getProject' | 'saveSession' | 'listProjectSessions'>;
 const workspaceKey = (id: string, boxId: string) => createHash('sha256').update(JSON.stringify([id, boxId])).digest('hex');
@@ -44,7 +45,7 @@ function validOwner(projectId: string, owner?: string) {
 // The backend already owns project authorization and sandbox lifecycle. It never
 // accepts a workspace, endpoint, credential or Box selector from an API caller.
 export class CentralRuntime extends ConnectorSessions {
-  static async start(options: CentralOptions, coordinator: SharedCoordinator, state: State, provider: DirectModelProvider) {
+  static async start(options: CentralOptions, coordinator: SharedCoordinator, state: State, provider: DirectModelProvider, instructions: Instructions) {
     const lease = await coordinator.tryAcquire('cocell-central-runtime');
     if (!lease) throw new Error('Another Central Runtime is already running');
     try {
@@ -53,7 +54,7 @@ export class CentralRuntime extends ConnectorSessions {
       if (!executor.engines.includes('codex') || !executor.engines.includes('claude-code'))
         throw new Error('Central Runtime requires Codex, Claude Code and Claude ACP');
       const credentials = await mkdtemp(join(tmpdir(), 'cocell-central-'));
-      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials);
+      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials, instructions);
       lease.signal.addEventListener('abort', () => { void runtime.close(); }, { once: true });
       lease.assertHeld();
       return runtime;
@@ -61,7 +62,7 @@ export class CentralRuntime extends ConnectorSessions {
   }
 
   private constructor(readonly includes: (id: string) => boolean, private state: State, private provider: DirectModelProvider,
-    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string) { super(); }
+    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string, private instructions: Instructions) { super(); }
 
   protected async bind(session: Session, nativeId: string) {
     // In particular, Claude's native ID may only become available in the first snapshot.
@@ -88,6 +89,8 @@ export class CentralRuntime extends ConnectorSessions {
     const workspace = executionWorkspace.parse({ projectId: id, workspaceId, path: cwd });
     const op = executionOperation.parse(operation);
     const deadline = AbortSignal.any([this.lease.signal, AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]);
+    const instructions = op.action === 'submit' || op.action === 'answer' && op.agentKind === 'claude-code'
+      ? await this.instructions(project.agentProfileId ?? 'default') : undefined;
     let provider;
     if (op.action === 'submit' && op.agentKind === 'codex') {
       provider = await this.provider.threadOptions(session, boxId, async (name, value) => {
@@ -100,11 +103,11 @@ export class CentralRuntime extends ConnectorSessions {
       });
       if (!provider.modelProvider || !provider.model) throw new HttpError(409, '请先为项目选择 Codex 模型渠道');
       const { permissionMode, modelReasoningEffort, collaborationMode, fastMode } = session.settings;
-      provider = { ...provider, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
+      provider = { ...provider, developerInstructions: instructions, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
     }
     try {
       return await this.executor.execute(workspace, op, deadline, {
-        box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId, provider, claudeEffort: session.settings.claudeEffort,
+        box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId, instructions, provider, claudeEffort: session.settings.claudeEffort,
       });
     } catch (error) {
       deadline.throwIfAborted();

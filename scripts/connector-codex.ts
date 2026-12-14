@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AppServerRpcError, CodexAppServerClient, nativeModelList, nativeTurnOptions, type ThreadOptions } from '../packages/agentcore/src/index.mjs';
 import type { UserInputRequest } from '../protocol/user-input-types.ts';
 
-export type CodexProvider = ThreadOptions;
+export type CodexProvider = ThreadOptions & { developerInstructions?: string };
 type BoxTarget = { boxId: string; cwd: string; execServerUrl: string; authBearerToken?: string };
 type BoxEnvironment = BoxTarget & { environmentId: string };
 type Question = { threadId: string; turnId: string; rpcId: string | number; questionIds: string[]; request: UserInputRequest };
@@ -15,7 +15,8 @@ const error = (code: string, message: string) => Object.assign(new Error(message
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 // Cellbox already isolates the remote executor. Its image need not include a nested bwrap.
 const threadOptions = (cwd: string, remote?: BoxEnvironment, provider?: CodexProvider) => ({
-  ...(provider && { model: provider.model, modelProvider: provider.modelProvider }), cwd, sandbox: provider?.sandboxMode ?? (remote ? 'danger-full-access' : 'workspace-write'), approvalPolicy: 'never',
+  ...(provider && { model: provider.model, modelProvider: provider.modelProvider, developerInstructions: provider.developerInstructions }),
+  cwd, sandbox: provider?.sandboxMode ?? (remote ? 'danger-full-access' : 'workspace-write'), approvalPolicy: 'never',
   config: { 'sandbox_workspace_write.writable_roots': [], 'sandbox_workspace_write.network_access': false, ...provider?.providerConfig } });
 
 /** Local App Server and its question socket outlive the gateway connection. */

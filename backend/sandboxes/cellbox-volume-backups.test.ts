@@ -209,3 +209,41 @@ test('successful restore publishes its Sandbox identity to lifecycle post hooks'
   assert.equal(restored.id, 'restored-box');
   assert.deepEqual(observed, ['restored-box']);
 });
+
+test('failed creation requires fresh, idle and exclusively HOME-mounted project resources on both sides', async () => {
+  const ownerKey = 'project:project-a', profileId = 'profile-a';
+  const home = (id: string, volumeId: string) => ({ id, ownerKey, profileId, generation: 1, homeVolumeId: volumeId,
+    mounts: [mount(volumeId, '/home/agent')], template: 'test', status: 'starting' as const, workingDirectory: '/home/agent/workspace' });
+  const source = { ...home('old-box', 'old-volume'), creation: { metadata: {}, attempt: 1 } };
+  const next = home('new-box', 'new-volume');
+  const input = target({ sandbox: { ...source, homeVolumeId: undefined, mounts: [] } });
+  const ref: CellboxVolumeBackupRef = { storageType: 'cellbox-volume', id: 'volume:old-volume:' + backupId,
+    snapshotId: backupId, volumeId: 'old-volume', ownerKey, profileId, sourceSandboxId: source.id,
+    createdAt: volumeBackup('old-volume').createdAt, mounts: source.mounts, threadIds: [] };
+  let fault = {};
+  let newPhase = 'running';
+  const { provider } = fakeProvider({
+    restoreVolume: async () => operation('restore', 'volume-restore', 'new-volume',
+      { volumeId: 'new-volume', sourceVolumeId: ref.volumeId, backupId }),
+    createBox: async () => operation('create', 'create', 'new-box'),
+    getBox: async (id: string) => id === source.id ? { ...source, phase: 'failed', ...fault } : { ...next, phase: newPhase },
+    getVolume: async (id: string) => ({ id, ownerKey, profileId, phase: 'available' }),
+  });
+  const backups = createCellboxVolumeBackups(provider, profileId, new SandboxLifecycle([]));
+  assert.equal(await backups.verifyFailedCreation(input, ref, next), 1);
+  for (fault of [{ phase: 'running' }, { operationId: 'busy' }, { generation: 0 }, { ownerKey: 'project:other' },
+    { mounts: [] }, { mounts: [...source.mounts, mount('other')] }, { mounts: [{ ...source.mounts[0], readOnly: true }] }])
+    await assert.rejects(backups.verifyFailedCreation(input, ref), /独立 HOME/);
+  fault = {};
+  newPhase = 'staged';
+  await assert.rejects(backups.verifyFailedCreation(input, ref, next), /独立 HOME/);
+  assert.equal((await backups.restore(input, ref, 'test', async () => {})).homeVolumeId, 'new-volume');
+  newPhase = 'running';
+  await assert.rejects(backups.restore(input, ref, 'test', async () => {}), /独立 HOME/);
+  provider.client.restoreVolume = async () => operation('bad', 'volume-restore', 'new-volume');
+  await assert.rejects(backups.restore(input, ref, 'test', async () => assert.fail()), /指定备份/);
+  provider.client.restoreVolume = async () => operation('bad', 'volume-restore', ref.volumeId);
+  await assert.rejects(backups.restore(input, ref, 'test', async () => assert.fail(), {
+    onVolume: async () => assert.fail('never journal the source for cleanup'),
+  }), /独立的新磁盘/);
+});

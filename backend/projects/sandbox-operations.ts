@@ -1,5 +1,6 @@
 import { traced, traceEvent, type SandboxReleaseObservation } from '@co-cell/sandbox';
 import { ProjectBoxes, boxRef, type BoxRequest } from './box-protocol.js';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Project, ProjectSandboxOperation } from '../../protocol/types.js';
@@ -121,8 +122,10 @@ export class ProjectSandboxOperations {
     else if (!(kind === 'restore' && this.deps.projects.get(id).removedAt)) this.deps.projects.assertAvailable(id);
     const project = this.deps.projects.get(id);
     if (project.executionMode !== 'sandbox') throw new HttpError(400, '此项目不使用 Sandbox');
-    if (project.sandbox?.creation && (kind === 'restore' || kind === 'archive'))
-      throw new HttpError(409, 'Sandbox 创建尚未完成，请重试创建或释放运行环境后再操作');
+    if (project.sandbox?.creation && (kind === 'archive' || (kind === 'restore'
+      && (project.status !== 'active' || project.sandboxBackup?.status !== 'succeeded'
+        || !this.deps.runtime.remoteArchives?.verifyFailedCreation))))
+      throw new HttpError(409, 'Sandbox 创建尚未完成，仅支持从已确认的创建失败环境的最新磁盘备份恢复');
     const selection = kind === 'restore' && this.deps.selectRestoreImage
       ? await this.deps.selectRestoreImage(project, options.imageVersionId) : undefined;
     const previous = kind === 'delete' && project.sandboxOperation?.kind === 'delete' ? project.sandboxOperation : undefined;
@@ -343,7 +346,26 @@ export class ProjectSandboxOperations {
     if (reference.storageType !== 'cellbox-volume' && reference.storageType !== 'oss' && !reference.portable && currentImage && currentImage.id !== reference.imageId) {
       throw new HttpError(409, 'Cellbox 归档只能恢复到相同镜像，当前镜像已变化');
     }
-    const project = await this.inspect(id);
+    // A failed create intent can own a real HOME even when no mount made it into the project record.
+    // Keep that source untouched and require the same provider evidence on both sides of staging.
+    const recovery = Boolean(restoredProject.sandbox?.creation);
+    const verifySource = async (candidate?: SandboxState) => {
+      const current = projects.get(id), backup = current.sandboxBackup;
+      if (!remote.verifyFailedCreation || !remote.list || current.status !== 'active'
+        || !current.sandbox?.creation || current.sandbox.id !== restoredProject.sandbox?.id
+        || !isDeepStrictEqual(current.sandbox.creation, restoredProject.sandbox.creation)
+        || reference.storageType !== 'cellbox-volume' || reference.sourceSandboxId !== current.sandbox.id
+        || backup?.status !== 'succeeded' || backup.catalogError || backup.retentionError
+        || backup.sandboxId !== current.sandbox.id || backup.volumeId !== reference.volumeId
+        || backup.snapshotId !== reference.snapshotId || !isDeepStrictEqual(current.remoteArchives?.[0], reference)
+        || current.pendingVolumeCleanup?.includes(reference.volumeId)
+        || current.pendingSandboxCleanup?.some(sandbox => sandbox.id === current.sandbox!.id)
+        || (candidate && !isDeepStrictEqual(await this.latestRemote(id), reference)))
+        throw new HttpError(409, '创建失败的 Sandbox 需要当前项目原磁盘的最新成功备份');
+      return remote.verifyFailedCreation(target(current), reference, candidate);
+    };
+    const generation = recovery ? await verifySource() : undefined;
+    const project = recovery ? restoredProject : await this.inspect(id);
     if (!allowHealthy && project.status !== 'archived' && project.sandbox?.status === 'ready') {
       throw new HttpError(409, 'Sandbox 正常，无需恢复环境');
     }
@@ -364,6 +386,8 @@ export class ProjectSandboxOperations {
           await projects.updateSandboxOperation(id, { ...this.context.getStore()!.operation }, this.context.getStore()!.operation.id);
         },
       });
+    if (recovery && (!candidate.homeVolumeId || candidate.homeVolumeId !== this.context.getStore()!.operation.candidateVolumeId))
+      throw new HttpError(409, '恢复环境没有挂载还原出的新磁盘');
     await this.rememberCleanup(id, candidate);
     if (restoredProject.imageSelection && candidate.image?.id !== restoredProject.imageSelection.image) {
       throw new HttpError(409, '恢复环境的镜像身份与所选版本不一致');
@@ -378,6 +402,10 @@ export class ProjectSandboxOperations {
     }
     // The old binding remains intact through staged restore and verification.
     await this.phase(id, '切换环境');
+    if (recovery) {
+      if (await verifySource(candidate) !== generation) throw new HttpError(409, '创建失败的 Sandbox 运行代次已变化');
+      return this.boxes.setBinding(id, boxRef(project.sandbox), boxRef(candidate), { ...candidate, status: 'ready' }, true, restoredProject.imageSelection);
+    }
     if (project.sandbox) {
       await runtime.fenceSandbox(project.sandbox);
       await runtime.detachSandbox(target(project));

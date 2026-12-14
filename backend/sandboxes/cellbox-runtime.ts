@@ -49,6 +49,7 @@ export class CellboxRuntimeIntegration {
         this.remoteArchives = {
             policy: volumes.policy,
             list: volumes.list,
+            verifyFailedCreation: volumes.verifyFailedCreation,
             capture: volumes.capture,
             removeVolume: volumes.removeVolume,
             inspect: async (ref) => {

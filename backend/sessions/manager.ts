@@ -2449,7 +2449,8 @@ export class SessionManager {
   }
 
   private isSandboxReferenced(sandboxId: string): boolean {
-    return this.projects.list().some(project => project.sandbox?.id === sandboxId)
+    return this.projects.list().some(project => project.sandbox?.id === sandboxId
+      || project.remoteArchives?.some(ref => ref.storageType === 'cellbox-volume' && ref.sourceSandboxId === sandboxId))
       || [...this.sessions.values()].some(session => !session.projectId && session.sandbox?.id === sandboxId);
   }
 

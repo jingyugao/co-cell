@@ -640,3 +640,51 @@ test('create commits one candidate, rejects stale rebinding and checks project o
     assert.deepEqual(f.calls, ['verify']);
   } finally { await f.close(); }
 });
+
+test('failed creation recovers only from its latest verified HOME backup and retains the original Box and disk', async () => {
+  for (const scenario of ['recover', 'generation changed', 'newer snapshot', 'wrong disk', 'no backup']) {
+    const pending = { ...box('starting'), creation: { metadata: {}, attempt: 1 } };
+    const saved = { ...volumeArchive, sourceSandboxId: pending.id, mounts: [{ volumeId: 'volume-one', mountPath: '/home/agent' }] };
+    const f = await fixture({ sandbox: pending, sandboxMounts: [] });
+    try {
+      const checks: string[] = [];
+      const remote = f.runtime.remoteArchives as NonNullable<SandboxRuntime['remoteArchives']>;
+      remote.capture = async () => saved;
+      remote.list = async (_target, refs) => [...refs];
+      remote.verifyFailedCreation = async (target, ref, candidate) => {
+        assert.equal(target.sandbox?.id, pending.id);
+        assert.equal(ref.snapshotId, saved.snapshotId);
+        checks.push(candidate?.id ?? 'before');
+        return candidate && scenario === 'generation changed' ? 2 : 1;
+      };
+      remote.restore = async (_target, _reference, _requestId, onCandidate, options) => {
+        const next = { ...box('starting', 'box-new'), homeVolumeId: scenario === 'wrong disk' ? 'volume-one' : 'new-disk',
+          ownerKey: saved.ownerKey, mounts: [{ volumeId: 'new-disk', mountPath: '/home/agent' }] };
+        await options!.onVolume!({ volumeId: 'new-disk', ownerKey: saved.ownerKey, mounts: next.mounts });
+        await onCandidate(next);
+        if (scenario === 'newer snapshot') remote.list = async () => [{ ...saved, snapshotId: 'c'.repeat(64) }];
+        return next;
+      };
+      if (scenario !== 'no backup') await f.operations.run('project-one', 'backup');
+      if (scenario === 'recover') {
+        await f.operations.run('project-one', 'restore');
+        const project = f.projects.get('project-one');
+        assert.equal(project.sandbox?.id, 'box-new');
+        assert.equal(project.sandbox?.creation, undefined);
+        assert.equal(project.sandboxMounts?.[0].volumeId, 'new-disk');
+        assert.equal(project.remoteArchives?.[0].sourceSandboxId, pending.id);
+        assert.deepEqual(project.pendingVolumeCleanup, []);
+        assert.deepEqual(project.pendingSandboxCleanup, []);
+        assert.deepEqual(checks, ['before', 'box-new']);
+        assert.deepEqual(f.calls, ['activate', 'verify', 'history']);
+      } else {
+        await assert.rejects(f.operations.run('project-one', 'restore'), /代次已变化|最新成功备份|没有挂载|创建尚未完成/);
+        const project = f.projects.get('project-one');
+        assert.equal(project.sandbox?.id, pending.id);
+        assert.deepEqual(project.sandbox?.creation, pending.creation);
+        assert.deepEqual(project.pendingVolumeCleanup ?? [], scenario === 'no backup' ? [] : ['new-disk']);
+        assert.equal(f.calls.some(call => /fence|delete|detach/.test(call)), false);
+      }
+    } finally { await f.close(); }
+  }
+});

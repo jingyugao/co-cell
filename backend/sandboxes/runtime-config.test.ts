@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -340,4 +342,82 @@ test('Connector rollout provisions staged Boxes before activation and rotates th
   assert.deepEqual(revoked, [sandboxId]);
   await assert.rejects(access(source), { code: 'ENOENT' });
   await assert.rejects(access(marker), { code: 'ENOENT' });
+});
+
+test('central projects pin only the executor, activate staged boxes and retry failed switches without credentials', async t => {
+  const shared = await mkdtemp(join(tmpdir(), 'central-runtime-'));
+  const previous = process.env.COCELL_EXEC_RELEASE;
+  const revision = 'a'.repeat(64);
+  process.env.COCELL_EXEC_RELEASE = revision;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.COCELL_EXEC_RELEASE;
+    else process.env.COCELL_EXEC_RELEASE = previous;
+    await rm(shared, { recursive: true, force: true });
+  });
+  const release = join(shared, 'harness/versions', revision);
+  for (const dir of ['bin', 'protected']) await mkdir(join(release, dir), { recursive: true });
+  for (const file of ['launch', 'bin/node', 'bin/codex-exec-server', 'protected/setup', 'exec-only.mjs'])
+    await writeFile(join(release, file), '', { mode: 0o755 });
+  const fake = fixture();
+  const id = 'box-one';
+  const pin = join(shared, 'harness/boxes', id);
+  const calls: string[] = [];
+  let phase = 'staged', fail = true;
+  Object.assign(fake.provider.client, {
+    getBox: async () => ({ id, phase, capabilities: { protectedTools: true, workloadReleases: true } }),
+    async updateWorkload(box: string, version: string) {
+      assert.equal(box, id);
+      assert.equal(version, revision);
+      calls.push('switch');
+      if (fail) throw Error('lost switch response');
+    },
+  });
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  server.on('connection', (_, req) => assert.equal(req.headers['x-cellbox-client-id'], 'internal'));
+  Object.assign(fake.provider, { async getServiceAccess(box: string, port: number) {
+    assert.equal(box, id);
+    assert.equal(port, 39001);
+    return { url: `http://127.0.0.1:${address.port}/`, headers: { 'X-Cellbox-Client-ID': 'internal' } };
+  }, async activateBox() {
+    assert.equal((await readFile(pin, 'utf8')).trim(), revision);
+    calls.push('activate');
+    phase = 'running';
+  } });
+  const lifecycle = new SandboxLifecycle([new SandboxRuntimeConfig({ ...fake.options, sharedDataRoot: shared,
+    centralRuntime: project => project === 'project-one',
+    agentRuntime: { install: assert.fail, selectForBox: assert.fail, requireInstalled: assert.fail } as never,
+  }).extension]);
+  const context = { resourceKey: 'project:project-one', sandboxId: id };
+  await lifecycle.run({ ...context, action: 'create' }, async () => {});
+  await writeFile(pin, 'b'.repeat(64));
+  await assert.rejects(fake.reconcile(lifecycle), (error: Error) => error.cause instanceof Error && error.cause.message === 'lost switch response');
+  fail = false;
+  await lifecycle.run({ ...context, action: 'resume' }, async () => {});
+  assert.equal((await readFile(pin, 'utf8')).trim(), revision);
+  // The OSS helper can run while staged, but its full release must never launch.
+  const engine = 'b'.repeat(64);
+  const helper = join(shared, 'harness/versions', engine);
+  await mkdir(join(helper, 'protected'), { recursive: true });
+  for (const file of ['launch', 'protected/setup', 'apply-agent.mjs', 'protected/cocell-archive-restore'])
+    await writeFile(join(helper, file), '', { mode: 0o755 });
+  const previousEngine = process.env.COCELL_ENGINE_RELEASE;
+  t.after(() => {
+    if (previousEngine === undefined) delete process.env.COCELL_ENGINE_RELEASE;
+    else process.env.COCELL_ENGINE_RELEASE = previousEngine;
+  });
+  process.env.COCELL_ENGINE_RELEASE = engine;
+  phase = 'staged';
+  await lifecycle.run({ ...context, action: 'create', metadata: { deferAgentInstall: 'true' } }, async () => {});
+  assert.equal((await readFile(pin, 'utf8')).trim(), engine);
+  await lifecycle.run({ ...context, action: 'restore' }, async () => {});
+  await lifecycle.run({ ...context, resourceKey: 'project:project-one:oss-restore:example', action: 'activate' }, async () => {
+    assert.equal((await readFile(pin, 'utf8')).trim(), revision);
+  });
+  assert.deepEqual(calls, ['activate', 'switch', 'switch']);
+  assert.deepEqual(fake.writes, []);
+  assert.equal(fake.publications(), 0);
 });

@@ -38,6 +38,15 @@ export async function selectHarness(shared: string, boxId: string, requested?: s
   const revision = await requireHarnessRelease(shared, existing ?? requested);
   await verify?.(revision);
   if (existing) return revision;
+  return pinRelease(shared, boxId, revision, initial, verify);
+}
+
+export async function pinRelease(shared: string, boxId: string, revision: string, initial = false,
+  verify?: (revision: string) => Promise<void>) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(boxId) || !/^[0-9a-f]{64}$/.test(revision))
+    throw new Error('Invalid Box ID or release revision');
+  const directory = join(shared, 'harness', 'boxes'), pin = join(directory, boxId);
+  if (!initial && await readRevision(pin) === revision) return revision;
   await mkdir(directory, { recursive: true, mode: 0o755 });
   const temp = join(directory, '.' + randomUUID());
   try {

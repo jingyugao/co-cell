@@ -319,3 +319,21 @@ test('legacy service proxy preserves compression headers alongside raw compresse
     assert.equal(releases, 1);
   } finally { await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
+
+test('central resume waits for Guest, reconciles the release and verifies only exec-server', async () => {
+  const calls: string[] = [];
+  const lifecycle = new SandboxLifecycle([{ name: 'runtime-config', async post({ action }) { calls.push(action); } }]);
+  const provider = { async resume(_id, options) {
+    assert.deepEqual(options?.waitPorts, [40000]);
+    calls.push('guest');
+  } } satisfies Partial<SandboxProvider>;
+  const runtime = new ContainerCodexRuntime({ provider: provider as unknown as SandboxProvider,
+    sandboxes: { refresh: async () => {}, lifecycle } as unknown as ProjectSandboxes,
+    apiKey: '', paths: { root: '/workspace', node: '/node' }, prepareRemote: async () => false,
+    centralRuntime: id => id === 'project', verifyCentral: async id => { calls.push(id); },
+    appServerReader: { waitUntilReady: assert.fail } as unknown as AppServerReader,
+  });
+  await runtime.resume({ id: 'project', projectId: 'project', updatedAt: new Date().toISOString(), settings: { workingDirectory: '/workspace' },
+    sandbox: { id: 'box-one', template: 'test', workingDirectory: '/workspace', status: 'paused' } });
+  assert.deepEqual(calls, ['guest', 'resume', 'box-one']);
+});

@@ -12,6 +12,7 @@ import { isAuthenticatedOperatorRequest } from '../access/operator.js';
 
 export interface BoxExec {
   shared: string;
+  centralRuntime?: (projectId: string) => boolean;
   project(id: string): Promise<Project | undefined>;
   client: Pick<CellboxClient, 'getBox' | 'exec' | 'getOperation' | 'getExec'>;
 }
@@ -63,6 +64,10 @@ export function installProjectExec(app: Hono, token: string, deps: BoxExec) {
     if (!project || project.removedAt || project.status && project.status !== 'active' ||
         !isCellboxProject(project) || !boxId || !/^[\w-]+$/.test(boxId))
       throw new HttpError(409, '项目没有可执行的 Box');
+    if (input.engine && deps.centralRuntime?.(projectId)) {
+      const engine = input.engine === 'claude' ? 'claude-code' : 'codex';
+      throw new HttpError(409, `此项目使用集中引擎，请运行 cocell session run ${projectId} --engine ${engine} --message "任务内容"`);
+    }
     const box = await client.getBox(boxId, AbortSignal.timeout(8000));
     if (box.id !== boxId || box.phase !== 'running') throw new HttpError(409, '请先启动项目 Box');
     let argv = input.argv;

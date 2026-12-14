@@ -1,4 +1,9 @@
 import { build } from 'esbuild';
+import { readFileSync } from 'node:fs';
+
+const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+const sha = process.env.GITHUB_SHA;
+const release = sha && /^[a-f0-9]{40}$/.test(sha) ? version + '-git.g' + sha.slice(0, 12) : version + '-dev';
 
 await build({
   stdin: {
@@ -13,7 +18,7 @@ await build({
   format: 'esm',
   target: 'node22.18',
   // Imported Box entrypoints share the CLI's import.meta.url in the bundle.
-  define: { 'import.meta.cocellBundle': 'true' },
+  define: { 'import.meta.cocellBundle': 'true', 'import.meta.cocellVersion': JSON.stringify(release) },
   // CommonJS dependencies (ws) require Node built-ins at runtime.
   banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
 });

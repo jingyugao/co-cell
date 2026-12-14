@@ -39,13 +39,17 @@ async function directory(path: string) {
 async function privateDirectory(path: string) {
   if (!process.getuid) throw new Error('此 CLI 需要支持 POSIX 私有文件权限的环境，如 Linux、WSL 或 macOS');
   await mkdir(path, { recursive: true, mode: 0o700 });
+  await checkPrivateDirectory(path);
+}
+
+async function checkPrivateDirectory(path: string) {
   const info = await lstat(path);
-  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077))
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077))
     throw new Error('Connector 配置目录必须属于当前用户且权限为 0700');
 }
 
 async function readIdentity(expected?: string): Promise<Identity | undefined> {
-  const file = await open(identityFile, constants.O_RDONLY | constants.O_NOFOLLOW).catch(error => {
+  const file = await open(identityFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
     if (error.code !== 'ENOENT') throw error;
     return undefined;
   });
@@ -62,6 +66,38 @@ async function readIdentity(expected?: string): Promise<Identity | undefined> {
     if (expected && serverOrigin(expected) !== server) throw new Error('此 Runtime 已配对到另一个 CoCell 服务');
     return { ...identity.data, server };
   } finally { await file.close(); }
+}
+
+const version = (import.meta as ImportMeta & { cocellVersion?: string }).cocellVersion ?? 'source';
+
+async function doctor(override?: string) {
+  const server = override ?? process.env.COCELL_SERVER_URL;
+  const { hostCommands } = await import('./connector-execution.ts');
+  const { codex, claude, acp } = await hostCommands();
+  let origin: string | undefined;
+  try { origin = serverOrigin(server); } catch { /* Report only the configuration status. */ }
+  let pairing = '未配对，请用 COCELL_PAIRING_CODE 执行 cocell register <path>';
+  try {
+    await checkPrivateDirectory(configDir);
+    const identity = await readIdentity();
+    if (identity) {
+      pairing = '请检查工作区登记目录 (0700)';
+      await checkPrivateDirectory(grantsDir);
+      pairing = server && identity.server !== origin ? '配对服务与当前地址不匹配' : '已保存配对凭据，运行 cocell up 连接';
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      pairing = '请检查配置目录权限 (0700) 和凭据文件 (0600)';
+  }
+  const found = (path?: string) => path ? '可执行' : '缺失';
+  console.log([
+    'cocell ' + version + ' · Node ' + process.version + ' · 仅检查本机，未联网或启动引擎',
+    '控制端  ' + (override !== undefined ? '--server ' : 'COCELL_SERVER_URL ') + (origin ? '格式有效' : server ? '格式无效' : '未设置')
+      + ' · COCELL_ACCESS_TOKEN ' + (process.env.COCELL_ACCESS_TOKEN?.trim() ? '已设置' : '未设置') + ' · 联网验证用 cocell connect',
+    'Host  ' + pairing,
+    'Codex  codex ' + found(codex),
+    'Claude Code  claude ' + found(claude) + ' · claude-agent-acp ' + found(acp),
+  ].join('\n'));
 }
 
 async function saveJson(path: string, value: unknown) {
@@ -350,7 +386,9 @@ async function runProjectCommand(args: string[]) {
 }
 
 try {
-  if (process.argv[2] === '--internal-local-exec') {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    console.log('cocell ' + version);
+  } else if (process.argv[2] === '--internal-local-exec') {
     await import('./local-exec.ts');
   } else if (process.argv[2] === '--proj') {
     await runExec(process.argv.slice(3), async server => {
@@ -389,7 +427,8 @@ try {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
       options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp + '\n' + sessionHelp);
+    if (values.help) console.log('cocell --version\ncocell doctor [--server URL] (仅本机检查)\ncocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp + '\n' + sessionHelp);
+    else if (command === 'doctor' && !path && !values.name) await doctor(values.server);
     else if (command === 'connect' && !path && !values.name) {
       if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
       const server = serverOrigin(origin);

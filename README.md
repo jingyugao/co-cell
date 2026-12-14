@@ -108,24 +108,32 @@ Cellbox 不管理业务任务、对话、Skill 或项目语义；CoCell 不重�
 
 可复用工作流、自动日报周报、项目复盘和完整项目计费属于目标范围，覆盖度与验收状态在[产品完善进展](docs/product-progress.md)单独跟进。现有会话 Token 与费用估算不等于完整项目账单，多人协作为后续方向。
 
-## 安装 Claude Code 的 co-cell skill
+## 安装和更新 CoCell CLI
 
-在 Linux、WSL 或 macOS 上准备 Node.js 22.18+、curl 和 tar。运行以下命令安装或更新最新 Release，无需克隆仓库或安装 pnpm。
-
-```sh
-(set -e; d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; curl -fsSL https://github.com/jingyugao/co-cell/releases/latest/download/co-cell-skill.tar.gz -o "$d/pkg.tgz"; tar -xzf "$d/pkg.tgz" -C "$d"; sh "$d/skill/install.sh")
-```
-
-安装器将 skill 放到 `~/.claude/skills/co-cell/`（支持 `CLAUDE_CONFIG_DIR`），将 CLI 放到 `~/.local/bin/cocell`。在启动 Claude Code 的终端中，通过密钥管理工具注入操作员令牌 `COCELL_ACCESS_TOKEN`，再执行以下命令。
+在 Linux、WSL 或 macOS 上准备 Node.js 22.18+、curl 和 tar。每次安装或更新选择同一模式。下面的 `--cli-only` 只安装 CLI，去掉它可同时安装 Claude Code Skill，换成 `--apm` 可通过已安装的 APM 为 Claude Code 和 Codex 部署 Skill。
 
 ```sh
+(
+  set -e
+  d=$(mktemp -d)
+  trap 'rm -rf "$d"' EXIT
+  curl -fsSL https://github.com/jingyugao/co-cell/releases/latest/download/co-cell-skill.tar.gz -o "$d/pkg.tgz"
+  tar -xzf "$d/pkg.tgz" -C "$d"
+  sh "$d/skill/install.sh" --cli-only
+)
 export PATH="$HOME/.local/bin:$PATH"
-export COCELL_SERVER_URL=https://cocell.example.com
-cocell connect
-cocell --help
+cocell --version
+cocell doctor
 ```
 
-将示例地址换成实际服务地址。`connect` 只检查当前环境的访问权限，不保存凭据。启动 Claude Code 后使用 `/co-cell`，或直接按 [CLI 示例](skill/SKILL.md) 检查会话、接管和执行项目命令。
+`doctor` 离线检查本机配置和可执行文件，未配置的角色可以忽略。联网验证按机器角色分别进行。
+
+- **控制端**　设置 `COCELL_SERVER_URL` 为面板的 HTTPS 地址，通过密钥管理工具注入 `COCELL_ACCESS_TOKEN`，执行 `cocell connect` 和 `cocell project list --json`。见 [跨机任务与命令示例](skill/SKILL.md)。
+- **执行端 Host**　准备 `codex` 或同时准备 `claude` 和 `claude-agent-acp`，使用本机用户的引擎配置。设置同一服务地址，首次登记时通过安全渠道注入一次性 `COCELL_PAIRING_CODE`。只登记可信目录，执行 `cocell register /absolute/workspace`，随后 `unset COCELL_PAIRING_CODE` 并保持 `cocell up` 运行。无需操作员令牌。升级后在无在途任务时重启 Connector。
+
+默认模式使用 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/co-cell`。已有手动安装或修改的同名 Skill 时，先备份并移出目标目录。旧版手动 APM 包应先用原安装路径执行 `apm uninstall -g 原路径`，避免卸载新版时恢复旧包。
+
+`--apm` 从固定路径升级。安装中断后使用同一发行包和参数重试。执行 `apm uninstall -g "$HOME/.local/share/cocell/apm/co-cell"` 可移除两个 Skill，保留 CLI 和配对信息。移除 CLI 时先停止 Connector，再删除 `~/.local/bin/cocell`。
 
 ## 快速开始
 

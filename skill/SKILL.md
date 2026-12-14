@@ -5,7 +5,11 @@ description: Use the CoCell operator CLI to check connectivity or run Claude, Co
 
 # CoCell
 
-## Connect
+## Check the installation
+
+Run `cocell --version` and `cocell doctor` for offline diagnostics. A Host needs a local pairing and `cocell up`, with `codex` or both `claude` and `claude-agent-acp`. Keep operator credentials on the controller. Missing Host tools on a controller are fine.
+
+## Connect from the controller
 
 Use only on the operator host. The standalone `cocell` CLI is required. Run `cocell connect` to verify access using `COCELL_SERVER_URL` (HTTPS origin) and the operator's `COCELL_ACCESS_TOKEN`. Use `~/.local/bin/cocell` if the CLI is outside PATH. The check saves no credentials. If either variable is missing, ask the operator to set it in the environment that launches the agent. Never print the token or ask for it in chat.
 
@@ -22,7 +26,7 @@ Only pipe trusted output intended as the next prompt. Empty input stops before s
 
 ## Run in a project
 
-Select a unique project name or exact ID. Choose one non-interactive command. These start separate processes. Local projects run with the current user's permissions.
+Select a unique project name or exact ID. Choose one non-interactive command. These start separate processes. Cellbox commands run in the remote Box. Host commands require a bound workspace on this machine and run with the current user's permissions. For another Host use `session run` above.
 
 ```sh
 cocell --proj "$PROJECT" claude -p 'Summarize the working tree'

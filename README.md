@@ -131,7 +131,7 @@ cocell doctor
 - **控制端**　设置 `COCELL_SERVER_URL` 为面板的 HTTPS 地址，通过密钥管理工具注入 `COCELL_ACCESS_TOKEN`，执行 `cocell connect` 和 `cocell project list --json`。见 [跨机任务与命令示例](skill/SKILL.md)。
 - **执行端 Host**　准备 `codex` 或同时准备 `claude` 和 `claude-agent-acp`，使用本机用户的引擎配置。设置同一服务地址，首次登记时通过安全渠道注入一次性 `COCELL_PAIRING_CODE`。只登记可信目录，执行 `cocell register /absolute/workspace`，随后 `unset COCELL_PAIRING_CODE` 并保持 `cocell up` 运行。无需操作员令牌。升级后在无在途任务时重启 Connector。
 
-默认模式使用 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/co-cell`。已有手动安装或修改的同名 Skill 时，先备份并移出目标目录。旧版手动 APM 包应先用原安装路径执行 `apm uninstall -g 原路径`，避免卸载新版时恢复旧包。
+默认模式使用 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/co-cell`。安装器按本机安装记录核对文件。若已有手动安装、修改过的文件或无安装记录的旧版本，先核对并备份移出 `~/.local/bin/cocell` 和对应 Skill。旧版手动 APM 包应先用原安装路径执行 `apm uninstall -g 原路径`，避免卸载新版时恢复旧包。
 
 `--apm` 从固定路径升级。安装中断后使用同一发行包和参数重试。执行 `apm uninstall -g "$HOME/.local/share/cocell/apm/co-cell"` 可移除两个 Skill，保留 CLI 和配对信息。移除 CLI 时先停止 Connector，再删除 `~/.local/bin/cocell`。
 

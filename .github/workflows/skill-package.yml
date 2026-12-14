@@ -31,10 +31,23 @@ jobs:
           dependencies: {}
           EOF
           test "$(node dist/cocell.mjs --version)" = "cocell $version"
-          tar -czf co-cell-skill.tar.gz skill/SKILL.md skill/apm.yml skill/install.sh dist/cocell.mjs
+          tar -czf co-cell-skill.tar.gz skill/SKILL.md skill/apm.yml skill/install.sh skill/install.mjs dist/cocell.mjs
           unset CLAUDE_CONFIG_DIR
           export HOME="$(mktemp -d)"
           tar -xzf co-cell-skill.tar.gz -C "$HOME"
+          cli="$HOME/.local/bin/cocell"
+          mkdir -p "$(dirname "$cli")"
+          printf '#!/bin/sh\ntouch "$HOME/executed"\n' > "$HOME/manual"
+          chmod +x "$HOME/manual"
+          ln -s "$HOME/manual" "$cli"
+          if sh "$HOME/skill/install.sh" --cli-only; then exit 1; fi
+          test -L "$cli"
+          unlink "$cli"
+          cp "$HOME/manual" "$cli"
+          if sh "$HOME/skill/install.sh" --cli-only; then exit 1; fi
+          cmp "$cli" "$HOME/manual"
+          test ! -e "$HOME/executed"
+          unlink "$cli"
           sh "$HOME/skill/install.sh" --cli-only
           test ! -e "$HOME/.claude/skills/co-cell"
           report=$(COCELL_ACCESS_TOKEN=sentinel COCELL_SERVER_URL=https://sentinel.example "$HOME/.local/bin/cocell" doctor)
@@ -53,9 +66,18 @@ jobs:
           chmod +x "$HOME/stub/apm"
           mv "$installed" "$HOME/saved"
           rmdir "$(dirname "$installed")"
-          echo previous > "$HOME/.local/bin/cocell"
-          if PATH="$HOME/stub:$PATH" sh "$HOME/skill/install.sh" --apm; then exit 1; else test "$?" = 67; fi
-          grep -qx previous "$HOME/.local/bin/cocell"
+          custom="$HOME/custom/skills/co-cell"
+          mkdir -p "$custom"
+          cp skill/SKILL.md "$custom/"
+          if CLAUDE_CONFIG_DIR="$HOME/custom" PATH="$HOME/stub:$PATH" sh "$HOME/skill/install.sh" --apm; then exit 1; else test "$?" = 1; fi
+          cmp skill/SKILL.md "$custom/SKILL.md"
+          mv "$custom" "$HOME/saved-custom"
+          if CLAUDE_CONFIG_DIR="$HOME/custom" PATH="$HOME/stub:$PATH" sh "$HOME/skill/install.sh" --apm; then exit 1; else test "$?" = 67; fi
+          cmp "$cli" dist/cocell.mjs
+          pkg="$HOME/.local/share/cocell/apm/co-cell"
+          echo manual > "$pkg/apm.yml"
+          if PATH="$HOME/stub:$PATH" sh "$HOME/skill/install.sh" --apm; then exit 1; else test "$?" = 1; fi
+          grep -qx manual "$pkg/apm.yml"
           sh "$HOME/skill/install.sh" --cli-only
           "$HOME/.local/bin/cocell" --help
       - name: Package the standalone APM directory
@@ -80,7 +102,7 @@ jobs:
           - **CLI and Claude Skill** — sh skill/install.sh
           - **CLI and both Skills** — sh skill/install.sh --apm (requires APM). To remove both Skills and keep the CLI, run `apm uninstall -g "$HOME/.local/share/cocell/apm/co-cell"`.
 
-          Back up and move unmanaged Skills first. For earlier APM installations, uninstall using the original package path before switching. The standalone co-cell-apm.tar.gz is still available for manual installs. Run `cocell --version` and `cocell doctor` to inspect the local setup.
+          Back up and move untracked or modified CLI and Skill files first, including older releases without install receipts. For earlier APM installations, uninstall using the original package path before switching. The standalone co-cell-apm.tar.gz is still available for manual installs. Run `cocell --version` and `cocell doctor` to inspect the local setup.
           EOF
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" co-cell-skill.tar.gz co-cell-apm.tar.gz --clobber

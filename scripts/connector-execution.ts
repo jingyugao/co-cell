@@ -12,7 +12,7 @@ import { remoteTarget, type RemoteBoxes } from './connector-remote.ts';
 
 type Workspace = z.infer<typeof executionWorkspace> & { remoteBox?: RemoteBoxes['projects'][string] };
 // In-process only, never accepted over the Host Connector wire.
-type ManagedExecution = { box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider; instructions?: string; claudeEffort?: string };
+type ManagedExecution = { codexTransport?: string; box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider; instructions?: string; claudeEffort?: string };
 type Kind = HostExecutionOperation['agentKind'];
 type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
 type ErrorData = { status: number; code: string; message: string };
@@ -145,6 +145,12 @@ export class ConnectorExecution {
         saved.kind !== kind || saved.endpoint !== endpoint || saved.cwd !== cwd) throw conflict();
     if (instructionDigest && saved.instructionDigest !== instructionDigest)
       throw new HostOperationError(409, 'BINDING_CONFLICT', '项目 Agent 指令或技能版本已变化，请新建会话');
+  }
+
+  async unloadCodex(ids: readonly string[]) {
+    if (!ids.length) return;
+    const client = await this.codexClient();
+    await Promise.all(ids.map(id => client.unsubscribe(id)));
   }
 
   private codexClient() {
@@ -287,7 +293,7 @@ export class ConnectorExecution {
     }
     const codexForWorkspace = async () => {
       const client = await this.codexClient();
-      return target ? client.forBox(target) : client;
+      return target ? client.forBox({ ...target, transport: managed?.codexTransport }) : client;
     };
     if (operation.action === 'claude-defaults') return this.claudeCall(workspace, '/model-defaults', signal);
     if (operation.action === 'codex-models') return (await this.codexClient()).models();

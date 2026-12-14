@@ -1,3 +1,4 @@
+import { ExecTunnels } from './exec-tunnel.js';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -54,7 +55,8 @@ export class CentralRuntime extends ConnectorSessions {
       if (!executor.engines.includes('codex') || !executor.engines.includes('claude-code'))
         throw new Error('Central Runtime requires Codex, Claude Code and Claude ACP');
       const credentials = await mkdtemp(join(tmpdir(), 'cocell-central-'));
-      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials, instructions);
+      const tunnels = await ExecTunnels.listen(options.cellboxUrl, EXEC_SERVER_PORT, process.env.CELLBOX_CLIENT_ID);
+      const runtime = new CentralRuntime(options.includes, state, provider, lease, executor, credentials, instructions, tunnels);
       lease.signal.addEventListener('abort', () => { void runtime.close(); }, { once: true });
       lease.assertHeld();
       return runtime;
@@ -62,7 +64,7 @@ export class CentralRuntime extends ConnectorSessions {
   }
 
   private constructor(readonly includes: (id: string) => boolean, private state: State, private provider: DirectModelProvider,
-    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string, private instructions: Instructions) { super(); }
+    private lease: SharedLease, private executor: ConnectorExecution, private credentials: string, private instructions: Instructions, private tunnels: ExecTunnels) { super(); }
 
   protected async bind(session: Session, nativeId: string) {
     // In particular, Claude's native ID may only become available in the first snapshot.
@@ -105,31 +107,42 @@ export class CentralRuntime extends ConnectorSessions {
       const { permissionMode, modelReasoningEffort, collaborationMode, fastMode } = session.settings;
       provider = { ...provider, developerInstructions: instructions, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
     }
+    const transport = op.action === 'submit' && op.agentKind === 'codex' ? this.tunnels.enter(project.id, boxId) : undefined;
     try {
       return await this.executor.execute(workspace, op, deadline, {
-        box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId, instructions, provider, claudeEffort: session.settings.claudeEffort,
+        codexTransport: transport?.url, box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId, instructions, provider, claudeEffort: session.settings.claudeEffort,
       });
     } catch (error) {
       deadline.throwIfAborted();
       const visible = visibleHostError(error);
       throw new HttpError(visible.status, visible.message);
-    }
+    } finally { transport?.leave(); }
   }
 
-  async busy(projectId: string, boxId: string) {
+  async busy(projectId: string, boxId: string, unload = false) {
     this.lease.assertHeld();
     const workspace = workspaceKey(projectId, boxId);
+    const idle: string[] = [];
     const signal = AbortSignal.timeout(10_000);
     for (const session of await this.state.listProjectSessions(projectId)) {
       if (!await this.executor.hasTarget(projectId, workspace, session.id)) continue;
       const page = await this.history(session, undefined, 1, signal);
       if (page.status === 'active' || page.turns.some(turn => turn.status === 'running')) return true;
+      if (session.agentKind !== 'claude-code' && page.nativeId && page.status === 'idle') idle.push(page.nativeId);
     }
+    // A loaded 0.177.3 thread retains the old executor even after environment/add.
+    // Drop its subscription before revoking the stream so resume rebinds it.
+    if (unload) await this.executor.unloadCodex(idle);
     return false;
+  }
+
+  fence(boxId: string) {
+    return this.tunnels.fence(boxId, projectId => this.busy(projectId, boxId, true));
   }
 
   private closing?: Promise<void>;
   close() {
+    this.tunnels.close();
     return this.closing ??= this.executor.close().finally(async () => {
       try { await rm(this.credentials, { force: true, recursive: true }); }
       finally { await this.lease.release(); }

@@ -8,7 +8,7 @@ import { AppServerRpcError, CodexAppServerClient, nativeModelList, nativeTurnOpt
 import type { UserInputRequest } from '../protocol/user-input-types.ts';
 
 export type CodexProvider = ThreadOptions & { developerInstructions?: string };
-type BoxTarget = { boxId: string; cwd: string; execServerUrl: string; authBearerToken?: string };
+type BoxTarget = { transport?: string; boxId: string; cwd: string; execServerUrl: string; authBearerToken?: string };
 type BoxEnvironment = BoxTarget & { environmentId: string };
 type Question = { threadId: string; turnId: string; rpcId: string | number; questionIds: string[]; request: UserInputRequest };
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
@@ -27,7 +27,7 @@ function threadTime(seconds: number | undefined) {
 
 export class ConnectorCodex {
   private readonly client: CodexAppServerClient;
-  private readonly state = { closed: false, questions: new Map<string, Question>(), registrations: new Map<string, Promise<void>>() };
+  private readonly state = { closed: false, questions: new Map<string, Question>(), registrations: new Map<string, { url: string; ready: Promise<void> }>() };
   private readonly remote?: BoxEnvironment;
   private readonly remoteOnly: boolean;
 
@@ -88,19 +88,21 @@ export class ConnectorCodex {
   private async prepare(cwd: string) {
     const selection = this.selection(cwd);
     if (!this.remote) return selection;
-    const { environmentId, execServerUrl, authBearerToken } = this.remote;
+    const { environmentId, authBearerToken } = this.remote;
+    const execServerUrl = this.remote.transport ?? this.remote.execServerUrl;
     const { registrations } = this.state;
     // Re-adding even an unchanged executor resets its active connection.
     let registered = registrations.get(environmentId);
-    if (!registered) {
-      registered = this.client.request<void>('environment/add', { environmentId, execServerUrl,
+    if (registered?.url !== execServerUrl) {
+      const ready = this.client.request<void>('environment/add', { environmentId, execServerUrl,
         ...(authBearerToken && { authBearerToken }) }).catch(cause => {
-        registrations.delete(environmentId);
+        if (registrations.get(environmentId)?.ready === ready) registrations.delete(environmentId);
         throw cause;
       });
+      registered = { url: execServerUrl, ready };
       registrations.set(environmentId, registered);
     }
-    await registered;
+    await registered.ready;
     // environment/info can wait indefinitely for recovery. Status probes do
     // not start recovery, and a failed registration may be retried next time.
     const deadline = Date.now() + 5000;
@@ -221,6 +223,10 @@ export class ConnectorCodex {
     const detached = thread.status?.type === 'idle' && Array.isArray(thread.environments) && !thread.environments.length;
     if (!unloaded && !detached) this.checkSelection(thread);
     return thread;
+  }
+
+  async unsubscribe(threadId: string) {
+    await this.client.request('thread/unsubscribe', { threadId });
   }
 
   async discover(cwd: string, cursor?: string) {

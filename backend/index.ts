@@ -212,8 +212,10 @@ async function createCellbox() {
     isCentralBox: (boxId: string): boolean => manager.isCentralBox(boxId) };
   const cellboxRuntime=new CellboxRuntimeIntegration({...runtimePolicy,agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,
     extensions: [{ name: 'native-app-server-connections', pre: async context => {
-      if (context.sandboxId && ['pause', 'checkpoint', 'destroy'].includes(context.action))
+      if (context.sandboxId && ['pause', 'checkpoint', 'destroy'].includes(context.action)) {
         await closeNativeSandboxConnections(context.sandboxId);
+        return centralRuntime?.fence(context.sandboxId);
+      }
     } }, appServerReader.extension],
     sharedDataRoot,
     secrets, toolBrokerUrl, connector: boxConnector, connectorCoordinator: coordinator, logger: runtimeLog,

@@ -79,7 +79,7 @@ async function agentGroup(agentHome) {
   const { gid } = await stat(agentHome);
   return gid === 0 ? undefined : gid;
 }
-async function execute(executable, args, env, cwd, timeoutMs, gid) {
+async function execute(executable, args, env, cwd, gid) {
   if (gid !== undefined) process.umask(0o002);
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true, ...(gid !== undefined ? { gid } : {}) });
@@ -90,11 +90,7 @@ async function execute(executable, args, env, cwd, timeoutMs, gid) {
     const kill = () => { if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already exited. */ } };
     // The native command has its own process group. Forward cancellation from the guest.
     process.on('SIGTERM', kill);
-    const timer = setTimeout(kill, timeoutMs);
-    const cleanup = () => {
-      clearTimeout(timer);
-      process.removeListener('SIGTERM', kill);
-    };
+    const cleanup = () => process.removeListener('SIGTERM', kill);
     child.once('error', error => { cleanup(); reject(error); });
     child.once('close', (code, signal) => { cleanup(); resolve({ exitCode: signal ? 124 : code ?? 1, stdout, stderr }); });
   });
@@ -102,12 +98,13 @@ async function execute(executable, args, env, cwd, timeoutMs, gid) {
 
 function executionDetails(execution, home, credential) {
   if (execution === undefined) return null;
+  // Keep validating the broker payload shared with older Harnesses that require timeoutMs.
   validateDynamicToolExecution(execution, { credentialAvailable: Boolean(credential) });
   const env = {};
   for (const [key, template] of Object.entries(execution.env)) {
     env[key] = template.replaceAll('${HOME}', home).replaceAll('${CREDENTIAL}', credential ?? '');
   }
-  return { executable: execution.executable, args: execution.args, env, timeoutMs: execution.timeoutMs };
+  return { executable: execution.executable, args: execution.args, env };
 }
 
 async function runtimeConfig(config) {
@@ -173,7 +170,7 @@ export async function runProtectedTool(tool, inputArgs, options = {}) {
   const execution = executionDetails(setup.execution, home, credential);
   if (!execution) throw new Error('Dynamic tool is no longer configured');
   const result = await execute(execution.executable, [...execution.args, ...setup.args], { ...env, ...execution.env }, options.cwd ?? process.cwd(),
-    execution.timeoutMs, await agentGroup(options.agentHome ?? '/home/agent'));
+    await agentGroup(options.agentHome ?? '/home/agent'));
   (options.stdout ?? process.stdout).write(result.stdout);
   (options.stderr ?? process.stderr).write(result.stderr);
   await restoreCredentialOwnership(home, setup.credentialPaths);

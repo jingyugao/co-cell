@@ -77,7 +77,7 @@ if (providerName !== 'cellbox' && providerName !== 'none') throw new Error('Unsu
 const managed = providerName === 'cellbox';
 const configuredCentral = centralSettings(process.env);
 const central = configuredCentral && { ...configuredCentral, includes: (id: string): boolean =>
-  configuredCentral.includes(id) && !manager.isSystemProject(id) };
+  configuredCentral.includes(id) && manager.supportsCentralRuntime(id) };
 if (central && (!managed || process.env.COCELL_CELLBOX_CONNECTOR === '1'))
   throw new Error('Central Runtime requires Cellbox without the in-Box Connector');
 if ((process.env.COCELL_ACCESS_TOKEN?.length ?? 0) < 32) throw new Error('COCELL_ACCESS_TOKEN must contain at least 32 bytes');

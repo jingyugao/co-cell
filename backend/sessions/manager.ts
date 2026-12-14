@@ -228,8 +228,11 @@ export class SessionManager {
   }
 
   setClaudeRuntime(client: ClaudeBoxClient) { this.claude = client; }
-  isSystemProject(id: string) {
-    return this.projects.find(id)?.name.trim().toLowerCase() === 'system';
+  supportsCentralRuntime(id: string) {
+    // Provisioning and explicit restores select an engine before publishing the new Box.
+    const project = this.projects.find(id);
+    return Boolean(project && project.executionMode === 'sandbox' && !project.workspaceId
+      && project.name.trim().toLowerCase() !== 'system');
   }
   isCentralBox(boxId: string) {
     return this.projects.list().some(project => project.executionMode === 'sandbox'

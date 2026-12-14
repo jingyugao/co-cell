@@ -166,3 +166,23 @@ test('new sessions and restarted projects retain their selected image version', 
     assert.deepEqual(sibling.imageSelection, selection);
   } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test('central routing covers unbound and restoring Sandboxes while isolating Host and system projects', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-central-list-'));
+  const state = new MemoryWebStateStore();
+  const at = '2026-10-01T00:00:00.000Z';
+  const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'test',
+    modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
+  const base: Project = { id: 'new', name: 'Dev', executionMode: 'sandbox', workingDirectory: defaults.workingDirectory,
+    requirementUrl: null, status: 'active', archivedAt: null, createdAt: at, updatedAt: at };
+  await state.saveProject(base);
+  await state.saveProject({ ...base, id: 'restore', status: 'archived', archivedAt: at });
+  await state.saveProject({ ...base, id: 'special', name: ' SYSTEM ' });
+  await state.saveProject({ ...base, id: 'host', executionMode: 'local', workspaceId: 'workspace' });
+  const manager = new SessionManager(directory, defaults, state);
+  try {
+    await manager.init();
+    assert.deepEqual(['new', 'restore', 'special', 'host', 'missing'].map(id => manager.supportsCentralRuntime(id)),
+      [true, true, false, false, false]);
+  } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
+});

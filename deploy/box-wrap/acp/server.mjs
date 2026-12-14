@@ -798,7 +798,11 @@ export async function startClaudeAcpHost({ directory, workspace, agentHome, shar
       // A direct import from an older Host saved these inputs as ordinary turns.
       const notificationIds = local ? new Set(native.map(turn => turn.id)) : undefined;
       const saved = notificationIds?.size ? state.turns.filter(turn => !notificationIds.has(turn.id)) : state.turns;
-      const base = local && history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds, history.itemSources) : saved;
+      // Remote sessions have no independent terminal writer. The new transcript input is
+      // linked only after session/prompt returns, so don't publish its provisional duplicate.
+      const merged = local && history ? mergeClaudeHistory(saved, history.turns, history.userRecordIds, history.itemSources) : saved;
+      const base = remote && saved.some(turn => turn.status === 'running')
+        ? merged.filter(turn => turn.turnOrigin !== 'terminal') : merged;
       const notifications = unmappedClaudeNotifications(base, native);
       const terminal = local && state.threadId ? (await observeTerminal(state)).terminal : undefined;
       const version = versions.get(id);

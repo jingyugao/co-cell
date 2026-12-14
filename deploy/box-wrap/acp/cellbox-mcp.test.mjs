@@ -18,11 +18,11 @@ test('remote ACP isolates its Claude home and restricts both new and reloaded se
   await mkdir(workspace);
   await writeFile(command, `#!${process.execPath}
 import { createInterface } from 'node:readline';
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 const sessionId = '${native}';
-createInterface({ input: process.stdin }).on('line', line => {
+createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params } = JSON.parse(line);
   const config = process.env.CLAUDE_CONFIG_DIR;
   if (method === 'session/new' || method === 'session/load') {
@@ -31,8 +31,14 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'session/prompt') {
     const cwd = process.cwd(), dir = join(config, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
     mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, sessionId + '.jsonl'), JSON.stringify({ type: 'user', uuid: randomUUID(), cwd,
+    const path = join(dir, sessionId + '.jsonl');
+    const parentUuid = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').trim().split('\\n').at(-1)).uuid : null;
+    appendFileSync(path, JSON.stringify({ type: 'user', uuid: randomUUID(), parentUuid, cwd,
       sessionId, timestamp: new Date().toISOString(), message: { content: params.prompt[0].text } }) + '\\n');
+    if (params.prompt[0].text === 'new') {
+      appendFileSync('written', 'yes');
+      while (!existsSync('release')) await new Promise(resolve => setTimeout(resolve, 10));
+    }
   }
   const result = method === 'initialize' ? { agentInfo: {
     name: '@agentclientprotocol/claude-agent-acp', version: readFileSync('version', 'utf8'),
@@ -49,6 +55,14 @@ createInterface({ input: process.stdin }).on('line', line => {
       const id = randomUUID();
       const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt, instructions: 'project-skill-index' }) });
       assert.equal(response.status, 200);
+      if (prompt === 'new') {
+        try {
+          await t.waitFor(() => readFile(join(workspace, 'written')));
+          const active = await (await fetch(url + '?limit=1', { headers })).json();
+          assert.deepEqual(active.turns.map(turn => [turn.id, turn.status]), [[id, 'running']]);
+          assert.equal(active.status, 'running');
+        } finally { await writeFile(join(workspace, 'release'), 'yes'); }
+      }
       await t.waitFor(async () => {
         const snapshot = await (await fetch(url, { headers })).json();
         if (prompt === 'old-agent') {
@@ -58,6 +72,7 @@ createInterface({ input: process.stdin }).on('line', line => {
           return;
         }
         assert.equal(snapshot.threadId, native);
+        assert.equal(snapshot.turns.filter(turn => turn.prompt === prompt).length, 1);
         assert.equal(snapshot.turns.find(turn => turn.id === id)?.status, 'completed');
       });
     } finally { await host.close(); }

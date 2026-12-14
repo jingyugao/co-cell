@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -29,10 +29,16 @@ try {
   if (await listening()) throw Error();
   stage = 'workspace';
   await mkdir(cwd, { recursive: true });
+  // The installed SSH ProxyCommand resolves Node and its helper through
+  // this immutable release. Existing HOME links remain owned by their creator.
+  stage = 'home-link';
+  await symlink(root, env.HOME + '/.cocell-harness').catch(error => {
+    if (error.code !== 'EEXIST') throw error;
+  });
   // The site initializer handles existing HOME and partial retries. Never log
   // its output or pass through environment credentials from a prior workload.
   stage = 'home-init';
-  child = spawn(root + '/bin/node', [root + '/cli/init/initialize.mjs'], { env, cwd, timeout: 8000, stdio: 'ignore' });
+  child = spawn(root + '/bin/node', [root + '/assets/cli/init/initialize.mjs'], { env, cwd, timeout: 8000, stdio: 'ignore' });
   if ((await once(child, 'close'))[0] !== 0 || stopping) throw Error();
   stage = 'exec-start';
   child = spawn(root + '/bin/codex-exec-server', ['--listen', 'ws://127.0.0.1:39001'], { env, cwd, stdio: 'ignore' });

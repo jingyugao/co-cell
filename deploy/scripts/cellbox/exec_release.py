@@ -15,7 +15,7 @@ def pack(node, server, profile, output):
         raise ValueError("exec-server version must match the central Codex package")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        for subdir in ("bin", "cli/init", "protected"):
+        for subdir in ("bin", "assets/cli/init", "protected"):
             (root / subdir).mkdir(parents=True)
         shutil.copy(node, root / "bin/node")
         shutil.copy(server, root / "bin/codex-exec-server")
@@ -25,7 +25,7 @@ def pack(node, server, profile, output):
             source = profile / "cli/init" / name
             if source.is_symlink() or not source.is_file():
                 raise ValueError("Missing or unsafe site initializer")
-            shutil.copy(source, root / "cli/init" / name)
+            shutil.copy(source, root / "assets/cli/init" / name)
         (root / "launch").write_text('#!/bin/sh\nset -eu\nroot=${0%/*}\nexec "$root/bin/node" "$root/exec-only.mjs"\n')
         # Mounted setup is invoked as root. HOME initialization must run only as the workload user.
         (root / "protected/setup").write_text("#!/bin/sh\nexit 0\n")

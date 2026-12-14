@@ -66,6 +66,13 @@ cellboxConnector:
   enabled: false
   projectIds: []
 
+centralRuntime:
+  enabled: false
+  allProjects: false
+  projectIds: []
+  engineRelease: ""
+  execRelease: ""
+
 ingress:
   enabled: false
   previewSubdomains: false

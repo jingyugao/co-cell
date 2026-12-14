@@ -23,5 +23,6 @@ jobs:
           shopt -s globstar
           node --import tsx --test \
             backend/{access,agent-builder,sandboxes,skills}/*.test.ts \
+            backend/images/service.test.ts backend/infra/storage/{coordination,web-state}.test.ts \
             fe/**/*.test.ts packages/sandbox/src/**/*.test.ts \
             protocol/*.test.ts util/*.test.ts

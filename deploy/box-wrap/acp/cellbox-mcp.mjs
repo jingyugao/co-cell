@@ -16,7 +16,6 @@ const tools = [
 ];
 
 function workspacePath(cwd, path) {
-  if (!path || path.includes('\0') || path.split('/').includes('..')) throw new Error('Invalid remote path');
   const name = posix.relative(cwd, posix.resolve(cwd, path));
   if (name === '..' || name.startsWith('../')) throw new Error('Path outside the remote workspace');
   return name;
@@ -37,6 +36,9 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
   if (!/^[a-zA-Z0-9_-]+$/.test(boxId) || !posix.isAbsolute(cwd)) throw new Error('Invalid Cellbox target');
   const base = cellboxUrl.replace(/\/$/, '') + '/v1';
   const box = '/boxes/' + boxId;
+  // A Box's workspace is immutable. Cache its verified root per MCP process;
+  // commands still need a fresh generation for execution.
+  let root;
   async function call({ name, arguments: args }) {
     const schema = tools.find(t => t.name === name)?.inputSchema;
     // Older transcripts used the literal "current". Accept it on replay only
@@ -55,13 +57,26 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
       }
       return response;
     }
-    if (name === 'command_run') {
-      const dir = workspacePath(cwd, args.working_directory ?? '.');
-      const current = await (await request(box)).json();
-      if (current.id !== boxId || current.phase !== 'running' || current.workspace !== cwd || !Number.isSafeInteger(current.generation))
+    const path = name === 'command_run' ? args.working_directory ?? '.' : args.path;
+    if (!path || path.includes('\0') || path.split('/').includes('..')) throw new Error('Invalid remote path');
+    let current;
+    if (!root || name === 'command_run') {
+      current = await (await request(box)).json();
+      if (current.id !== boxId || current.phase !== 'running' || !Number.isSafeInteger(current.generation)
+        || !posix.isAbsolute(current.workspace ?? '') || (root && current.workspace !== root))
         throw new Error('Bound Cellbox workspace is unavailable');
+      workspacePath(current.workspace, cwd);
+      root = current.workspace;
+    }
+    const absolute = posix.resolve(cwd, path);
+    const relative = workspacePath(root, absolute);
+    // The context index includes rules and skills in parent directories.
+    // Read those by exact path, without granting access to sibling projects.
+    const owner = /^(.*)\/(?:AGENTS(?:\.override)?\.md|CLAUDE\.md|\.(?:agents|claude)\/skills\/[a-zA-Z0-9_-]{1,64}\/SKILL\.md)$/.exec(absolute)?.[1];
+    if (name !== 'file_read' || owner === undefined || !cwd.startsWith(owner + '/')) workspacePath(cwd, absolute);
+    if (name === 'command_run') {
       let op = await (await request(box + '/execs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ argv: ['/bin/sh', '-c', args.command], expectedGeneration: current.generation, cwd: dir || undefined }) })).json();
+        body: JSON.stringify({ argv: ['/bin/sh', '-c', args.command], expectedGeneration: current.generation, cwd: relative || undefined }) })).json();
       const operation = op.id;
       while (!op.result?.execId && ['queued', 'running'].includes(op.status)) {
         op = await (await request('/operations/' + encodeURIComponent(operation) + '?waitMs=1000')).json();
@@ -81,7 +96,7 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
       return { id, execution_count: null, result: [], error: null, complete: null, exit_code: exitCode, logs: { stdout: log(stdout, false),
         stderr: log((stderr || '') + (truncated ? '\n[Cellbox output truncated]' : ''), true) } };
     }
-    const file = box + '/files?path=' + encodeURIComponent(workspacePath(cwd, args.path));
+    const file = box + '/files?path=' + encodeURIComponent(relative);
     if (name === 'file_write') {
       await request(file, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: args.content });
       return { status: 'written' };

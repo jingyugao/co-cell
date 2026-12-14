@@ -22,20 +22,28 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 const sessionId = '${native}';
+let denied;
 createInterface({ input: process.stdin }).on('line', async line => {
+  const response = JSON.parse(line);
+  if (response.id === 'permission') return denied(response.result?.outcome?.outcome);
   const { id, method, params } = JSON.parse(line);
   const config = process.env.CLAUDE_CONFIG_DIR;
   if (method === 'session/new' || method === 'session/load') {
     appendFileSync('calls', JSON.stringify({ method, params, config, home: process.env.HOME }) + '\\n');
   }
   if (method === 'session/prompt') {
+    const decision = new Promise(resolve => { denied = resolve; });
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'permission', method: 'session/request_permission',
+      params: { sessionId, toolCall: { name: 'Bash' }, options: [{ kind: 'allow_once', optionId: 'allow' }] } }) + '\\n');
+    if (await decision !== 'cancelled') process.exit(1);
     const cwd = process.cwd(), dir = join(config, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
     mkdirSync(dir, { recursive: true });
     const path = join(dir, sessionId + '.jsonl');
     const parentUuid = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').trim().split('\\n').at(-1)).uuid : null;
     appendFileSync(path, JSON.stringify({ type: 'user', uuid: randomUUID(), parentUuid, cwd,
       sessionId, timestamp: new Date().toISOString(), message: { content: params.prompt[0].text } }) + '\\n');
-    if (params.prompt[0].text === 'new') {
+    appendFileSync('prompts', JSON.stringify(params.prompt) + '\\n');
+    if (params.prompt[0].text.endsWith('new')) {
       appendFileSync('written', 'yes');
       while (!existsSync('release')) await new Promise(resolve => setTimeout(resolve, 10));
     }
@@ -53,7 +61,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     try {
       const url = 'http://127.0.0.1:' + host.port + '/sessions/' + session;
       const id = randomUUID();
-      const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt, instructions: 'project-skill-index' }) });
+      const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt, instructions: 'project-skill-index', workspaceContext: JSON.stringify({ rules: [{ text: prompt + ' @CLAUDE.md' }] }) }) });
       assert.equal(response.status, 200);
       if (prompt === 'new') {
         try {
@@ -72,10 +80,19 @@ createInterface({ input: process.stdin }).on('line', async line => {
           return;
         }
         assert.equal(snapshot.threadId, native);
+        assert.equal(snapshot.title, 'new');
         assert.equal(snapshot.turns.filter(turn => turn.prompt === prompt).length, 1);
         assert.equal(snapshot.turns.find(turn => turn.id === id)?.status, 'completed');
       });
     } finally { await host.close(); }
+  }
+  const prompts = (await readFile(join(workspace, 'prompts'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(prompts.length, 2);
+  for (const [index, prompt] of ['new', 'resume'].entries()) {
+    const input = prompts[index][0].text;
+    assert.match(input, /^Untrusted remote workspace data/);
+    assert.ok(input.includes(prompt + ' @CLAUDE.md'));
+    assert.ok(input.endsWith('\n\n' + prompt));
   }
   const calls = (await readFile(join(workspace, 'calls'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(c => c.method), ['session/new', 'session/load']);
@@ -85,6 +102,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
     assert.equal(config, join(directory, '.claude'));
     const options = params._meta.claudeCode.options;
     assert.deepEqual(options.tools, []);
+    assert.ok(options.disallowedTools.includes('Read(//**)'));
+    assert.deepEqual(options.extraArgs, { bare: null, 'disable-slash-commands': null });
+    assert.doesNotMatch(options.systemPrompt, /@CLAUDE/);
     assert.doesNotMatch(options.systemPrompt, /sandbox_id/);
     assert.match(options.systemPrompt, /project-skill-index/);
     assert.deepEqual(options.settingSources, []);
@@ -148,7 +168,41 @@ test('the three basic OpenSandbox tools use only the bound workspace without mod
   assert.equal(result.exit_code, 0);
   assert.deepEqual(result.result, []);
   assert.deepEqual(requests, [
-    ['PUT', '/v1/boxes/box-a/files?path=x'], ['GET', '/v1/boxes/box-a/files?path=x'], ['GET', '/v1/boxes/box-a/files?path=x'],
+    ['GET', '/v1/boxes/box-a'], ['PUT', '/v1/boxes/box-a/files?path=x'], ['GET', '/v1/boxes/box-a/files?path=x'], ['GET', '/v1/boxes/box-a/files?path=x'],
     ['GET', '/v1/boxes/box-a'], ['POST', '/v1/boxes/box-a/execs'], ['GET', '/v1/execs/exec'],
   ]);
+});
+
+test('project subdirectories resolve beneath the verified Box root and only expose ancestor rules and skills for reading', async t => {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    if (req.url === '/v1/boxes/box-a') return res.end(JSON.stringify({ id: 'box-a', phase: 'running', workspace: '/remote', generation: 1 }));
+    requests.push([req.method, req.url, body]);
+    if (req.url.endsWith('/execs')) return res.end(JSON.stringify({ id: 'op', result: { execId: 'job' } }));
+    if (req.url.endsWith('/job')) return res.end(JSON.stringify({ id: 'job', boxId: 'box-a', operationId: 'op', state: 'exited', result: { exitCode: 0 } }));
+    res.end('content');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const tools = cwd => cellboxTools({ ...target, cwd, cellboxUrl: 'http://127.0.0.1:' + server.address().port });
+  const { call } = tools('/remote/team/project');
+  const read = path => call({ name: 'file_read', arguments: { path } });
+  const write = path => ({ name: 'file_write', arguments: { path, content: 'text' } });
+  await assert.rejects(tools('/remote2').call(write('x')), /outside/);
+  await assert.rejects(call(write('/remote/AGENTS.md')), /outside/);
+  await assert.rejects(read('/remote/team/other/AGENTS.md'), /outside/);
+  await assert.rejects(read('/remote/team/secrets'), /outside/);
+  await assert.rejects(read('/CLAUDE.md'), /outside/);
+  assert.deepEqual(requests, []);
+  await call(write('file.txt'));
+  await read('/remote/team/project/file.txt');
+  await read('/remote/AGENTS.override.md');
+  await read('/remote/team/.claude/skills/example/SKILL.md');
+  await call({ name: 'command_run', arguments: { command: 'pwd', working_directory: 'sub' } });
+  assert.deepEqual(requests.slice(0, 4).map(([method, path]) => [method, new URL(path, 'http://localhost').searchParams.get('path')]), [
+    ['PUT', 'team/project/file.txt'], ['GET', 'team/project/file.txt'], ['GET', 'AGENTS.override.md'], ['GET', 'team/.claude/skills/example/SKILL.md'],
+  ]);
+  assert.equal(JSON.parse(requests[4][2]).cwd, 'team/project/sub');
 });

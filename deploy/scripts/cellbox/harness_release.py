@@ -2,6 +2,7 @@
 import argparse
 import base64
 import errno
+import fcntl
 import gzip
 import hashlib
 import json
@@ -11,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
@@ -258,7 +260,7 @@ def build_image(bundle, image):
     print(revision)
 
 
-def prepare_protected_release(shared, dest, *, check_guest_access=False):
+def prepare_protected_release(shared, dest, *, check_guest_access=False, ensure_pins=True):
     if os.geteuid() != 0:
         raise ValueError("Publish protected tools as root so Guest can verify their ownership")
     root = shared / "harness"
@@ -273,21 +275,26 @@ def prepare_protected_release(shared, dest, *, check_guest_access=False):
                 raise ValueError(f"Guest cannot traverse Harness directory: {path}")
         finally:
             os.close(fd)
-    # CoCell writes Box selections. The runtime directory is created by that same service.
-    pins = root / "boxes"
-    try:
-        pins.mkdir(mode=0o755)
-    except FileExistsError:
-        if pins.is_symlink() or not pins.is_dir():
-            raise ValueError("Unexpected Harness Box selection directory")
-    else:
-        owner = (shared / "runtime").stat() if (shared / "runtime").is_dir() else shared.stat()
-        os.chown(pins, owner.st_uid, owner.st_gid, follow_symlinks=False)
+    if ensure_pins:
+        # CoCell writes Box selections. The runtime directory is created by that same service.
+        pins = root / "boxes"
+        try:
+            pins.mkdir(mode=0o755)
+        except FileExistsError:
+            if pins.is_symlink() or not pins.is_dir():
+                raise ValueError("Unexpected Harness Box selection directory")
+        else:
+            owner = (shared / "runtime").stat() if (shared / "runtime").is_dir() else shared.stat()
+            os.chown(pins, owner.st_uid, owner.st_gid, follow_symlinks=False)
+    check_cached_release(dest, check_guest_access)
+
+
+def check_cached_release(dest, check_guest_access):
     # A cached directory may predate root-owned releases. Never elevate its contents.
     if dest.exists():
         for path in (dest, *dest.rglob("*")):
             info = path.lstat()
-            if info.st_uid or info.st_mode & 0o022 or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022 or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 raise ValueError(f"Untrusted cached release entry: {path}")
             # pack_tree normalizes modes using only the owner execute bit.
             # Guest runs as a non-root user, except for protected tools.
@@ -322,14 +329,14 @@ def check_layer_access(layers, digest, ref):
             raise PermissionError(f"CoCell cannot read Harness layer: {path}")
 
 
-def confirm_publication(root, digest, expected_ref):
+def confirm_publication(root, digest, expected_ref, *, selected=True):
     layers = root / "layers"
     mount = layers / "mounts" / digest
     current = root / "current"
     agent_image.verified_layers(layers, expected_ref)
     check_layer_access(layers, digest, expected_ref)
     if (mount.is_symlink() or mount.read_bytes() != agent_image.encode(expected_ref)
-            or current.is_symlink() or current.read_text().strip() != digest):
+            or selected and (current.is_symlink() or current.read_text().strip() != digest)):
         raise ValueError("Harness publication readback mismatch")
     return publication_receipt(digest, expected_ref)
 
@@ -378,10 +385,13 @@ def publish(source, digest, shared, select_current=True, *, commit=None, expecte
                 raise ValueError("Release has no executable launch entry")
             candidate = stage
         if (candidate / "protected").is_dir():
-            prepare_protected_release(shared, dest, check_guest_access=expected_ref is not None)
+            prepare_protected_release(shared, dest, check_guest_access=expected_ref is not None,
+                                      ensure_pins=select_current or expected_ref is None)
             current = root / "current"
-            if expected_ref is not None and current.exists() and not current.lstat().st_mode & 0o004:
+            if select_current and expected_ref is not None and current.exists() and not current.lstat().st_mode & 0o004:
                 raise ValueError("CoCell cannot read cached Harness current pointer")
+        elif expected_ref is not None:
+            check_cached_release(dest, True)
         def install():
             if candidate != dest:
                 try:
@@ -402,13 +412,13 @@ def publish(source, digest, shared, select_current=True, *, commit=None, expecte
                     raise ValueError("Mounted release digest mismatch")
                 layers = root / "layers"
                 mount = layers / "mounts" / digest
-                if expected_ref is not None and candidate == dest and select_current:
+                if expected_ref is not None and candidate == dest:
                     try:
-                        receipt = confirm_publication(root, digest, expected_ref)
+                        receipt = confirm_publication(root, digest, expected_ref, selected=select_current)
                     except (FileNotFoundError, ValueError):
                         pass  # Republish missing blobs. Immutable conflicts must fail in put().
                     else:
-                        print(f"Harness {digest} already current and verified; skipping publish")
+                        print(f"Harness {digest} already verified; skipping publish")
                         return receipt
                 ref = agent_image.publish(candidate, layers, None, pack_tree)
                 if expected_ref is not None and ref != expected_ref:
@@ -428,9 +438,71 @@ def publish(source, digest, shared, select_current=True, *, commit=None, expecte
             pointer.write_text(digest + "\n")
             pointer.chmod(0o644)
             pointer.replace(root / "current")
-            if expected_ref is not None:
-                return confirm_publication(root, digest, expected_ref)
+        if expected_ref is not None:
+            return confirm_publication(root, digest, expected_ref, selected=select_current)
     print(digest)
+
+
+def deployment_receipt(digest, ref, shared, mirror):
+    # Bind the acknowledgement to the ordered, independently configured roots.
+    roots = [str(shared), str(mirror) if mirror else None]
+    return agent_image.encode(dict(sha256=digest, ref=ref, roots=agent_image.digest(agent_image.encode(roots))))
+
+
+def publish_deployment(source, digest, shared, mirror, ref):
+    if not ref:
+        raise ValueError("Deployment requires a packed Agent Image")
+    if mirror is not None:
+        if (shared.is_relative_to(mirror) or mirror.is_relative_to(shared) or shared.samefile(mirror)
+                or ((shared / "harness").exists() and (mirror / "harness").exists()
+                    and (shared / "harness").samefile(mirror / "harness"))):
+            raise ValueError("Expected separate Harness publication roots")
+    targets = [mirror, shared] if mirror else [shared]
+    # Do not write through pre-existing aliases before checking layer receipts.
+    for target in targets:
+        layers = target / "harness/layers"
+        for path in (layers, layers / "blobs", layers / "agent-images", layers / "mounts"):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError("Untrusted Harness layer directory")
+    # Serialize the two verifications and current selection, including identical retries.
+    fd = os.open(shared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for target in targets:
+            receipt = publish(source, digest, target, select_current=target == shared, expected_ref=ref)
+            if receipt != publication_receipt(digest, ref):
+                raise ValueError("Missing or incorrect Harness publisher receipt")
+        return deployment_receipt(digest, ref, shared, mirror)
+    finally:
+        os.close(fd)
+
+
+def publish_stdin(stream, shared, mirror):
+    # Only the installed administrator entrypoint supplies roots. SSH forwards no
+    # arguments, filenames, executable publisher code or publication switches.
+    header = stream.readline(1024)
+    request = json.loads(header)
+    digest, ref = request["sha256"], request["ref"]
+    if (not re.fullmatch("[a-f0-9]{64}", digest)
+            or set(ref) != {"registry", "repository", "revision", "digest", "engineDigest"}
+            or ref["registry"] != "file:./layers" or ref["repository"] != "agent-images"
+            or not all(re.fullmatch(agent_image.SHA, ref[key]) for key in ("revision", "digest", "engineDigest"))
+            or header != deployment_receipt(digest, ref, shared, mirror) + b"\n"):
+        raise ValueError("Unexpected Harness deployment request or roots")
+    with tempfile.TemporaryDirectory() as temp:
+        bundle = Path(temp) / "bundle"
+        with bundle.open("xb") as target:
+            while chunk := stream.read(1 << 20):
+                if target.tell() + len(chunk) > MAX_SIZE:
+                    raise ValueError("Oversized Harness carrier")
+                target.write(chunk)
+        if file_hash(bundle).hexdigest() != digest:
+            raise ValueError("Harness carrier checksum mismatch")
+        return publish_deployment(str(bundle), digest, shared, mirror, ref)
 
 
 if __name__ == "__main__":
@@ -453,6 +525,10 @@ if __name__ == "__main__":
     install.add_argument("--sha256", required=True)
     install.add_argument("--shared-root", type=Path, required=True)
     install.add_argument("--expected-ref", type=json.loads, help="Require this packed Agent Image and skip a verified current release")
+    install.add_argument("--mirror-root", type=Path)
+    receive = commands.add_parser("publish-stdin", help="Installed publisher with administrator-fixed roots")
+    receive.add_argument("--shared-root", type=Path, required=True)
+    receive.add_argument("--mirror-root", type=Path)
     args = parser.parse_args()
     os.umask(0o022)
     if args.command == "prepare":
@@ -464,7 +540,10 @@ if __name__ == "__main__":
         pack(args.artifacts, args.node, args.output, args.assets)
     elif args.command == "image":
         build_image(args.bundle, args.image)
+    elif args.command == "publish-stdin":
+        print(publish_stdin(sys.stdin.buffer, args.shared_root, args.mirror_root).decode())
+    elif args.mirror_root or args.expected_ref is not None:
+        receipt = publish_deployment(args.source, args.sha256, args.shared_root, args.mirror_root, args.expected_ref)
+        print((receipt if args.mirror_root else publication_receipt(args.sha256, args.expected_ref)).decode())
     else:
-        receipt = publish(args.source, args.sha256, args.shared_root, expected_ref=args.expected_ref)
-        if args.expected_ref is not None:
-            print(receipt.decode())
+        publish(args.source, args.sha256, args.shared_root)

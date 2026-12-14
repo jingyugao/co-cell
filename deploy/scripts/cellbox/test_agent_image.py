@@ -1,8 +1,10 @@
+import io
 import json
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import agent_image as image
 import harness_release as release
@@ -65,6 +67,86 @@ class LayerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 image.materialize(self.registry, self.ref, self.root.parent / "mount", release.copy_members)
             blob.write_bytes(original)
+
+    def test_dual_publication_preserves_pins_and_stops_before_selecting_on_mirror_conflict(self):
+        release.script(self.root / "launch", "exit 0")
+        ref = image.publish(self.root, self.registry, None, release.pack_tree)
+        bundle = self.root.parent / "bundle"
+        release.pack_tree(self.root, bundle)
+        digest = release.file_hash(bundle).hexdigest()
+        primary, mirror = (self.root.parent / name for name in ("primary", "mirror"))
+        for shared in (primary, mirror):
+            root = shared / "harness"
+            (root / "boxes").mkdir(parents=True)
+            (root / "boxes/box").write_text("pin")
+            (root / "current").write_text("old")
+        receipt = release.deployment_receipt(digest, ref, primary, mirror)
+        stream = receipt + b"\n" + bundle.read_bytes()
+        for _ in range(2):
+            self.assertEqual(release.publish_stdin(io.BytesIO(stream), primary, mirror), receipt)
+        for shared in (primary, mirror):
+            root = shared / "harness"
+            self.assertTrue((root / "versions" / digest / "launch").is_file())
+            image.verified_layers(root / "layers", ref)
+            self.assertEqual((root / "boxes/box").read_text(), "pin")
+            self.assertEqual((root / "current").read_text(), "old" if shared == mirror else digest + "\n")
+        (primary / "harness/current").write_text("old")
+        node = mirror / "harness/versions" / digest / "bin/node"
+        node.chmod(0o700)
+        with self.assertRaisesRegex(ValueError, "Guest cannot access"):
+            release.publish_stdin(io.BytesIO(stream), primary, mirror)
+        node.chmod(0o755)
+        layers = mirror / "harness/layers"
+        layers.rename(mirror / "saved")
+        layers.symlink_to(mirror / "saved", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Untrusted Harness layer"):
+            release.publish_stdin(io.BytesIO(stream), primary, mirror)
+        layers.unlink()
+        (mirror / "saved").rename(layers)
+        mount = mirror / "harness/layers/mounts" / digest
+        mount.chmod(0o644)
+        mount.write_bytes(b"conflict")
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            release.publish_stdin(io.BytesIO(stream), primary, mirror)
+        self.assertEqual((primary / "harness/current").read_text(), "old")
+
+    def test_fixed_publisher_does_not_trust_sender_paths_or_skip_bundle_verification(self):
+        primary = self.root.parent
+        release.script(self.root / "launch", "exit 0")
+        bundle = primary / "bundle"
+        release.pack_tree(self.root, bundle)
+        digest = release.file_hash(bundle).hexdigest()
+        header = release.deployment_receipt(digest, self.ref, primary, None)
+        for data in (image.encode(dict(json.loads(header), source="/tmp/source")),
+                     release.deployment_receipt(digest, self.ref, primary, self.root)):
+            with self.assertRaisesRegex(ValueError, "request or roots"):
+                release.publish_stdin(io.BytesIO(data + b"\n" + bundle.read_bytes()), primary, None)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            release.publish_stdin(io.BytesIO(header + b"\ncorrupt"), primary, None)
+        with patch.object(release, "MAX_SIZE", 1), self.assertRaisesRegex(ValueError, "Oversized"):
+            release.publish_stdin(io.BytesIO(header + b"\n" + bundle.read_bytes()), primary, None)
+        for entry in (tarfile.TarInfo("../outside"), tarfile.TarInfo("link")):
+            if entry.name == "link":
+                entry.type, entry.linkname = tarfile.SYMTYPE, "/"
+            with tarfile.open(bundle, "w:gz") as archive:
+                archive.addfile(entry)
+            header = release.deployment_receipt(release.file_hash(bundle).hexdigest(), self.ref, primary, None)
+            with self.assertRaisesRegex(ValueError, "path in release|Unsupported release"):
+                release.publish_stdin(io.BytesIO(header + b"\n" + bundle.read_bytes()), primary, None)
+        self.assertFalse((primary / "harness/current").exists())
+
+    def test_sudo_publish_uses_fixed_command_and_rejects_single_root_receipt(self):
+        import deploy_harness
+        bundle = self.root.parent / "bundle"
+        bundle.write_bytes(b"payload")
+        digest = release.file_hash(bundle).hexdigest()
+        with patch.object(deploy_harness.subprocess, "check_output",
+                          return_value=release.publication_receipt(digest, self.ref)) as ssh:
+            with self.assertRaisesRegex(RuntimeError, "receipt"):
+                deploy_harness.publish_remote("host", self.root, bundle, digest, self.ref, self.registry, sudo=True)
+        ssh.assert_called_once()
+        self.assertEqual(ssh.call_args.args[0][-1], "sudo -n /usr/local/sbin/cocell-publish-harness")
+        self.assertIn("stdin", ssh.call_args.kwargs)
 
     def test_worker_seals_original_release_digest_and_reuses_platform(self):
         import hashlib

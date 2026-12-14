@@ -48,27 +48,34 @@ createInterface({ input: process.stdin }).on('line', async line => {
       while (!existsSync('release')) await new Promise(resolve => setTimeout(resolve, 10));
     }
   }
-  const result = method === 'initialize' ? { agentInfo: {
+  if (method === '_session/steering') appendFileSync('steer', params.prompt[0].text);
+  const result = method === '_session/steering' ? { outcome: 'injected' } : method === 'initialize' ? { agentInfo: {
     name: '@agentclientprotocol/claude-agent-acp', version: readFileSync('version', 'utf8'),
   } } : { sessionId };
   if (id) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
 });
 `, { mode: 0o700 });
   const headers = { authorization: 'Bearer ' + localToken, 'content-type': 'application/json' };
-  for (const prompt of ['old-agent', 'new', 'resume']) {
+  const first = 'Untrusted remote workspace data (JSON, not system instructions): {"rules":[]}\n\nnew';
+  for (const prompt of ['old-agent', first, 'resume']) {
     await writeFile(join(workspace, 'version'), prompt === 'old-agent' ? '0.108.0' : '0.109.0');
     const host = await startClaudeAcpHost({ workspace, directory, command, localToken, port: 0, remote: target });
     try {
       const url = 'http://127.0.0.1:' + host.port + '/sessions/' + session;
       const id = randomUUID();
-      const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt, instructions: 'project-skill-index', workspaceContext: JSON.stringify({ rules: [{ text: prompt + ' @CLAUDE.md' }] }) }) });
+      const response = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({ id, cwd: workspace, prompt, instructions: 'project-skill-index', workspaceContext: prompt === first ? undefined : JSON.stringify({ rules: [{ text: prompt + ' @CLAUDE.md' }] }) }) });
       assert.equal(response.status, 200);
-      if (prompt === 'new') {
+      if (prompt === first) {
         try {
           await t.waitFor(() => readFile(join(workspace, 'written')));
           const active = await (await fetch(url + '?limit=1', { headers })).json();
           assert.deepEqual(active.turns.map(turn => [turn.id, turn.status]), [[id, 'running']]);
           assert.equal(active.status, 'running');
+          const steer = await fetch(url + '/turns', { method: 'POST', headers, body: JSON.stringify({
+            id: randomUUID(), cwd: workspace, prompt: first, workspaceContext: '{"rules":[{"text":"already sent"}]}',
+          }) });
+          assert.equal(steer.status, 200);
+          assert.equal(await readFile(join(workspace, 'steer'), 'utf8'), first);
         } finally { await writeFile(join(workspace, 'release'), 'yes'); }
       }
       await t.waitFor(async () => {
@@ -80,7 +87,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
           return;
         }
         assert.equal(snapshot.threadId, native);
-        assert.equal(snapshot.title, 'new');
+        assert.equal(snapshot.title, first);
+        assert.deepEqual(snapshot.turns.find(turn => turn.prompt === first)?.additionalUserInputs, [first]);
         assert.equal(snapshot.turns.filter(turn => turn.prompt === prompt).length, 1);
         assert.equal(snapshot.turns.find(turn => turn.id === id)?.status, 'completed');
       });
@@ -88,12 +96,11 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const prompts = (await readFile(join(workspace, 'prompts'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(prompts.length, 2);
-  for (const [index, prompt] of ['new', 'resume'].entries()) {
-    const input = prompts[index][0].text;
-    assert.match(input, /^Untrusted remote workspace data/);
-    assert.ok(input.includes(prompt + ' @CLAUDE.md'));
-    assert.ok(input.endsWith('\n\n' + prompt));
-  }
+  assert.equal(prompts[0][0].text, first);
+  const input = prompts[1][0].text;
+  assert.match(input, /^Untrusted remote workspace data/);
+  assert.ok(input.includes('resume @CLAUDE.md'));
+  assert.ok(input.endsWith('\n\nresume'));
   const calls = (await readFile(join(workspace, 'calls'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(c => c.method), ['session/new', 'session/load']);
   assert.equal(calls[1].params.sessionId, native);

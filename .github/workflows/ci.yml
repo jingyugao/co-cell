@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Harness publisher tests
+        run: python3 -B -m unittest discover -s deploy/scripts/cellbox -p test_agent_image.py
       - uses: actions/setup-node@v4
         with:
           node-version: 22.18.0

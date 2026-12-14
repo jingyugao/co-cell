@@ -2115,13 +2115,9 @@ export class SessionManager {
     if (input.status !== undefined) {
       // A restore-to-active request must serialize with automatic archival,
       // including across API replicas. Ordinary metadata edits remain available.
-      let restored = false;
       await this.withProjectOperation(id, async () => {
-        const before = await this.state.getProject(id);
-        const after = await this.projects.update(id, input);
-        restored = after.status === 'active' && (before?.status === 'completed' || before?.status === 'archived');
+        await this.projects.update(id, input);
       });
-      if (restored) await this.ensureCoordinatorAfterLifecycle(id);
       return this.readProject(id);
     }
     return this.updateProjectLocal(id, input);
@@ -2249,21 +2245,7 @@ export class SessionManager {
   private async submitProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'], options: { key?: string; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver } = {}) {
     const result = await traced('project.operation', { 'project.id': id, 'sandbox.operation.kind': kind }, () =>
       this.runProjectSandboxOperation(id, kind, options));
-    if ((!result || !result.replay && result.receipt.status === 'succeeded')
-        && (kind === 'create' || kind === 'resume')) await this.ensureCoordinatorAfterLifecycle(id);
-    return result ? { sandboxOperation: result.receipt } : {};
-  }
-
-  private async ensureCoordinatorAfterLifecycle(id: string) {
-    if (!this.claude || !(this.models || this.agentModels)) return;
-    try {
-      const project = await this.state.getProject(id);
-      if (project?.status === 'active' && isCellboxProject(project) && project.sandbox && !project.sandbox.creation)
-        await this.projectCoordinator.ensure(id);
-    } catch (error) {
-      // A missing Claude setup should not fail project creation or restoration.
-      void this.logger?.write({ event: 'project.coordinator_initialization_failed', projectId: id, error });
-    }
+    return result ? { sandboxOperation: result } : {};
   }
 
   async refreshProjectSandboxRuntime(id: string, harnessRevision?: string): Promise<ProjectSummary> {
@@ -2318,7 +2300,7 @@ export class SessionManager {
   private async runProjectSandboxOperation(id: string, kind: NonNullable<Project['sandboxOperation']>['kind'],
     options: { key?: string; harnessRevision?: string; imageVersionId?: string; onResumeProgress?: ProjectResumeObserver; archivedProject?: true } = {},
     eligible?: (project: Project) => boolean) {
-    let result: { replay: boolean; receipt: NonNullable<Project['sandboxOperation']> } | undefined;
+    let result: Project['sandboxOperation'];
     if (this.closing) throw new HttpError(503, '服务正在关闭');
     await this.withProjectOperation(id, async () => {
       await this.projects.refreshOne(id);
@@ -2334,7 +2316,7 @@ export class SessionManager {
         const prior = options.key === undefined ? undefined : requestReceipt(project, options.key);
         const expected = prior ? prior.expectedBoxRef ?? null : boxRef(project.sandbox);
         const receipt = await this.sandboxOperations.boxes.submit(id, options.key, kind, expected, options.onResumeProgress);
-        if (options.key !== undefined) result = { replay: Boolean(prior), receipt };
+        if (options.key !== undefined) result = receipt;
       } else await this.sandboxOperations.run(id, kind, options);
     });
     return result;

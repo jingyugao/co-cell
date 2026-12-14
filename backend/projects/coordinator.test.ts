@@ -141,7 +141,7 @@ syncBuiltinESMExports();`);
   assert.equal((await as(worker, 'current')).coordinatorSessionId, null);
   assert.equal((await ensure(foreign)).status, 400);
   assert.equal((await ensure(worker)).status, 400);
-  assert.equal((await ensure(old)).status, 200);
+  assert.equal((await operatorPost(`/api/projects/${projectId}/coordinator`, { sessionId: old })).status, 200);
   assert.deepEqual(await (await ensure()).json(), { coordinatorSessionId: old, generation: 1 });
   assert.equal((await ensure(next)).status, 409);
   await until(async () => Boolean(initialization));
@@ -226,7 +226,7 @@ syncBuiltinESMExports();`);
   assert.equal((await store.listProjectSessions(projectId)).length, 3);
 });
 
-test('coordinator creation follows project writes while list and status leave a paused Box alone', async t => {
+test('project lifecycle leaves coordination untouched until explicit ensure or send', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'cocell-coordinator-create-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const store = new MemoryWebStateStore();
@@ -241,7 +241,7 @@ test('coordinator creation follows project writes while list and status leave a 
   await store.saveProject({ ...base, id: paused, sandbox: box });
   await store.saveProject({ ...base, id: onMessage, sandbox: { ...box, id: 'message-box' } });
   await store.saveProject({ ...base, id: unassigned, sandbox: { ...box, id: 'unassigned-box' } });
-  await store.saveProject({ ...base, id: completed, status: 'completed' });
+  await store.saveProject({ ...base, id: completed, status: 'completed', sandbox: { ...box, id: 'completed-box', status: 'ready' } });
   const backup = { storageType: 'cellbox-volume' as const, id: 'backup', volumeId: 'volume', snapshotId: 'a'.repeat(64),
     ownerKey: 'owner', profileId: 'test', mounts: [{ volumeId: 'volume', mountPath: '/home/agent' }], createdAt: now, threadIds: [] };
   const recoveries = [[archived, 'restore'], [randomUUID(), 'sandbox/restore'], [randomUUID(), 'sandbox/rebuild']] as const;
@@ -306,6 +306,17 @@ test('coordinator creation follows project writes while list and status leave a 
     assert.equal((await store.listProjectSessions(id)).length, 0);
   }
   assert.equal(turns.size, 0);
+  const ready = await manager.resumeProjectSandbox(paused);
+  assert.equal(resumes, 1);
+  const created = await manager.createProject({ name: 'New project' });
+  const reactivated = await manager.updateProject(completed, { status: 'active' });
+  for (const project of [ready, created, reactivated]) {
+    assert.equal(project.status, 'active');
+    assert.equal(project.sandbox?.status, 'ready');
+    assert.equal((await store.getProject(project.id))?.coordinator, undefined);
+    assert.deepEqual(await store.listProjectSessions(project.id), []);
+  }
+  assert.equal(turns.size, 0);
   assert.equal((await ensure(archived)).status, 200);
   assert.equal((await store.listProjectSessions(archived)).length, 1);
 
@@ -328,14 +339,20 @@ test('coordinator creation follows project writes while list and status leave a 
   const ensured = await first.json();
   assert.deepEqual(ensured, await second.json());
   assert.deepEqual((await store.listProjectSessions(unassigned)).map(session => session.id), [ensured.coordinatorSessionId]);
-  const ready = await manager.resumeProjectSandbox(paused);
-  assert.equal(resumes, 1);
-  assert.equal(ready.coordinator?.generation, 1);
-  const created = await manager.createProject({ name: 'New project' });
-  assert.equal(created.coordinator?.generation, 1);
-  const ids = [ensured.coordinatorSessionId, ready.coordinator!.coordinatorSessionId!, created.coordinator!.coordinatorSessionId!];
-  assert.equal(new Set([coordinator.id, ...ids]).size, 4);
-  await until(async () => ids.every(id => turns.get(id)?.length === 1));
+  await until(async () => turns.get(ensured.coordinatorSessionId)?.length === 1);
+
+  // An earlier failed initialization stays queued until an explicit retry.
+  await until(async () => (await store.getProject(unassigned))?.coordinator?.messages[0].status === 'accepted');
+  await store.mutateProject(unassigned, project => {
+    const { messageId, requestId, message, createdAt } = project.coordinator!.messages[0];
+    project.coordinator!.messages[0] = { messageId, requestId, message, createdAt, kind: 'initialize', status: 'queued' };
+  });
+  const previous = (await store.getProject(unassigned))!.coordinator;
+  await manager.updateProject(unassigned, { status: 'completed' });
+  await manager.updateProject(unassigned, { status: 'active' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await store.getProject(unassigned))?.coordinator, previous);
+  assert.equal(turns.get(ensured.coordinatorSessionId)?.length, 1);
 });
 
 test('project coordinator persists delivery, progress, handoff queue and unknown outcomes', async () => {

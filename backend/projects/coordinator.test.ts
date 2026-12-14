@@ -242,7 +242,10 @@ test('coordinator creation follows project writes while list and status leave a 
   await store.saveProject({ ...base, id: onMessage, sandbox: { ...box, id: 'message-box' } });
   await store.saveProject({ ...base, id: unassigned, sandbox: { ...box, id: 'unassigned-box' } });
   await store.saveProject({ ...base, id: completed, status: 'completed' });
-  await store.saveProject({ ...base, id: archived, status: 'archived' });
+  const backup = { storageType: 'cellbox-volume' as const, id: 'backup', volumeId: 'volume', snapshotId: 'a'.repeat(64),
+    ownerKey: 'owner', profileId: 'test', mounts: [{ volumeId: 'volume', mountPath: '/home/agent' }], createdAt: now, threadIds: [] };
+  const recoveries = [[archived, 'restore'], [randomUUID(), 'sandbox/restore'], [randomUUID(), 'sandbox/rebuild']] as const;
+  for (const [id] of recoveries) await store.saveProject({ ...base, id, status: 'archived', remoteArchives: [backup] });
   await store.saveProject({ ...base, id: removed, removedAt: now });
   let resumes = 0, pausedStatus: 'paused' | 'ready' = 'paused';
   const runtime = {
@@ -250,7 +253,11 @@ test('coordinator creation follows project writes while list and status leave a 
     async querySandbox(value) { return { ...value, status: value.id === box.id ? pausedStatus : 'ready' }; },
     async resume() { resumes++; pausedStatus = 'ready'; },
     async rebuild(_target, save) { await save({ ...box, id: 'new-box', status: 'ready' }); },
-    async verifySandbox() {},
+    async verifySandbox() {}, async fenceSandbox() {}, async detachSandbox() {},
+    remoteArchives: {
+      async capture() { return backup; }, async inspect(ref) { return ref; }, async activate() {},
+      async restore(target) { return { ...box, id: 'restored-' + target.id, status: 'ready' }; },
+    },
   } satisfies Partial<SandboxRuntime>;
   const manager = new SessionManager(directory, settings, store, runtime as unknown as SandboxRuntime);
   t.after(() => manager.close());
@@ -290,6 +297,17 @@ test('coordinator creation follows project writes while list and status leave a 
   }
   assert.equal((await store.listSessions()).length, 0);
   assert.equal(resumes, 0);
+
+  for (const [id, route] of recoveries) {
+    const response = await app.request(`/api/projects/${id}/${route}`, { method: 'POST', body: '{}' });
+    assert.equal(response.status, 200, await response.text());
+    assert.equal((await store.getProject(id))?.status, 'active');
+    assert.equal((await store.getProject(id))?.coordinator, undefined);
+    assert.equal((await store.listProjectSessions(id)).length, 0);
+  }
+  assert.equal(turns.size, 0);
+  assert.equal((await ensure(archived)).status, 200);
+  assert.equal((await store.listProjectSessions(archived)).length, 1);
 
   const requestId = randomUUID();
   const response = await app.request(`/api/projects/${onMessage}/messages`, {

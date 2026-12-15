@@ -42,3 +42,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s:%s" .Values.image.repository .Values.image.tag -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "co-cell.cliSockets" -}}
+{{- $root := required "Set oauthRelay.socketHostPath" .Values.oauthRelay.socketHostPath -}}
+{{- if or (not (isAbs $root)) (eq $root "/") (ne $root (clean $root)) -}}
+{{- fail "oauthRelay.socketHostPath must be a clean absolute directory" -}}
+{{- end -}}
+{{- range $mount := compact (list .Values.sharedDirectory.hostPath .Values.sharedDirectory.publisherHostPath) -}}
+{{- $dir := clean $mount -}}
+{{- if or (eq $dir "/") (hasPrefix (printf "%s/" $dir) (printf "%s/" $root)) (hasPrefix (printf "%s/" $root) (printf "%s/" $dir)) -}}
+{{- fail "oauthRelay.socketHostPath must be separate from shared and publisher directories" -}}
+{{- end -}}
+{{- end -}}
+{{- range $tool := list "lark-cli" "meegle" }}
+- name: {{ $tool }}-socket
+  hostPath:
+    path: {{ printf "%s/%s" $root $tool | quote }}
+    type: Directory
+{{- end }}
+{{- end -}}

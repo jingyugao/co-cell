@@ -71,12 +71,6 @@ spec:
     spec:
       serviceAccountName: {{ include "co-cell.serviceAccountName" . }}
       automountServiceAccountToken: false
-      {{- if and $oauth.enabled $oauth.meegleAuthHostname }}
-      {{- if has $oauth.meegleAuthHostname (list "localhost" "kubernetes" (include "co-cell.fullname" .) (include "co-cell.hostGatewayName" .)) }}
-      {{- fail "oauthRelay.meegleAuthHostname conflicts with a local or service name" }}
-      {{- end }}
-      hostname: {{ $oauth.meegleAuthHostname | quote }}
-      {{- end }}
       terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
@@ -108,8 +102,8 @@ spec:
             - name: SANDBOX_PROVIDER
               value: {{ $provider | quote }}
             {{- if $oauth.enabled }}
-            - name: COCELL_OAUTH_SOCKET
-              value: /run/cocell-oauth/relay.sock
+            - name: COCELL_CLI_GATEWAY_DIR
+              value: /run/cocell-cli
             - name: COCELL_OAUTH_LARK_PACKAGE
               value: {{ required "Set oauthRelay.larkPackageVersion" $oauth.larkPackageVersion | quote }}
             - name: COCELL_OAUTH_MEEGLE_PACKAGE
@@ -333,9 +327,11 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- if $oauth.enabled }}
-            - name: oauth-socket
-              mountPath: /run/cocell-oauth
+            {{- range $tool := list "lark-cli" "meegle" }}
+            - name: {{ $tool }}-socket
+              mountPath: /run/cocell-cli/{{ $tool }}
               readOnly: true
+            {{- end }}
             {{- end }}
             {{- if $shared.enabled }}
             - name: shared
@@ -354,37 +350,9 @@ spec:
               mountPath: /app/agent-build-spool
             {{- end }}
             {{- end }}
-        {{- if $oauth.enabled }}
-        - name: oauth-relay
-          image: {{ include "co-cell.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          workingDir: /app
-          command: [/usr/bin/env, "-i", HOME=/home/debug, /usr/local/bin/node, deploy/box-wrap/oauth-relay.mjs]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests: {cpu: 25m, memory: 64Mi}
-            limits: {cpu: "1", memory: 512Mi}
-          volumeMounts:
-            - name: oauth-socket
-              mountPath: /run/cocell-oauth
-            - name: oauth-tmp
-              mountPath: /tmp
-            {{- range $dir := list ".lark-cli" ".local/share/lark-cli" ".meegle" }}
-            - name: shared
-              subPath: runtime/debug-homes/{{ $dir }}
-              mountPath: /home/debug/{{ $dir }}
-            {{- end }}
-        {{- end }}
       volumes:
         {{- if $oauth.enabled }}
-        - name: oauth-socket
-          emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        - name: oauth-tmp
-          emptyDir: {sizeLimit: 128Mi}
+        {{- include "co-cell.cliSockets" . | nindent 8 }}
         {{- end }}
         {{- if $managed }}
         {{- if .Values.cellbox.runtimeNamespace }}

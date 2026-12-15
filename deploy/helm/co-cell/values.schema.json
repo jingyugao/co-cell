@@ -125,6 +125,8 @@
         "allProjects": { "type": "boolean" },
         "larkPackageVersion": { "type": "string", "pattern": "^([a-f0-9]{64})?$" },
         "meeglePackageVersion": { "type": "string", "pattern": "^([a-f0-9]{64})?$" },
+        "socketHostPath": { "type": "string" },
+        "gatewayImageDigest": { "type": "string", "pattern": "^$|^sha256:[a-f0-9]{64}$" },
         "meegleAuthHostname": {
           "type": "string", "maxLength": 63,
           "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"

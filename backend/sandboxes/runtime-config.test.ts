@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SandboxLifecycle } from '@co-cell/sandbox';
@@ -345,6 +345,15 @@ test('Connector rollout provisions staged Boxes before activation and rotates th
   await assert.rejects(access(marker), { code: 'ENOENT' });
 });
 
+async function executionFixture(shared: string, revision: string, tools = false) {
+  const root = join(shared, 'harness/versions', revision);
+  for (const path of ['bin', 'protected']) await mkdir(join(root, path), { recursive: true, mode: 0o755 });
+  for (const file of ['launch', 'bin/node', 'bin/codex-exec-server', 'protected/setup', 'exec-only.mjs',
+    ...(tools ? ['protected/cocell-proxy', 'bin/co-cell'] : [])])
+    await writeFile(join(root, file), '', { mode: 0o755 });
+  return root;
+}
+
 test('central projects pin only the executor, activate staged boxes and retry failed switches without credentials', async t => {
   const shared = await mkdtemp(join(tmpdir(), 'central-runtime-'));
   const previous = process.env.COCELL_EXEC_RELEASE;
@@ -355,10 +364,7 @@ test('central projects pin only the executor, activate staged boxes and retry fa
     else process.env.COCELL_EXEC_RELEASE = previous;
     await rm(shared, { recursive: true, force: true });
   });
-  const release = join(shared, 'harness/versions', revision);
-  for (const dir of ['bin', 'protected']) await mkdir(join(release, dir), { recursive: true });
-  for (const file of ['launch', 'bin/node', 'bin/codex-exec-server', 'protected/setup', 'exec-only.mjs'])
-    await writeFile(join(release, file), '', { mode: 0o755 });
+  await executionFixture(shared, revision);
   const fake = fixture();
   const id = 'box-one';
   const pin = join(shared, 'harness/boxes', id);
@@ -426,5 +432,86 @@ test('central projects pin only the executor, activate staged boxes and retry fa
   });
   assert.deepEqual(calls, ['activate', 'switch', 'switch']);
   assert.deepEqual(fake.writes, []);
+  assert.equal(fake.publications(), 0);
+});
+
+test('central tool rollout preserves old pins, prepares only the HOME descriptor before switching and permits rollback', async t => {
+  const shared = await mkdtemp(join(tmpdir(), 'central-tools-'));
+  const original = process.env.COCELL_EXEC_RELEASE;
+  const old = '1'.repeat(64), current = '2'.repeat(64);
+  process.env.COCELL_EXEC_RELEASE = current;
+  t.after(async () => {
+    if (original === undefined) delete process.env.COCELL_EXEC_RELEASE;
+    else process.env.COCELL_EXEC_RELEASE = original;
+    await rm(shared, { recursive: true, force: true });
+  });
+  const box = 'box-one', project = 'project-one';
+  const pin = join(shared, 'harness/boxes', box);
+  await mkdir(join(shared, 'harness/boxes'), { recursive: true });
+  await writeFile(pin, old);
+  await executionFixture(shared, old);
+  const release = await executionFixture(shared, current, true);
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const fake = fixture(true);
+  const switches: string[] = [];
+  let owner = 'project:' + project;
+  Object.assign(fake.provider, { getServiceAccess: async () => ({ url: 'http://127.0.0.1:' + address.port }) });
+  Object.assign(fake.provider.client, {
+    getBox: async () => ({ id: box, ownerKey: owner, phase: 'running', generation: 1, capabilities: {
+      workloadReleases: true, protectedTools: true, mountedDebugHome: true, credentialBatch: true,
+    } }),
+    updateWorkload: async (_id: string, revision: string) => {
+      if (revision === current) assert.equal(fake.writes[0]?.slot, 'cocell_tool_runtime');
+      switches.push(revision);
+    },
+  });
+  let registered = false;
+  Object.assign(fake.options.secrets.repository, { runtime: async () => registered ? { projectId: project, generation: 1 } : undefined });
+  Object.assign(fake.options.secrets, { registerRuntime: async (id: string, projectId: string, generation: number) => {
+    assert.deepEqual([id, projectId, generation], [box, project, 1]);
+    registered = true;
+  } });
+  const runtime = new SandboxRuntimeConfig({ ...fake.options, sharedDataRoot: shared, centralRuntime: id => id === project,
+    agentRuntime: { install: assert.fail, selectForBox: assert.fail, requireInstalled: assert.fail } as never,
+  });
+  const lifecycle = new SandboxLifecycle([runtime.extension]);
+  await fake.reconcile(lifecycle);
+  assert.deepEqual(switches, [old]);
+  assert.equal(registered, false);
+  assert.equal(fake.writes.length, 0);
+  await assert.rejects(runtime.refreshExecution(box, project, old), /指定/);
+  await chmod(release, 0o775);
+  await assert.rejects(runtime.refreshExecution(box, project), /Untrusted execution release/);
+  await chmod(release, 0o755);
+  owner = 'project:another-project';
+  await assert.rejects(runtime.refreshExecution(box, project), /所属项目/);
+  assert.equal(registered, false);
+  owner = 'project:' + project;
+  const write = fake.provider.client.writeCredentials;
+  fake.provider.client.writeCredentials = async () => { throw Error('slot unavailable'); };
+  await assert.rejects(runtime.refreshExecution(box, project), /slot unavailable/);
+  assert.equal(registered, true);
+  assert.equal((await readFile(pin, 'utf8')).trim(), old);
+  assert.deepEqual(switches, [old]);
+  fake.provider.client.writeCredentials = write;
+  assert.equal(await runtime.refreshExecution(box, project, current), current);
+  await fake.reconcile(lifecycle);
+  assert.deepEqual(fake.batches, [['cocell_tool_runtime']]);
+  assert.deepEqual(JSON.parse(fake.writes[0].bytes), { mode: 'home', boxId: box, url: fake.options.toolBrokerUrl });
+  const source = join(shared, 'runtime/tool-configs', box + '.json');
+  assert.equal(await readFile(source, 'utf8'), fake.writes[0].bytes);
+  assert.equal((await stat(source)).mode & 0o777, 0o600);
+  await runtime.ensureArchiveCredentials(box);
+  assert.deepEqual(fake.batches[1], ['cocell_oss_access_key', 'cocell_oss_secret_key']);
+  process.env.COCELL_EXEC_RELEASE = old;
+  await fake.reconcile(lifecycle);
+  assert.equal((await readFile(pin, 'utf8')).trim(), current);
+  await runtime.refreshExecution(box, project, old);
+  assert.equal((await readFile(pin, 'utf8')).trim(), old);
+  assert.equal(fake.batches.length, 2);
   assert.equal(fake.publications(), 0);
 });

@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { ConnectorCodex } from './connector-codex.ts';
 import { ConnectorExecution } from './connector-execution.ts';
+import { CentralRuntime } from '../backend/execution/central.ts';
 import { RegisteredHostExecution } from '../backend/host-runtimes/execution.ts';
 import type { HostGateway } from '../backend/host-runtimes/gateway.ts';
 import type { Session } from '../protocol/types.ts';
@@ -100,10 +101,10 @@ test('Codex steers the active turn and answers only its associated native questi
     questions: [{ id: 'q', question: 'Choose', options: [{ label: 'A' }] }] } });
   const page = await codex.history(cwd, nativeId);
   assert.equal(page.questions[0].request.questions[0].title, 'Choose');
-  await assert.rejects(codex.answer(cwd, nativeId, 'other-turn', 'request_user_input:7', ['A']), { code: 'ACTIVITY_UNKNOWN' });
+  await assert.rejects(codex.answer(cwd, nativeId, 'other-turn', 'request_user_input:7', ['A']), { code: 'QUESTION_EXPIRED' });
   await codex.answer(cwd, nativeId, 'turn', 'request_user_input:7', ['A']);
   assert.deepEqual(client.responses[0], { id: 7, result: { answers: { q: { answers: ['A'] } } } });
-  await assert.rejects(codex.answer(cwd, nativeId, 'turn', 'request_user_input:7', ['A']), { code: 'ACTIVITY_UNKNOWN' });
+  await assert.rejects(codex.answer(cwd, nativeId, 'turn', 'request_user_input:7', ['A']), { code: 'QUESTION_EXPIRED' });
 });
 
 test('Codex reads all native model pages and applies only the selected session turn model', async () => {
@@ -379,4 +380,98 @@ test('remote Codex never dispatches to a missing executor or accepts a local env
   disconnected = false;
   await assert.rejects(a.submit(cwd, nativeId, 'never'), { code: 'WORKSPACE_DENIED' });
   assert.ok(!client.requests.some(call => call.method === 'turn/start'));
+});
+
+test('central Codex answers only historical async cards and reuses the durable answer receipt after restart', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-answer-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await mkdir(join(directory, 'bindings'));
+  const projectId = randomUUID(), box = { id: 'box', ownerKey: 'project:' + projectId, workspace: cwd, phase: 'running' };
+  const project = { id: projectId, workingDirectory: cwd, executionMode: 'sandbox', sandbox: box };
+  const session = { id: randomUUID(), projectId, threadId: null, agentKind: 'codex', settings: { executionMode: 'sandbox', model: 'selected' } } as Session;
+  const client = new AppServer();
+  let selected: unknown, active = 'source', priorReply = '', steerRace = false;
+  const card = (id: string) => ({ type: 'agentMessage', id, delivery: 'async', text: '', questions: [{ title: 'Choice?' }] });
+  const request = client.request.bind(client);
+  client.request = async (method, params): Promise<any> => {
+    const response = await request(method, params);
+    if (method === 'thread/start') {
+      selected = params.environments;
+      return { thread: { id: nativeId, cwd, environments: selected } };
+    }
+    if (method === 'turn/steer') {
+      if (steerRace) throw new AppServerRpcError({ code: -32600, message: 'no active turn' }, method);
+      return { turnId: active };
+    }
+    if (method === 'thread/turns/list' && params.itemsView === 'full') {
+      if (!params.cursor) return { data: [{ id: 'later', status: 'completed', startedAt: 2, items: [
+        { type: 'userMessage', content: [{ type: 'text', text: priorReply }] }] }], nextCursor: 'older' };
+      return { data: [{ id: 'source', status: client.status === 'active' ? 'inProgress' : 'completed', startedAt: 1,
+        items: [card('call_old'), card('call_active'), card('call_lost'), card('call_race'), card('call_answered'), { ...card('call_invalid'), delivery: 'sync' }] }] };
+    }
+    if (method === 'thread/turns/list') return { data: [{ id: active, status: active ? 'inProgress' : 'completed' }] };
+    if (response.thread && (method === 'thread/resume' || client.status !== 'notLoaded'))
+      Object.assign(response.thread, { environments: selected });
+    return response;
+  };
+  const restart = () => {
+    const executor = Reflect.construct(ConnectorExecution, [directory, 'codex', undefined, undefined,
+      { cellboxUrl: 'https://box.invalid', projects: {} }, true]);
+    Reflect.set(executor, 'codex', Promise.resolve(Reflect.construct(ConnectorCodex, [client, undefined, true])));
+    return Reflect.construct(CentralRuntime, [() => true, { getProject: async () => project, saveSession: async () => {} },
+      { channelOptions: async () => ({ modelProvider: 'native', model: 'selected' }) },
+      { assertHeld() {}, signal: new AbortController().signal }, executor, directory, async () => 'instructions',
+      { enter: () => ({ url: 'ws://tunnel.invalid', leave() {} }) }, { getBox: async () => box, listFiles: async () => [] }]) as CentralRuntime;
+  };
+  let central = restart();
+  session.threadId = (await central.submit(session, 'initial', randomUUID())).nativeId!;
+  client.requests.length = 0;
+  const answer = (id: string, values = ['A']) => central.answer(session, 'source', id, values);
+  const writes = () => client.requests.filter(call => ['turn/start', 'turn/steer'].includes(call.method));
+  central = restart();
+  await assert.rejects(central.answer(session, 'later', 'call_old', ['A']), /问题已失效/);
+  await assert.rejects(answer('call_invalid'), /问题已失效/);
+  await assert.rejects(answer('call_old', ['A', 'B']), /请回答所有问题/);
+  client.status = 'active';
+  active = '';
+  await assert.rejects(answer('call_active'), /会话仍在处理上一轮，请稍后再发送回答/);
+  active = 'other';
+  await assert.rejects(answer('call_active'), /另一轮任务正在执行/);
+  assert.equal(writes().length, 0);
+  active = 'source';
+  await answer('call_active');
+  assert.equal(writes()[0].method, 'turn/steer');
+  assert.equal(writes()[0].params.expectedTurnId, 'source');
+  client.status = 'notLoaded';
+  await answer('call_old');
+  const start = writes()[1];
+  assert.equal(start.method, 'turn/start');
+  assert.equal(start.params.model, 'selected');
+  assert.deepEqual(start.params.environments, selected);
+  assert.match(start.params.input[0].text, /remote workspace context/);
+  const text = start.params.input[1].text;
+  assert.deepEqual(JSON.parse(text.split('\n')[1]), [{ answer: 'A', question: 'Choice?',
+    questionItemId: JSON.stringify(['request_user_input_async', 'call_old', 0]) }]);
+  priorReply = text.replace('call_old', 'call_answered');
+  central = restart();
+  await answer('call_old');
+  await assert.rejects(answer('call_old', ['B']), /不同操作/);
+  await assert.rejects(answer('call_answered'), /问题已经回答/);
+  assert.equal(writes().length, 2);
+  client.turnError = new Error('lost result');
+  await assert.rejects(answer('call_lost'), /结果未知/);
+  client.turnError = undefined;
+  central = restart();
+  await assert.rejects(answer('call_lost'), /结果未知/);
+  assert.equal(writes().length, 3);
+
+  client.status = 'active';
+  steerRace = true;
+  await assert.rejects(answer('call_race'), /任务状态已变化/);
+  assert.deepEqual(writes().slice(3).map(write => write.method), ['turn/steer']);
+  client.status = 'idle';
+  await answer('call_race');
+  assert.deepEqual(writes().slice(3).map(write => write.method), ['turn/steer', 'turn/start']);
+  await assert.rejects(answer('request_user_input:expired'), /实时问题已失效/);
+  assert.equal(writes().length, 5);
 });

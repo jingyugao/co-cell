@@ -568,3 +568,62 @@ test('coordinator messages show their latest progress and leave actionable repor
   await expect(entry.getByText('详细回复')).toBeVisible();
   await expect(entry.locator('details')).toHaveCount(0);
 });
+
+test('central Codex async answer keeps the original question and draft across a rejected attempt', async ({ page, ui }) => {
+  await ui.complete('paused');
+  ui.projects.get('paused').centralRuntime = true;
+  const session = ui.sessions.get('old-session');
+  const question = { title: '报告覆盖多久？', options: ['一周', '一个月'] };
+  const id = 'call_async_report';
+  const source = { id: 'source-turn', prompt: '准备报告', images: [], status: 'completed', codexAccepted: true,
+    startedAt: session.createdAt, items: [{ type: 'agent_message', id, text: '', delivery: 'async', questions: [question] }],
+    userInputRequests: [{ id, questions: [question], status: 'pending', createdAt: session.createdAt }] };
+  const later = { id: 'later-turn', prompt: '检查数据来源', images: [], status: 'running', codexAccepted: true,
+    startedAt: '2026-01-01T00:01:00Z', items: [] };
+  Object.assign(session, { agentKind: 'codex', status: 'running', turns: [source, later] });
+  const attempts = [];
+  const completed = Promise.withResolvers();
+  await page.route('**/api/sessions/old-session/events', async route => {
+    await completed.promise;
+    await route.fulfill({ contentType: 'text/event-stream',
+      body: `data: ${JSON.stringify({ type: 'state', session })}\n\n` });
+  });
+  const busy = '另一轮任务正在执行，请等待结束后再发送回答';
+  const value = '过去两周';
+  await page.route('**/api/sessions/old-session/turns/source-turn/user-input/call_async_report', async route => {
+    const request = route.request();
+    attempts.push([request.method(), request.postDataJSON()]);
+    if (later.status === 'running') return route.fulfill({ status: 409, json: { error: busy } });
+    const reply = { question: question.title, answer: value, questionItemId: JSON.stringify(['request_user_input_async', id, 0]) };
+    const accepted = { ...later, id: 'reply-turn', startedAt: '2026-01-01T00:02:00Z',
+      prompt: '<send_user_message_question_reply>\n' + JSON.stringify([reply]) + '\n</send_user_message_question_reply>' };
+    session.turns.push(accepted);
+    // The response can be a recent page that no longer contains the original question.
+    await route.fulfill({ json: { ...session, turns: [later, accepted], historyNextCursor: 'before:later-turn' } });
+  });
+
+  await page.goto('/sessions/old-session');
+  const card = page.getByRole('region', { name: 'CoCell 的问题' });
+  const submit = card.getByRole('button', { name: '发送回答' });
+  const input = card.getByRole('textbox');
+  await input.fill(value);
+  await submit.click();
+  await expect(card.getByRole('alert')).toHaveText(busy);
+  await expect(input).toHaveValue(value);
+  await expect(submit).toBeEnabled();
+  const expected = ['POST', { answer: value, answers: [value] }];
+  expect(attempts).toEqual([expected]);
+  later.status = session.status = 'completed';
+  later.items.push({ id: 'done', type: 'agent_message', text: '来源检查完成' });
+  completed.resolve();
+  await expect(page.getByText('来源检查完成', { exact: true })).toBeVisible();
+  await expect(input).toHaveValue(value);
+  expect(attempts).toEqual([expected]);
+  await submit.click();
+  await expect(card).toContainText('已回答');
+  await expect(submit).toHaveCount(0);
+  await card.getByText(question.title, { exact: true }).click();
+  await expect(card.locator('.user-input-answer')).toHaveText(value);
+  expect(attempts).toEqual([expected, expected]);
+  expect(ui.submissions).toEqual([]);
+});

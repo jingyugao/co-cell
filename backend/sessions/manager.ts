@@ -44,7 +44,7 @@ import type { ProjectImageSelection } from '../../protocol/image-types.js';
 import { querySandbox } from '../sandboxes/status.js';
 import { sandboxMounts } from '../../util/sandbox-mounts.js';
 import { projectWeekOf } from '../../util/project-types.js';
-import { appendAdditionalUserInput, collectNativeUserInputAnswers, withNativeUserInput, type NativeUserInputAnswers } from '../../util/user-input.js';
+import { appendAdditionalUserInput, collectNativeUserInputAnswers, nativeQuestionReply, withNativeUserInput, type NativeUserInputAnswers } from '../../util/user-input.js';
 import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
 import { applyTurnEvent } from '../../util/session-events.js';
 import type { InputRequestRecord, InputRequestType } from '../../protocol/input-request-types.js';
@@ -901,9 +901,7 @@ export class SessionManager {
     if (!request) throw new HttpError(404, '问题不存在');
     const values = answers ?? [answer];
     if (values.length !== request.questions.length) throw new HttpError(400, '请回答所有问题');
-    const prompt = '<send_user_message_question_reply>\n' + JSON.stringify(request.questions.map((question, index) => ({
-      answer: values[index], question: question.title, questionItemId: JSON.stringify(['request_user_input_async', request.id, index]),
-    }))) + '\n</send_user_message_question_reply>';
+    const prompt = nativeQuestionReply(request, values);
     if (!this.state.saveInputRequest || !this.state.listInputRequests) throw new HttpError(503, '无法保存回答投递状态');
     const previous = (await this.state.listInputRequests(id)).find(input => input.type === 'question_reply'
       && input.requestId === requestId && input.status !== 'failed');
@@ -1051,10 +1049,7 @@ export class SessionManager {
     if (answers && answers.length !== request.questions.length) throw new HttpError(400, '请回答所有问题');
     if (!answers && request.questions.length > 1) throw new HttpError(400, '请分别回答所有问题');
     const values = answers ?? [answer];
-    const prompt = '<send_user_message_question_reply>\n' + JSON.stringify(request.questions.map((question, index) => ({
-      answer: values[index], question: question.title,
-      questionItemId: JSON.stringify(['request_user_input_async', request.id, index]),
-    }))) + '\n</send_user_message_question_reply>';
+    const prompt = nativeQuestionReply(request, values);
     await this.queueInput(id, questionTurn.id, prompt, 'question_reply', { requestId });
     request.answers = values; request.answer = answer; request.status = 'queued';
     request.answeredAt = new Date().toISOString();
@@ -1435,10 +1430,8 @@ export class SessionManager {
   }
 
   private nativeSessionView(session: Session, page: { turns: Turn[]; nextCursor?: string | null }): Session {
-    const turns = page.turns.map(turn => withNativeUserInput(turn));
-    const answers: NativeUserInputAnswers = new Map();
-    collectNativeUserInputAnswers(turns, answers);
-    return { ...sessionMetadata(session), turns: turns.map(turn => withNativeUserInput(turn, answers)),
+    const turns = this.withUserInputHistory(session, page.turns);
+    return { ...sessionMetadata(session), turns,
       status: sessionStatusFromTurns(turns), historyNextCursor: page.nextCursor ?? null };
   }
 

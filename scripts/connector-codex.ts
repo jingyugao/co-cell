@@ -297,7 +297,7 @@ export class ConnectorCodex {
         .map(question => ({ turnId: question.turnId, request: question.request })) };
   }
 
-  async submit(cwd: string, nativeId: string, prompt: string, model?: string, beforeDispatch?: () => void, createdHere = false, provider?: CodexProvider) {
+  async submit(cwd: string, nativeId: string, prompt: string, model?: string, beforeDispatch?: () => void, createdHere = false, provider?: CodexProvider, replyToTurn?: string) {
     const thread = await this.thread(cwd, nativeId);
     if (provider && thread.modelProvider !== provider.modelProvider)
       throw error('MODEL_UNAVAILABLE', '模型渠道已变更，请新建会话');
@@ -308,12 +308,21 @@ export class ConnectorCodex {
       if (this.remote) await this.prepare(cwd);
       const page = await this.client.request('thread/turns/list', { threadId: nativeId, limit: 1, itemsView: 'notLoaded', sortDirection: 'desc' });
       const turn = page.data?.[0];
-      if (turn?.status !== 'inProgress' || typeof turn.id !== 'string') throw error('ACTIVITY_UNKNOWN', '无法确认当前任务');
+      if (turn?.status !== 'inProgress' || typeof turn.id !== 'string')
+        throw error(replyToTurn ? 'QUESTION_STATUS_PENDING' : 'ACTIVITY_UNKNOWN', '无法确认当前任务');
+      if (replyToTurn && turn.id !== replyToTurn) throw error('QUESTION_BUSY', '另一轮任务正在执行');
       beforeDispatch?.();
-      await this.client.request('turn/steer', { threadId: nativeId, expectedTurnId: turn.id, input });
+      const accepted = await this.client.request('turn/steer', { threadId: nativeId, expectedTurnId: turn.id, input }).catch(cause => {
+        // A definitive stale-turn rejection allows a manual retry. Do not convert it into a new turn.
+        if (replyToTurn && cause instanceof AppServerRpcError && /no active turn|expected.*turn|turn.*mismatch/i.test(cause.rpc.message))
+          throw error('QUESTION_TURN_CHANGED', '任务状态已变化');
+        throw cause;
+      });
+      if (replyToTurn && accepted?.turnId !== replyToTurn) throw new Error('Codex 回答接收状态未知');
       return turn.id as string;
     }
-    if (!['idle', 'notLoaded'].includes(thread.status?.type)) throw error('ACTIVITY_UNKNOWN', '无法确认原生会话状态');
+    if (!['idle', 'notLoaded'].includes(thread.status?.type))
+      throw error(replyToTurn ? 'QUESTION_TURN_CHANGED' : 'ACTIVITY_UNKNOWN', '无法确认原生会话状态');
     if (model && !(await this.models()).some(candidate => candidate.model === model))
       throw error('MODEL_UNAVAILABLE', '当前 Codex 运行时不再提供所选模型');
     const selection = await this.prepare(cwd);
@@ -328,7 +337,8 @@ export class ConnectorCodex {
       throw cause;
     });
     if (resumed?.thread?.id !== nativeId || resumed.thread.cwd !== cwd || (thread.modelProvider && resumed.thread.modelProvider !== thread.modelProvider))
-      throw error('ACTIVITY_UNKNOWN', 'Codex 恢复会话结果不一致');
+      throw error(replyToTurn ? 'QUESTION_TURN_CHANGED' : 'ACTIVITY_UNKNOWN', 'Codex 恢复会话结果不一致');
+    if (replyToTurn && resumed.thread.status?.type === 'active') throw error('QUESTION_BUSY', '另一轮任务正在执行');
     // Codex 0.177.3 does not accept environments on thread/resume. A cold
     // resume with include_local=false has no executor until this update.
     if (this.remote && Array.isArray(resumed.thread.environments) && !resumed.thread.environments.length) {
@@ -356,7 +366,7 @@ export class ConnectorCodex {
     const question = this.state.questions.get(requestId);
     if (!question || question.threadId !== nativeId || question.turnId !== turnId || question.request.status !== 'pending'
       || question.questionIds.length !== answers.length || answers.some(answer => !answer.trim()))
-      throw error('ACTIVITY_UNKNOWN', '问题已失效或无法确认');
+      throw error('QUESTION_EXPIRED', '问题已失效或无法确认');
     beforeDispatch?.();
     this.client.respond(question.rpcId, { answers: Object.fromEntries(question.questionIds.map((id, i) => [id, { answers: [answers[i]] }])) });
     question.request = { ...question.request, status: 'answered', answers, answer: answers.join('\n\n'), answeredAt: new Date().toISOString() };

@@ -254,3 +254,108 @@ test('HTTP aliases require resource grants and refuse the native path even with 
   await assert.rejects(internal.authorize('box', 'meegle', ['auth', 'logout'], 'verified'), /HTTP/);
   assert.deepEqual((await internal.authorize('box', 'meegle', status, 'verified')).args, status);
 });
+
+test('managed GitLab reads check the pinned Box, role and permission script before loading credentials', async t => {
+  const { createManagedTools } = await import('../resource-proxy/managed.js');
+  const { tools, service, toolRoot, definitions, projectId, scripts } = fixture([]);
+  t.after(() => rm(toolRoot, { recursive: true, force: true }));
+  await tools.init();
+  await service.init();
+  await service.mountHomes(toolRoot);
+  await service.registerRuntime('box', projectId, 1);
+  const permissionScriptId = randomUUID();
+  await scripts.save({ name: 'read only', language: 'typescript',
+    source: "return input.args[1] === 'user' ? true : {allow:false,reason:'sensitive denial'};" }, permissionScriptId);
+  const glab = definition('glab', { credentialPath: '.config/glab-cli/config.yml', permissionScriptId,
+    env: { GLAB_CREDENTIAL_FILE: '${CREDENTIAL}' } });
+  await tools.save(glab);
+  const role = await service.roles.save({ name: 'gitlab', permissions: [{ tool: 'glab', enabled: true }] });
+  let reads = 0, calls = 0;
+  let host = 'git.example', token = 'fixture-secret';
+  t.mock.method(service.homes!, 'read', async (path: string) => {
+    reads++;
+    assert.equal(path, glab.credentialPath);
+    return Buffer.from(JSON.stringify({ host: 'git.example', hosts: {
+      'git.example': { token, api_host: host, api_protocol: 'https' },
+    } }));
+  });
+  const handler = createManagedTools(service, async (url, init) => {
+    calls++;
+    assert.equal(String(url), 'https://git.example/api/v4/user');
+    assert.equal(init?.redirect, 'error');
+    assert.equal(new Headers(init?.headers).get('private-token'), token);
+    if (calls === 3) return Response.json({ leak: token });
+    if (calls === 4) return Response.json({ error: token }, { status: 500 });
+    return Response.json({ id: 7 });
+  });
+  const run = (args = ['api', 'user'], project: string = projectId, originHost?: string) =>
+    handler('box', project, 'glab', args, new AbortController().signal, originHost);
+  await assert.rejects(run(), { status: 403 });
+  await service.roles.assign(projectId, role.id);
+  await assert.rejects(run(undefined, 'another-project'), { status: 403 });
+  await assert.rejects(run(['api', 'projects/42']), { status: 403 });
+  await assert.rejects(run(['api', 'user', '-X', 'POST']), { status: 400 });
+  assert.equal(reads, 0);
+  assert.equal(await run(), '{"id":7}');
+  token = 'rotated-secret';
+  assert.equal(await run(), '{"id":7}');
+  await assert.rejects(run(), { status: 502 });
+  await assert.rejects(run(), { status: 502 });
+  await assert.rejects(run(undefined, projectId, 'another.example'), { status: 403 });
+  host = 'other.example';
+  await assert.rejects(run(), { status: 503 });
+  definitions.set('glab', { ...glab, enabled: false });
+  await assert.rejects(run(), { status: 403 });
+  definitions.set('glab', glab);
+  await service.roles.assign(projectId, null);
+  await assert.rejects(run(), { status: 403 });
+  assert.equal(reads, 6);
+  assert.equal(calls, 4);
+
+  await service.roles.assign(projectId, role.id);
+  definitions.set('glab', { ...glab, permissionScriptId: undefined });
+  host = 'git.example';
+  const binary = Buffer.from([0, 0xff, 0xfe, 10]);
+  const raw = createManagedTools(service, async url => {
+    assert.equal(String(url), 'https://git.example/api/v4/projects/a%2Fb/repository/files/src%2Fapp/raw?ref=main');
+    return new Response(binary, { headers: { 'Content-Type': 'application/octet-stream' } });
+  });
+  assert.deepEqual(await raw('box', projectId, 'glab', ['api', 'projects/a%2Fb/repository/files/src%2Fapp/raw?ref=main'],
+    new AbortController().signal), binary);
+});
+
+test('managed recall rejects a denied bank or missing hook before touching the HOME', async t => {
+  const { createManagedTools } = await import('../resource-proxy/managed.js');
+  const { service, tools, toolRoot, definitions, projectId, scripts } = fixture([]);
+  t.after(() => rm(toolRoot, { recursive: true, force: true }));
+  await tools.init();
+  await service.init();
+  await service.mountHomes(toolRoot);
+  await service.registerRuntime('box', projectId, 1);
+  const permissionScriptId = randomUUID();
+  await scripts.save({ name: 'bank', language: 'typescript', source: "return input.args[2] === 'allowed';" }, permissionScriptId);
+  const tool = definition('hindsight', { credentialPath: '.hindsight/config', executable: 'hindsight', permissionScriptId });
+  await tools.save(tool);
+  const role = await service.roles.save({ name: 'recall', permissions: [{ tool: 'hindsight', enabled: true }] });
+  await service.roles.assign(projectId, role.id);
+  let reads = 0;
+  t.mock.method(service.homes!, 'read', async () => {
+    reads++;
+    return Buffer.from('api_url = "http://example.invalid:8888"\napi_key = "fixture-secret"');
+  });
+  const handler = createManagedTools(service, async (url, init) => {
+    assert.equal(String(url), 'http://example.invalid:8888/v1/default/banks/allowed/memories/recall');
+    assert.equal(init?.method, 'POST');
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-secret');
+    return Response.json({ results: [], internal: 'not-for-box' });
+  });
+  const run = (bank: string) => handler('box', projectId, 'hindsight',
+    ['memory', 'recall', bank, 'query', '--budget', 'low', '--max-tokens', '120'], new AbortController().signal);
+  await assert.rejects(run('forbidden'), { status: 403 });
+  definitions.set('hindsight', { ...tool, permissionScriptId: undefined });
+  await assert.rejects(run('allowed'), { status: 403 });
+  assert.equal(reads, 0);
+  definitions.set('hindsight', tool);
+  assert.equal(await run('allowed'), '{"results":[]}');
+  assert.equal(reads, 1);
+});

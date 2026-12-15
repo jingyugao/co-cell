@@ -11,6 +11,7 @@ import { createPreviewProxy } from './projects/preview-proxy.js';
 import { readSystemRequirementInfo } from './projects/requirements.js';
 import { activeSystemProject, SystemTools } from './execution/system-tools.js';
 import { createBoxSource } from './resource-proxy/box-source.js';
+import { createManagedTools } from './resource-proxy/managed.js';
 import { createResourceProxy } from './resource-proxy/proxy.js';
 import { sandboxProjectHandler } from './projects/coordination-routes.js';
 import { ModelService } from './models/service.js';
@@ -407,7 +408,7 @@ const nativeRelay = managed ? createNativeRelay({ publicUrl, token: process.env.
 if (nativeRelay) closeNativeSandboxConnections = nativeRelay.closeSandbox;
 const resourceProxy = managed ? createResourceProxy(apiResources,
   boxForPeer,
-  sandboxProjectHandler(manager)) : undefined;
+  sandboxProjectHandler(manager), cellbox && createManagedTools(cellbox.secrets)) : undefined;
 const server = createServer((request, response) => {
   void (async () => {
     if (previewProxy && await previewProxy.handle(request, response)) return;

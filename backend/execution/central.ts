@@ -68,6 +68,11 @@ export class CentralRuntime extends ConnectorSessions {
   private constructor(readonly includes: (id: string) => boolean, private state: State, private provider: DirectModelProvider,
     private lease: SharedLease, private executor: ConnectorExecution, private credentials: string, private instructions: Instructions, private tunnels: ExecTunnels, private files: CellboxClient) { super(); }
 
+  codexModels() {
+    this.lease.assertHeld();
+    return this.executor.codexModels();
+  }
+
   protected async bind(session: Session, nativeId: string) {
     // In particular, Claude's native ID may only become available in the first snapshot.
     await this.state.saveSession({ ...session, threadId: nativeId }, session, true);
@@ -105,7 +110,7 @@ export class CentralRuntime extends ConnectorSessions {
         }) : undefined;
     let provider;
     if (op.action === 'submit' && op.agentKind === 'codex') {
-      provider = await this.provider.threadOptions(session, boxId, async (name, value) => {
+      provider = await this.provider.channelOptions(session, boxId, async (name, value) => {
         const path = join(this.credentials, name);
         await writeFile(path, value, { mode: 0o600, flag: 'wx' }).catch(error => {
           // DirectModelProvider derives the name from the entire channel, including the key.

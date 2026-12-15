@@ -13,6 +13,12 @@ export class DirectModelProvider {
   async threadOptions(session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind'>, boxId?: string,
     storeCredential?: (provider: string, credential: string) => Promise<string>): Promise<Pick<ThreadOptions, 'model' | 'modelProvider' | 'providerConfig'>> {
     if (isNativeCodexModel(session.settings)) return { model: session.settings.model };
+    return this.channelOptions(session, boxId, storeCredential);
+  }
+
+  // Central threads always need an explicit channel, even for a historical native model ID.
+  async channelOptions(session: Pick<Session, 'projectId' | 'sandbox' | 'settings' | 'agentKind'>, boxId?: string,
+    storeCredential?: (provider: string, credential: string) => Promise<string>): Promise<Pick<ThreadOptions, 'model' | 'modelProvider' | 'providerConfig'>> {
     const selected = this.projectSelection ? await this.projectSelection(session, boxId) : await this.models.selection(session.settings);
     if (!selected) return {};
     const endpoint = harnessBaseUrl('codex', selected.endpoint);

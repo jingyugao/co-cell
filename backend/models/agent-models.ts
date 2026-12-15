@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { AgentKind, Session, Settings } from '../../protocol/types.js';
+import { centralChoice, CentralCodexModels, CodexCatalogError } from './central-codex.js';
+import type { NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
+import type { AgentKind, CodexModelError, Session, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { agentCodexProvider, harnessBaseUrl, harnessModels, type AgentHarnessCredentials } from '../shared-files/agent-harnesses.js';
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
@@ -8,18 +10,35 @@ import { ModelService } from './service.js';
 
 type Target = Pick<Session, 'projectId' | 'sandbox' | 'agentKind'>;
 type ModelSettings = Pick<Settings, 'model' | 'modelEntryId'>;
-const entryId = (kind: AgentKind, model: string, models: string[]) => kind === 'codex' && models.length === 1 ? 'agent-codex'
+const entryId = (kind: AgentKind, model: string, models?: string[]) => kind === 'codex' && models?.length === 1 ? 'agent-codex'
   : `agent-${kind}-` + createHash('sha256').update(model).digest('hex');
 const disabled = (kind: AgentKind) => new HttpError(409, '项目 Agent 未启用 ' + (kind === 'codex' ? 'Codex' : 'Claude Code'));
 
 /** Share project and revision selection between the UI, native RPC and ACP. */
 export class AgentModels {
+  private readonly catalog?: CentralCodexModels;
   constructor(private readonly legacy: ModelService, private readonly credentials: AgentHarnessCredentials,
-    private readonly runtime: Pick<AgentRuntime, 'projectRuntime'>, private readonly central?: (projectId: string) => boolean) {}
+    private readonly runtime: Pick<AgentRuntime, 'projectRuntime'>, private readonly central?: (projectId: string) => boolean,
+    native?: () => Promise<NativeCodexModel[]>) {
+    if (native) this.catalog = new CentralCodexModels(credentials, native);
+  }
 
-  async config(projectId?: string, sandboxId?: string, readSandbox?: AbortSignal): ReturnType<ModelService['sessionModelConfig']> {
-    if (projectId && this.central?.(projectId)) sandboxId = undefined;
-    const { runtime } = await this.runtime.projectRuntime(projectId, sandboxId, readSandbox);
+  private async codexOptions(source: Awaited<ReturnType<AgentRuntime['projectRuntime']>>) {
+    const entry = source.runtime?.harnesses.codex;
+    if (!entry || !source.runtime) throw new CodexCatalogError();
+    // Published releases pin the selected model in their frozen runtime. Mutable profiles only set a preference.
+    const names = source.frozen ? harnessModels(entry) : await this.catalog?.available(source.runtime);
+    if (!names) throw new CodexCatalogError('CODEX_MODELS_UNAVAILABLE');
+    const modelOptions = names.map(model => ({ id: entryId('codex', model), model, channelId: 'agent', channelName: '项目 Agent', label: model }));
+    const preferred = modelOptions.find(option => option.model === entry.model);
+    return { modelOptions, defaults: preferred ? { model: preferred.model, modelEntryId: preferred.id } : { model: '' } };
+  }
+
+  async config(projectId?: string, sandboxId?: string, readSandbox?: AbortSignal, kind?: AgentKind):
+    Promise<Awaited<ReturnType<ModelService['sessionModelConfig']>> & { codexModelError?: CodexModelError }> {
+    const central = projectId && this.central?.(projectId);
+    const source = await this.runtime.projectRuntime(projectId, central ? undefined : sandboxId, readSandbox);
+    const { runtime } = source;
     if (!runtime || !Object.keys(runtime.harnesses).length) return this.legacy.sessionModelConfig();
     const options = (kind: AgentKind) => {
       const entry = runtime.harnesses[kind];
@@ -30,8 +49,16 @@ export class AgentModels {
         defaults: { model: entry.model, modelEntryId: entryId(kind, entry.model, models) },
       };
     };
-    const codex = options('codex');
     const claude = options('claude-code');
+    if (central && runtime.harnesses.codex && kind !== 'claude-code') {
+      const other = { claudeModelOptions: claude.choices, claudeDefaults: claude.defaults };
+      try { return { ...other, ...await this.codexOptions(source) }; }
+      catch (error) {
+        if (!(error instanceof CodexCatalogError) || kind) throw error;
+        return { ...other, modelOptions: [], defaults: { model: '' }, codexModelError: { code: error.code, error: error.message } };
+      }
+    }
+    const codex = options('codex');
     return {
       modelOptions: codex.choices,
       defaults: codex.defaults ?? { model: '' },
@@ -41,15 +68,26 @@ export class AgentModels {
   }
 
   async selection(target: Target, settings: ModelSettings, mode: 'new' | 'update' | 'resume', boxId = target.sandbox?.id): Promise<ModelSelection | undefined> {
-    if (target.projectId && this.central?.(target.projectId)) boxId = undefined;
-    const { runtime, modelRuntime, installed, installedClaudeModel } = await this.runtime.projectRuntime(target.projectId, boxId);
+    const central = target.projectId && this.central?.(target.projectId);
+    const source = await this.runtime.projectRuntime(target.projectId, central ? undefined : boxId);
+    const { runtime, modelRuntime, installed, installedClaudeModel } = source;
     const kind = target.agentKind ?? 'codex';
     // Boxes provisioned before Agent runtime installation still use the legacy catalog.
     if (!runtime || !Object.keys(runtime.harnesses).length) {
+      if (central && kind === 'codex') {
+        const choice = centralChoice((await this.legacy.sessionModelConfig()).modelOptions, settings, false);
+        return this.legacy.selection({ model: choice.model, modelEntryId: choice.id }, true);
+      }
       return kind === 'codex' ? this.legacy.selection(settings, mode !== 'resume') : this.legacy.claudeSelection(settings, mode !== 'resume');
     }
     const entry = runtime.harnesses[kind];
+    if (!entry && central && kind === 'codex') throw new CodexCatalogError();
     if (!entry) throw disabled(kind);
+    if (central && kind === 'codex') {
+      const choice = centralChoice((await this.codexOptions(source)).modelOptions, settings, true);
+      return { model: choice.model, modelEntryId: choice.id, channelId: choice.channelId,
+        endpoint: harnessBaseUrl(kind, entry.endpoint), apiKey: this.credentials.open(kind, entry) };
+    }
     const claude = kind === 'claude-code';
     const models = harnessModels(entry);
     const enabled = models.includes(settings.model);

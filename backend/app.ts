@@ -2,6 +2,7 @@ import { installProjectExec, type BoxExec } from './projects/exec.js';
 import { installProjectDefectRoutes, type ProjectDefects } from './projects/defects.js';
 import { sandboxClaudeDefault } from './execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings } from './host-runtimes/execution.js';
+import { CodexCatalogError } from './models/central-codex.js';
 import { nativeCodexOptions } from './models/native-codex.js';
 import type { AgentProfiles } from './shared-files/agent-profiles.js';
 import type { AgentRuntime } from './shared-files/agent-runtime.js';
@@ -122,7 +123,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     if (error instanceof CodexThreadProviderMismatchError) return c.json({ error: error.message, code: error.code,
       threadId: error.threadId, expectedProvider: error.expectedProvider, actualProvider: error.actualProvider,
     } satisfies NativeThreadProviderMismatchResponse, 409);
-    if (error instanceof SandboxNotConfiguredError) return c.json({ code: error.code, error: error.message }, 503);
+    if (error instanceof SandboxNotConfiguredError || error instanceof CodexCatalogError) return c.json({ code: error.code, error: error.message }, error.status as 409 | 503);
     if (error instanceof ConnectorError) return c.json({ code: error.code, error: error.message }, error.status as 400);
     const detail = providerError(error);
     if (detail) return c.json({ error: detail.message, code: detail.code, ...(detail.upstreamStatus ? { upstreamStatus: detail.upstreamStatus } : {}) }, detail.status as 400);
@@ -162,7 +163,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
     const catalog = agentModels && (!project || project.executionMode === 'sandbox')
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
     const [nativeCodex, nativeClaude] = await Promise.all([
-      project && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
+      project && !project.centralRuntime && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
       project && catalog.claudeDefaults ? manager.sandboxClaudeDefaults(project, signal).catch(() => undefined) : undefined,
     ]);
     const modelOptions = nativeCodex?.length ? nativeCodexOptions(nativeCodex).map(option =>
@@ -177,7 +178,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       claudeDefaults: sandboxClaude ? sandboxClaudeDefault : catalog.claudeDefaults,
       models: [...new Set(modelOptions.map(option => option.model))],
       defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
-      capabilities: { ...config.capabilities, ...(project?.centralRuntime && { nativeWebSocket: false }), codex: Boolean(catalog.defaults.model),
+      capabilities: { ...config.capabilities, ...(project?.centralRuntime && { nativeWebSocket: false }), codex: project?.centralRuntime ? modelOptions.length > 0 : Boolean(catalog.defaults.model),
         claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length),
         claudePermissionModes: nativeClaude?.supportsPermissionModes } });
   });

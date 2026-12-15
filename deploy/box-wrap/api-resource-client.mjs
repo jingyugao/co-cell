@@ -4,7 +4,8 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { parseArgs } from 'node:util';
 import { pipeline } from 'node:stream/promises';
-import { glabReadPath, glabReadUsage } from './glab-http.mjs';
+import { formatHindsight, hindsightManagedArgs } from './hindsight-http.mjs';
+import { glabReadPath, glabReadUsage, glabOriginHost, managedGlabPath } from './glab-http.mjs';
 import { larkReadPath, larkReadUsage, meegleReadPath, meegleReadUsage } from './lark-http.mjs';
 
 export const resourceUsage = `Usage: co-cell api list
@@ -119,7 +120,17 @@ async function request(name, method, path, { input, data } = {}) {
   return send(method, '/proxy/' + name + path, body);
 }
 
-async function send(method, path, body) {
+// Return false only before claiming a command. Authorization, transport and
+// formatting failures must never retry through the protected native command.
+export async function runManagedTool(name, args, git) {
+  const glab = name === 'glab' && managedGlabPath(args);
+  if (!glab && !(name === 'hindsight' && hindsightManagedArgs(args))) return false;
+  const body = Buffer.from(JSON.stringify({ args, originHost: glab ? glabOriginHost(git) : undefined }));
+  await send('POST', '/proxy/_cocell/tools/' + name, body, name === 'hindsight' ? formatHindsight : undefined);
+  return true;
+}
+
+async function send(method, path, body, format) {
   const origin = await readProxyOrigin();
   const dispatch = origin.protocol === 'https:' ? httpsRequest : httpRequest;
   const signal = AbortSignal.timeout(65_000);
@@ -132,7 +143,11 @@ async function send(method, path, body) {
     response.destroy();
     throw new Error(`CoCell API resource request failed (HTTP ${status})`);
   }
-  await pipeline(response, process.stdout, { end: false, signal });
+  if (format) {
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    process.stdout.write(format(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+  } else await pipeline(response, process.stdout, { end: false, signal });
 }
 
 export async function readProxyOrigin() {

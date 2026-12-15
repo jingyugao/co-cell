@@ -8,6 +8,7 @@ import { HttpError } from '../../util/errors.js';
 import { credentialPath, toolName } from '../secrets/policy.js';
 import type { SharedCoordinator } from '../infra/storage/coordination.js';
 import type { ToolRepository } from './repository.js';
+import { managedTool } from './managed.js';
 import { ToolPackages, toolDirectory } from './packages.js';
 
 export class DynamicTools {
@@ -117,8 +118,11 @@ export class DynamicTools {
   /** Definitions are loaded afresh under the shared lock; restarts never reset operator changes. */
   private async publish() {
     const tools = (await this.repository.list()).filter(tool => tool.enabled);
-    const catalog = JSON.stringify(tools.map(({ name, description, instructions, credentialMode }) =>
-      ({ name, description, instructions, ...(credentialMode === 'http' && { httpResource: name }) })));
+    const catalog = JSON.stringify(tools.map(tool => ({
+      name: tool.name, description: tool.description, instructions: tool.instructions,
+      ...(tool.credentialMode === 'http' && { httpResource: tool.name }),
+      ...(managedTool(tool) && { managed: true }),
+    })));
     const files = [{ path: 'catalog.json', content: catalog, mode: 0o644 }, ...tools.map(tool => ({
       path: `bin/${tool.name}`, mode: 0o755,
       content: `#!/bin/sh\nexec "${"$"}{COCELL_HARNESS_BIN:?CoCell Harness is unavailable}/co-cell" '${tool.name}' "$@"\n`,

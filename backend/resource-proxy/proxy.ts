@@ -1,6 +1,9 @@
 import { request as httpRequest, type IncomingMessage, type ServerResponse, type OutgoingHttpHeaders } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { pipeline } from 'node:stream/promises';
+import { z } from 'zod';
+import type { ManagedToolCommand } from '../../protocol/secret-types.js';
+import type { createManagedTools } from './managed.js';
 import { RESOURCE_NAME, type ApiResourceList } from '../../protocol/api-resource-types.js';
 import { HttpError } from '../../util/errors.js';
 import type { ApiResourceStore } from './store.js';
@@ -28,9 +31,30 @@ function json(response: ServerResponse, status: number, body: unknown) {
   response.end(JSON.stringify(body));
 }
 
+const managedInput: z.ZodType<ManagedToolCommand> = z.strictObject({
+  args: z.array(z.string().max(8192)).max(32),
+  originHost: z.string().min(1).max(253).regex(/^[a-z0-9.-]+(?::\d+)?$/i).optional(),
+});
+
+async function readCommand(request: IncomingMessage) {
+  if (request.method !== 'POST') throw new HttpError(405, '托管工具仅支持 POST');
+  if (request.headers.origin || request.headers['content-type'] !== 'application/json')
+    throw new HttpError(403, '不允许此托管工具请求');
+  const size = Number(request.headers['content-length']);
+  if (!Number.isSafeInteger(size) || size < 1 || size > 64 * 1024) throw new HttpError(413, '工具参数长度无效');
+  const chunks: Buffer[] = [];
+  const deadline = setTimeout(() => request.destroy(), 5000);
+  try {
+    for await (const chunk of request) chunks.push(chunk);
+    return managedInput.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  } catch { throw new HttpError(400, '工具参数无效'); }
+  finally { clearTimeout(deadline); }
+}
+
 export function createResourceProxy(store: Pick<ApiResourceStore, 'projectForBox' | 'available' | 'upstream'>,
   boxForPeer: (address: string) => Promise<string>,
-  project?: (projectId: string, request: IncomingMessage, response: ServerResponse) => Promise<void>) {
+  project?: (projectId: string, request: IncomingMessage, response: ServerResponse) => Promise<void>,
+  managed?: ReturnType<typeof createManagedTools>) {
   return async (request: IncomingMessage, response: ServerResponse) => {
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -39,6 +63,15 @@ export function createResourceProxy(store: Pick<ApiResourceStore, 'projectForBox
       const box = await boxForPeer(request.socket.remoteAddress ?? '');
       const projectId = await store.projectForBox(box);
       const target = request.url ?? '';
+      const command = /^\/proxy\/_cocell\/tools\/(glab|hindsight)$/.exec(target);
+      if (command && managed) {
+        const { args, originHost } = await readCommand(request);
+        const result = await managed(box, projectId, command[1], args, controller.signal, originHost);
+        response.writeHead(200, { 'Content-Type': Buffer.isBuffer(result) ? 'application/octet-stream' : 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+        response.end(result);
+        return;
+      }
       if (project && /^\/proxy\/_cocell\/project(?:[/?]|$)/.test(target)) {
         await project(projectId, request, response);
         return;

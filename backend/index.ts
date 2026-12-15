@@ -11,6 +11,7 @@ import { createPreviewProxy } from './projects/preview-proxy.js';
 import { readSystemRequirementInfo } from './projects/requirements.js';
 import { activeSystemProject, SystemTools } from './execution/system-tools.js';
 import { createBoxSource } from './resource-proxy/box-source.js';
+import { OAuthRelay } from './resource-proxy/oauth.js';
 import { createManagedTools } from './resource-proxy/managed.js';
 import { createResourceProxy } from './resource-proxy/proxy.js';
 import { sandboxProjectHandler } from './projects/coordination-routes.js';
@@ -203,7 +204,12 @@ async function createCellbox() {
       return undefined;
     }
   });
-  const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator);
+  const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
+  const oauth = process.env.COCELL_OAUTH_SOCKET ? new OAuthRelay(taskCoordinator, process.env.COCELL_OAUTH_SOCKET,
+    new Set(process.env.COCELL_OAUTH_ALL_PROJECTS === '1' ? ['*'] :
+      process.env.COCELL_OAUTH_PROJECT_IDS?.split(',').map(id => id.trim()).filter(id => id && id !== '*')),
+    { 'lark-cli': process.env.COCELL_OAUTH_LARK_PACKAGE ?? '', meegle: process.env.COCELL_OAUTH_MEEGLE_PACKAGE ?? '' }) : undefined;
+  const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator, oauth);
   const secrets = new SecretService(webState.secretRepository, tools, process.env.COCELL_ACCESS_TOKEN,
     async (projectId, boxId, peer) => {
       if (await boxForPeer(peer) !== boxId) return false;
@@ -235,8 +241,6 @@ async function createCellbox() {
   const modelProvider = new DirectModelProvider(models, false, (session, boxId) => agentModels.selection(session, session.settings, 'resume', boxId));
   const autoCheckpointAfterMs = Number(process.env.SANDBOX_AUTO_CHECKPOINT_AFTER_MS ?? 60 * 60 * 1000);
   if (!Number.isFinite(autoCheckpointAfterMs) || autoCheckpointAfterMs <= 0) throw new Error('SANDBOX_AUTO_CHECKPOINT_AFTER_MS must be positive');
-  // Image changes and defect turn admission also coordinate in single-instance mode.
-  const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
   const centralRuntime: CentralRuntime | undefined = central && await CentralRuntime.start(central, taskCoordinator, webState, modelProvider,
     id => agents.centralInstructions(id, process.env.COCELL_ENGINE_RELEASE!), cellboxProvider.client);
   const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.env.CELLBOX_PROFILE!, undefined,
@@ -408,7 +412,7 @@ const nativeRelay = managed ? createNativeRelay({ publicUrl, token: process.env.
 if (nativeRelay) closeNativeSandboxConnections = nativeRelay.closeSandbox;
 const resourceProxy = managed ? createResourceProxy(apiResources,
   boxForPeer,
-  sandboxProjectHandler(manager), cellbox && createManagedTools(cellbox.secrets)) : undefined;
+  sandboxProjectHandler(manager), cellbox && createManagedTools(cellbox.secrets), cellbox?.secrets) : undefined;
 const server = createServer((request, response) => {
   void (async () => {
     if (previewProxy && await previewProxy.handle(request, response)) return;

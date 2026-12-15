@@ -47,7 +47,8 @@ export class SecretService {
     this.homes = new MountedToolHomes(root);
     await this.homes.init();
     this.scripts.configureCache(join(root, 'tools/npm-cache'));
-    this.credentialFiles = new ToolCredentialFiles(root, name => this.credentialConfiguration(name), action => this.tools.coordinate(action));
+    this.credentialFiles = new ToolCredentialFiles(root, name => this.credentialConfiguration(name), (action, tool) => this.tools.coordinate(() =>
+      this.tools.oauth ? this.tools.oauth.exclusive(tool, action) : action()));
   }
   private async credentialConfiguration(name: string) {
     const definition = await this.tools.get(toolName(name));
@@ -140,7 +141,7 @@ export class SecretService {
     const definition = await this.tools.get(toolName(tool));
     if (!definition) throw new HttpError(404, '工具未注册或已删除');
     if (!definition.enabled) throw new HttpError(403, '此工具已停用');
-    if (managedProjectId !== undefined && (identity.projectId !== managedProjectId || !managedTool(definition)))
+    if (managedProjectId !== undefined && (identity.projectId !== managedProjectId || !(managedTool(definition) || this.tools.oauth?.matches(definition))))
       throw new HttpError(403, '此项目或工具不支持托管请求');
     // A stale release must never fall back to HOME credentials after migration.
     if (definition.credentialMode === 'http' && !(tool === 'meegle' && systemMeegleRead(args) &&
@@ -160,7 +161,8 @@ export class SecretService {
     const execution = await this.tools.execution(definition);
     if (!definition.credentialPath && Object.values(execution.env).some(value => value.includes('${CREDENTIAL}')))
       throw new HttpError(409, '请先配置认证文件路径');
-    return { tool, args: checked, home: '/home/debug', execution,
+    return { tool, args: checked, home: '/home/debug',
+      execution: managedProjectId === undefined ? this.tools.native(definition, execution) : execution,
       ...(definition.credentialPath ? { path: definition.credentialPath } : {}),
       credentialPaths: definition.credentialPaths?.length ? definition.credentialPaths : definition.credentialPath ? [definition.credentialPath] : [] };
   }

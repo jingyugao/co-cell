@@ -23,7 +23,7 @@ export class ToolCredentialFiles {
   private root: string;
   private npmCache: string;
   constructor(sharedRoot: string, private configuration: (tool: string) => Promise<Configuration>,
-    private coordinate: <T>(action: () => Promise<T>) => Promise<T>) {
+    private coordinate: <T>(action: () => Promise<T>, tool: string) => Promise<T>) {
     this.root = join(sharedRoot, 'runtime/debug-homes');
     this.npmCache = join(sharedRoot, 'tools/npm-cache');
   }
@@ -215,7 +215,7 @@ export class ToolCredentialFiles {
         }
         throw error;
       }
-    });
+    }, tool);
   }
   private async staged<T>(snapshot: Snapshot, action: (home: string) => Promise<T>) {
     const home = await mkdtemp(join(tmpdir(), 'cocell-credentials-'));
@@ -300,7 +300,7 @@ export class ToolCredentialFiles {
         }
         throw error;
       }
-    });
+    }, tool);
     return this.read(tool, input.path);
   }
 }

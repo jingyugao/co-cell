@@ -8,6 +8,7 @@ import { HttpError } from '../../util/errors.js';
 import { credentialPath, toolName } from '../secrets/policy.js';
 import type { SharedCoordinator } from '../infra/storage/coordination.js';
 import type { ToolRepository } from './repository.js';
+import type { OAuthRelay } from '../resource-proxy/oauth.js';
 import { managedTool } from './managed.js';
 import { ToolPackages, toolDirectory } from './packages.js';
 
@@ -15,9 +16,17 @@ export class DynamicTools {
   readonly packages: ToolPackages;
   private readonly root: string;
   private pending = Promise.resolve();
-  constructor(readonly repository: ToolRepository, sharedRoot: string, private coordinator?: SharedCoordinator) {
+  private launcher?: string;
+  constructor(readonly repository: ToolRepository, sharedRoot: string, private coordinator?: SharedCoordinator, readonly oauth?: OAuthRelay) {
     this.packages = new ToolPackages(sharedRoot);
     this.root = join(sharedRoot, 'tools');
+  }
+  managed(tool: DynamicToolInput) { return managedTool(tool) || !!this.oauth?.forwarding && this.oauth.matches(tool); }
+  native(tool: DynamicToolInput, execution: DynamicToolExecution) {
+    if (!this.oauth?.matches(tool)) return execution;
+    if (!this.launcher) throw new HttpError(503, '原生认证服务尚未初始化');
+    return validateDynamicToolExecution({ ...execution, executable: 'node',
+      args: [this.launcher, tool.name, String(tool.timeoutMs), execution.executable] });
   }
   private serial<T>(action: () => Promise<T>): Promise<T> {
     const run = () => this.coordinator ? this.coordinator.run('cocell-tool-definitions', action) : action();
@@ -121,12 +130,14 @@ export class DynamicTools {
     const catalog = JSON.stringify(tools.map(tool => ({
       name: tool.name, description: tool.description, instructions: tool.instructions,
       ...(tool.credentialMode === 'http' && { httpResource: tool.name }),
-      ...(managedTool(tool) && { managed: true }),
+      ...(this.managed(tool) && { managed: true }),
     })));
     const files = [{ path: 'catalog.json', content: catalog, mode: 0o644 }, ...tools.map(tool => ({
       path: `bin/${tool.name}`, mode: 0o755,
       content: `#!/bin/sh\nexec "${"$"}{COCELL_HARNESS_BIN:?CoCell Harness is unavailable}/co-cell" '${tool.name}' "$@"\n`,
     }))];
+    if (this.oauth) files.push({ path: 'oauth-native.mjs', mode: 0o644,
+      content: await readFile(new URL('../../deploy/box-wrap/oauth-native.mjs', import.meta.url), 'utf8') });
     const version = createHash('sha256').update(JSON.stringify(files)).digest('hex');
     const versions = join(this.root, 'versions');
     await toolDirectory(this.root);
@@ -155,6 +166,7 @@ export class DynamicTools {
         if (!info.isFile() || info.isSymbolicLink() || await readFile(path, 'utf8') !== file.content || (info.mode & 0o777) !== file.mode)
           throw new Error('Published tool catalog contents changed');
       }
+      if (this.oauth) this.launcher = '/var/lib/cellbox/shared/tools/versions/' + version + '/oauth-native.mjs';
       const pointer = join(this.root, `.current-${randomUUID()}`);
       try { await symlink(`versions/${version}`, pointer); await rename(pointer, join(this.root, 'current')); }
       finally { await unlink(pointer).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }

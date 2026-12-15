@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -77,12 +78,12 @@ function definition(name: string, input: Partial<DynamicToolInput> = {}): Dynami
     version: 1, createdAt: '', updatedAt: '', ...input };
 }
 
-export function fixture(initial: DynamicTool[] = [definition('sample')]) {
+export function fixture(initial: DynamicTool[] = [definition('sample')], oauth?: import('../resource-proxy/oauth.js').OAuthRelay) {
   const repository = new MemoryRepository();
   const definitions = new Map(initial.map(tool => [tool.name, tool]));
   const toolRepository = new MemoryTools(definitions);
   const root = join(tmpdir(), `cocell-dynamic-tools-${randomUUID()}`);
-  const tools = new DynamicTools(toolRepository, root);
+  const tools = new DynamicTools(toolRepository, root, undefined, oauth);
   const service = new SecretService(repository, tools, 'runtime-catalog-test-key');
   const projectId = randomUUID();
   repository.projects.add(projectId);
@@ -358,4 +359,106 @@ test('managed recall rejects a denied bank or missing hook before touching the H
   definitions.set('hindsight', tool);
   assert.equal(await run('allowed'), '{"results":[]}');
   assert.equal(reads, 1);
+});
+
+test('OAuth relay checks the caller, serializes old native and HTTP users and never falls back on failure', async t => {
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { text } = await import('node:stream/consumers');
+  const { MemoryCoordinator } = await import('../infra/storage/coordination.js');
+  const { OAuthRelay } = await import('../resource-proxy/oauth.js');
+  const { createResourceProxy } = await import('../resource-proxy/proxy.js');
+  const shared = new MemoryCoordinator();
+  const projects = new Set<string>();
+  const socket = join(tmpdir(), randomUUID() + '.sock');
+  const pins = { 'lark-cli': 'a'.repeat(64), meegle: 'b'.repeat(64) };
+  const oauth = new OAuthRelay(shared, socket, projects, pins);
+  const { service, tools, toolRoot, projectId, definitions } = fixture([], oauth);
+  t.after(() => rm(toolRoot, { recursive: true, force: true }));
+  await tools.init();
+  await service.init();
+  const pkg = await tools.packages.upload({ files: [{ path: 'meegle.mjs', executable: true, encoding: 'utf8',
+    content: '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2))); process.stdin.resume();' }] });
+  pins.meegle = pkg.version;
+  const tool = 'meegle';
+  await tools.save(definition(tool, { packageVersion: pkg.version, executable: 'meegle.mjs', env: { USER: 'fixture' },
+    credentialPath: '.meegle/config.json', credentialPaths: ['.meegle'] }));
+  const args = ['workitem', 'get', '--project-key', 'demo', '--work-item-id', '12'];
+  const role = await service.roles.save({ name: 'Readers', permissions: [{ tool, enabled: true }] });
+  await service.registerRuntime('caller', projectId, 1);
+  let calls = 0;
+  const output = '{ "ok": true }\n';
+  const runner = createServer(async (req, res) => {
+    ++calls;
+    assert.equal(await shared.tryAcquire('oauth:meegle'), null);
+    assert.equal(req.url, '/read');
+    assert.deepEqual(JSON.parse(await text(req)), { tool, args, timeoutMs: 20_000, user: 'fixture' });
+    res.writeHead(calls === 1 ? 200 : 502, { 'content-type': 'application/json' }).end(calls === 1 ? output : 'sensitive');
+  }).listen(socket);
+  t.after(() => runner.close());
+  const server = createServer(createResourceProxy({
+    projectForBox: async () => projectId, available: async () => [], upstream: async () => { throw new Error(); },
+  }, async () => 'caller', undefined, undefined, service)).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const post = (body: object, path = '') => fetch(origin + '/proxy/_cocell/tools/meegle' + path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal((await fetch(origin + '/proxy/_cocell/tools/meegle/lease', {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: '.',
+  })).status, 403);
+  assert.equal((await post({ args })).status, 403);
+  await service.roles.assign(projectId, role.id);
+  const skipped = await post({ args });
+  assert.equal(skipped.status, 204);
+  assert.equal(skipped.headers.get('x-cocell-tool'), 'native');
+  projects.add(projectId);
+  assert.equal((await post({ args, tool: 'lark-cli' })).status, 400);
+  assert.equal((await post({ args: [...args, '--output', 'file'] })).status, 400);
+  assert.equal(calls, 0);
+
+  // Launch the exact immutable wrapper from the legacy authorization, only
+  // remapping fixture mounts. An old client can still run non-relayed commands.
+  const auth = await service.authorize('caller', tool, ['auth', 'status']);
+  assert.equal(auth.execution.executable, 'node');
+  const preload = `import fs from 'node:fs/promises'; import { syncBuiltinESMExports } from 'node:module';
+    const read = fs.readFile;
+    fs.readFile = (path, ...args) => path === '/var/lib/cellbox/shared/runtime/api-proxy-origin'
+      ? Promise.resolve('${origin}') : read(path, ...args);
+    syncBuiltinESMExports();`;
+  const launch = () => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload),
+    ...auth.execution.args.map(arg => arg.replace('/var/lib/cellbox/shared', toolRoot)), ...auth.args], { detached: true, timeout: 7000 });
+  const child = launch();
+  const closed = once(child, 'close');
+  const [line] = await once(child.stdout, 'data');
+  assert.deepEqual(JSON.parse(line.toString()), ['auth', 'status']);
+  assert.equal(await shared.tryAcquire('oauth:meegle'), null);
+  const read = post({ args });
+  child.stdin.end();
+  assert.equal((await closed)[0], 0);
+  assert.equal(await text(child.stderr), '');
+  assert.equal(await (await read).text(), output);
+  const failed = await post({ args });
+  assert.equal(failed.status, 502);
+  assert.doesNotMatch(await failed.text(), /sensitive/);
+  await service.roles.assign(projectId, null);
+  assert.equal((await post({ args })).status, 403);
+  await service.roles.assign(projectId, role.id);
+  pins.meegle = 'b'.repeat(64);
+  assert.equal((await post({ args })).status, 403);
+  assert.notEqual((await service.authorize('caller', tool, args)).execution.executable, 'node');
+  pins.meegle = pkg.version;
+  definitions.get(tool)!.permissionScriptId = randomUUID();
+  assert.equal((await post({ args })).status, 403);
+  assert.equal(calls, 2);
+  delete definitions.get(tool)!.permissionScriptId;
+  const interrupted = launch();
+  const exited = once(interrupted, 'close');
+  await once(interrupted.stdout, 'data');
+  server.closeAllConnections();
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  assert.equal(await shared.tryAcquire('oauth:meegle'), null, 'retain lease through the client watchdog interval');
 });

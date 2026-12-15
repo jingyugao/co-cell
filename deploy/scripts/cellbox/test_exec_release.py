@@ -40,7 +40,8 @@ exec /release/bin/node /fixture.mjs
                 self.assertFalse(names.intersection({'agent.yaml', 'apply-agent.mjs', 'harness-entry.mjs'}))
                 self.assertFalse(any(name.startswith(('codex/', 'claude/', 'assets/draft/')) for name in names))
                 required = {'bin/co-cell', 'commands/co-cell', 'protected/cocell-proxy',
-                            'product/cocell/api-resource-client.mjs', 'product/cocell/protected-tool.mjs', 'product/cocell/tool-client.mjs'}
+                            'product/cocell/api-resource-client.mjs', 'product/cocell/glab-http.mjs',
+                            'product/cocell/lark-http.mjs', 'product/cocell/protected-tool.mjs', 'product/cocell/tool-client.mjs'}
                 self.assertFalse(required - names, required - names)
                 archive.extractall(release, filter='data')
             # Simulate only the Cellbox RPC boundary. The command, proxy, policy checks and subprocess are real.
@@ -95,7 +96,7 @@ const calls = [];
 const server = createServer(async (request, response) => {
   let data = '';
   for await (const bytes of request) data += bytes;
-  if (request.url === '/proxy/glab-http/user') {
+  if (request.url === '/proxy/glab-http/projects/team%2Frepo/issues/42') {
     assert.equal(request.method, 'GET');
     assert.equal(request.headers.authorization, undefined);
     return response.end('via HTTP');
@@ -131,7 +132,7 @@ try {
     child.on('close', code => resolve({ code, output }));
   });
   assert.deepEqual(await run('-lc', 'allowed', 'one argument'), { code: 0, output: 'one argument' });
-  assert.deepEqual(await run('-lc', 'glab-http', 'api', 'user'), { code: 0, output: 'via HTTP' });
+  assert.deepEqual(await run('-lc', 'glab-http', 'issue', 'view', '42', '-R', 'team/repo'), { code: 0, output: 'via HTTP' });
   const denied = await run('-c', 'denied', 'one argument');
   assert.notEqual(denied.code, 0);
   assert.match(denied.output, /HTTP 403/);

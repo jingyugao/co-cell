@@ -66,7 +66,7 @@ if (builtin === 'serve') {
   if (relay) {
     try {
       const { runHttpTool } = await import('./api-resource-client.mjs');
-      await runHttpTool(tool, name === 'help' ? ['--help'] : input, input[0] === 'mr' ? nativeExecutable('git') : undefined);
+      await runHttpTool(tool, name === 'help' ? ['--help'] : input, ['mr', 'issue'].includes(input[0]) ? nativeExecutable('git') : undefined);
     } catch (error) {
       console.error(error.message);
       process.exitCode = 1;

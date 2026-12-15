@@ -109,7 +109,8 @@ const productFiles = [
   'Harness.Dockerfile', 'agent.yaml', 'runtime-packages.json', 'harness-entry.mjs', 'launcher.mjs',
   'apply-agent.mjs', 'release-skills.mjs', 'release-shell.mjs', 'agent-cli.mjs', 'project-cli.mjs', 'coordinator-codex.mjs',
   'codex/sol.config.toml', 'codex/terra.config.toml',
-  'tool-client.mjs', 'tools/cocell-proxy', 'api-resource-client.mjs', 'protected-tool.mjs', 'oss-archive-restore.mjs',
+  'tool-client.mjs', 'tools/cocell-proxy', 'api-resource-client.mjs', 'glab-http.mjs', 'lark-http.mjs',
+  'protected-tool.mjs', 'oss-archive-restore.mjs',
   'install-retain-hooks.mjs', 'hooks/codex-exec-link.mjs', 'skills/co-cell/SKILL.md',
   'acp/host.mjs', 'acp/server.mjs', 'acp/native-history.mjs', 'acp/native-writer.mjs', 'acp/model-settings.mjs', 'acp/questions.mjs', 'acp/background-tasks.mjs',
 ];

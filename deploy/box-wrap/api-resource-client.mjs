@@ -1,20 +1,31 @@
-import { spawnSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { parseArgs } from 'node:util';
 import { pipeline } from 'node:stream/promises';
+import { glabReadPath, glabReadUsage } from './glab-http.mjs';
+import { larkReadPath, larkReadUsage, meegleReadPath, meegleReadUsage } from './lark-http.mjs';
 
 export const resourceUsage = `Usage: co-cell api list
        co-cell api get <resource> [/<path>?<query>]
        co-cell api request <resource> METHOD /path [--input FILE|- | --data JSON] [--params JSON]`;
 const apiUsage = 'api METHOD /path [--input FILE|- | --data JSON] [--params JSON]';
-const glabUsage = name => `api PATH [-X METHOD] [--input FILE|-] [-f KEY=VALUE] [-F KEY=VALUE]
-       co-cell ${name} mr view ID [-R GROUP/PROJECT]`;
-const isGlab = name => name === 'glab' || name === 'glab-http';
+const glabUsage = 'api PATH [-X METHOD] [--input FILE|-] [-f KEY=VALUE] [-F KEY=VALUE]';
+
+function readAdapter(name) {
+  switch (name.replace(/-http$/, '')) {
+    case 'glab': return { path: glabReadPath, usage: glabReadUsage, glabApi: true };
+    case 'lark-cli': return { path: larkReadPath, usage: larkReadUsage };
+    case 'meegle': return { path: meegleReadPath, usage: meegleReadUsage };
+  }
+}
+
 export function httpToolUsage(name) {
-  return 'Usage: co-cell ' + name + ' ' + (isGlab(name) ? glabUsage(name) : apiUsage) +
+  const adapter = readAdapter(name);
+  let usage = adapter?.glabApi ? glabUsage : apiUsage;
+  if (adapter) usage += '\n       co-cell ' + name + ' ' + adapter.usage;
+  return 'Usage: co-cell ' + name + ' ' + usage +
     '\nHTTP relay returns the raw API response. Native CLI options and authentication commands are unavailable.';
 }
 
@@ -58,31 +69,18 @@ function runApi(name, args) {
   return request(name, method, values.params === undefined ? path : withQuery(path, json(values.params)), values);
 }
 
-function originProject(git) {
-  const result = git && spawnSync(git, ['remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 3000, maxBuffer: 8192 });
-  const remote = result?.status === 0 ? result.stdout.trim() : '';
-  const match = /^(?:[a-z]+:\/\/[^/]+\/|[^/:]+:)(.+)$/.exec(remote);
-  return match?.[1].replace(/\.git$/, '');
-}
-
 export async function runHttpTool(name, args, git) {
   const usage = httpToolUsage(name);
   if (!args.length || ['-h', '--help', 'help'].includes(args[0])) return console.log(usage);
-  if (!isGlab(name)) {
-    if (args[0] !== 'api') throw new Error(usage);
-    return runApi(name, args.slice(1));
+  const adapter = readAdapter(name);
+  if (args[0] !== 'api') {
+    if (!adapter) throw new Error(usage);
+    return request(name, 'GET', adapter.path(args, git));
   }
-  if (args[0] === 'mr' && args[1] === 'view') {
-    const { positionals, values } = parse(args.slice(2), { repo: { ...string, short: 'R' } });
-    const project = values.repo ?? originProject(git);
-    if (positionals.length !== 1 || !/^[1-9]\d*$/.test(positionals[0]) ||
-        !project || !/^[\w.-]+(?:\/[\w.-]+)+$/.test(project)) throw new Error(usage);
-    return request(name, 'GET', '/projects/' + encodeURIComponent(project) + '/merge_requests/' + positionals[0]);
-  }
-  if (args[0] !== 'api') throw new Error(usage);
+  if (!adapter?.glabApi) return runApi(name, args.slice(1));
   const { positionals, values } = parse(args.slice(1), { method: { ...string, short: 'X' }, input: string,
     'raw-field': { ...string, short: 'f', multiple: true }, field: { ...string, short: 'F', multiple: true } });
-  if (positionals.length !== 1) throw new Error(usage);
+  if (positionals.length !== 1 || /^\/?[a-z][a-z0-9+.-]*:/i.test(positionals[0])) throw new Error(usage);
   let path = positionals[0].replace(/^\/?/, '/');
   const fields = Object.create(null);
   for (const type of ['raw-field', 'field']) {

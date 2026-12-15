@@ -20,6 +20,8 @@ import { AgentModels } from '../models/agent-models.js';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
 import { AgentRuntime } from './agent-runtime.js';
 import { SkillCatalog } from '../skills/catalog.js';
+import { CellboxClient } from '../../packages/sandbox/src/providers/cellbox/index.js';
+import { workspaceContext, environmentInstructions } from '../execution/workspace-context.js';
 import { createApp } from '../app.js';
 import type { AppConfig } from '../../protocol/types.js';
 
@@ -103,6 +105,14 @@ test('Agent profiles migrate effective rules once, publish isolated revisions an
     const selected = await catalog.setCoCellSkill(clone.id, false, current.revision);
     assert.notEqual(selected.revision, current.revision);
     assert.equal(selected.coCellSkillEnabled, false);
+    const builtin = join(root, 'harness/versions', sha, 'product/cocell/skills/builtin');
+    await mkdir(builtin, { recursive: true });
+    await writeFile(join(builtin, 'SKILL.md'), '---\ndescription: bundled helper\n---\nprivate body');
+    const context = await catalog.centralInstructions(initial.id, sha);
+    assert.ok(context.includes('/var/lib/cellbox/shared/agents/versions/' + initial.revision + '/assets/skills/review/SKILL.md'));
+    assert.ok(context.includes('bundled helper') && !context.includes('private body') && !context.includes(root));
+    const isolated = await catalog.centralInstructions(clone.id, sha);
+    assert.ok(isolated.includes(selected.revision) && !isolated.includes('bundled') && !isolated.includes(initial.revision));
     assert.equal(await catalog.coCellSkillEnabled(current.revision), true);
     await assert.rejects(catalog.setCoCellSkill(clone.id, true, current.revision), /Agent 已修改/);
     const copied = await catalog.create('copy', '', clone.id);
@@ -557,4 +567,73 @@ test('Agent migration and credential edits affect new Boxes while installed Boxe
     await profiles.migrateModels(models);
     assert.equal((await profiles.get('default')).revision, updated.revision);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('remote rules follow cwd and refresh without changing trusted instructions or loading skill bodies', async () => {
+  const files = new Map([
+    ['AGENTS.md', 'root'], ['app/AGENTS.override.md', 'near'], ['app/AGENTS.md', 'ignored'],
+    ['app/CLAUDE.md', 'x'.repeat(9000)], ['app/nested/AGENTS.md', 'unrelated'], ['other/AGENTS.md', 'unrelated'],
+    ['.agents/skills/build/SKILL.md', 'shadowed'], ['app/.claude/skills/build/SKILL.md', 'shadowed'],
+    ['app/.agents/skills/build/SKILL.md', '---\ndescription: build here\n---\nprivate skill body'],
+    ['.claude/skills/check/SKILL.md', '---\ndescription: run checks\n---\nmore private content'],
+  ]);
+  const client = new CellboxClient({ baseUrl: 'http://localhost', fetch: async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(init?.method, 'GET');
+    if (url.pathname === '/v1/boxes/box-a') return Response.json({ id: 'box-a', phase: 'running', workspace: '/work', ownerKey: 'project:a' });
+    assert.equal(url.pathname, '/v1/boxes/box-a/files');
+    const path = url.searchParams.get('path')!;
+    if (url.searchParams.has('list')) {
+      const prefix = path === '.' ? '' : path + '/';
+      const children = new Map();
+      for (const key of files.keys()) if (key.startsWith(prefix)) {
+        const [name, child] = key.slice(prefix.length).split('/');
+        children.set(name, { name, directory: !!child });
+      }
+      return Response.json([...children.values()]);
+    }
+    assert.match(new Headers(init?.headers).get('range')!, /^bytes=0-(4096|8192)$/);
+    const text = files.get(path)!;
+    assert.doesNotMatch(text, /ignored|unrelated|shadowed/);
+    return new Response(text);
+  } });
+  const read = () => workspaceContext(client, 'box-a', '/work/app', key => key === 'project:a', AbortSignal.timeout(2000));
+  const result = await read();
+  assert.doesNotMatch(result, /private/);
+  const { rules, skills, incomplete } = JSON.parse(result);
+  assert.match(incomplete, /omitted/);
+  assert.deepEqual(rules, [{ path: '/work/AGENTS.md', text: 'root' },
+    { path: '/work/app/CLAUDE.md', text: 'x'.repeat(8192), truncated: true },
+    { path: '/work/app/AGENTS.override.md', text: 'near' }]);
+  assert.deepEqual(skills, [
+    { name: 'build', path: '/work/app/.agents/skills/build/SKILL.md', description: 'build here' },
+    { name: 'check', path: '/work/.claude/skills/check/SKILL.md', description: 'run checks' },
+  ]);
+  files.set('app/AGENTS.override.md', 'updated rule');
+  assert.match(await read(), /updated rule/);
+  assert.doesNotMatch(environmentInstructions('/work/app'), /updated rule/);
+  files.clear();
+  for (let i = 0; i < 17; ++i) files.set('app/.agents/skills/task-' + i + '/SKILL.md', 'not injected');
+  const limited = JSON.parse(await read());
+  assert.equal(limited.skills.length, 16);
+  assert.match(limited.incomplete, /omitted/);
+  files.clear();
+  assert.deepEqual(JSON.parse(await read()), { rules: [], skills: [] });
+});
+
+test('remote discovery rejects stale owners, out-of-scope directories and unavailable Boxes', async () => {
+  let status = 200, reads = 0;
+  const client = new CellboxClient({ baseUrl: 'http://localhost', fetch: async input => {
+    if (!String(input).includes('/files')) return Response.json({ id: 'box-a', phase: 'running', workspace: '/work', ownerKey: 'project:a' });
+    reads++;
+    if (String(input).includes('skills')) return Response.json({ error: { code: 'INVALID_REQUEST' } }, { status: 400 });
+    return Response.json([{ name: '.claude', directory: true }], { status });
+  } });
+  const read = (cwd: string, owner: string) => workspaceContext(client, 'box-a', cwd, key => key === owner, AbortSignal.timeout(2000));
+  await assert.rejects(read('/work', 'project:b'), /不可用/);
+  await assert.rejects(read('/work-other', 'project:a'), /不在绑定/);
+  assert.equal(reads, 0);
+  assert.deepEqual(JSON.parse(await read('/work', 'project:a')), { rules: [], skills: [] });
+  status = 503;
+  await assert.rejects(read('/work', 'project:a'), /503/);
 });

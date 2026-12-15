@@ -10,6 +10,11 @@ export class CellboxSandboxInventory implements SandboxInventoryReader {
             ...inventory.checkpoints.map(row => ({ ...row, inventorySource: 'node' as const }))];
         const byId = new Map(projects.map(project => [project.id, project]));
         const byBox = new Map(projects.filter(project => project.sandbox).map(project => [project.sandbox!.id, project]));
+        // A preserved failed source remains owned even after its replacement becomes current.
+        for (const project of projects) for (const ref of project.remoteArchives ?? []) {
+            if (ref.storageType === 'cellbox-volume' && ref.sourceSandboxId && !byBox.has(ref.sourceSandboxId))
+                byBox.set(ref.sourceSandboxId, project);
+        }
         const associations = new Map<string, NonNullable<SandboxRecord['sessions']>>();
         for (const session of sessions) {
             const id = session.projectId ? byId.get(session.projectId)?.sandbox?.id : session.sandbox?.id;

@@ -16,3 +16,17 @@ test('inventory keeps each Kubernetes and local checkpoint resource and displays
   assert.equal(sandboxInventoryLabel(data.sandboxes[4]), '恢复中');
   assert.equal(sandboxInventoryLabel(data.sandboxes[8]), '删除中');
 });
+
+test('a retained volume backup source is not a dangling Box after project cutover', async () => {
+  const createdAt = '2026-10-01T00:00:00Z';
+  const provider = { listInventory: async () => ({ checkpoints: [], boxes: ['old', 'unowned'].map(id =>
+    ({ id, profileId: 'k8s', phase: 'failed', image: 'image', createdAt })) }) } as unknown as CellboxSandboxProvider;
+  const data = await new CellboxSandboxInventory(provider).read([], [{
+    id: 'one', name: 'One', type: 1, status: 'active', requirementUrl: null, executionMode: 'sandbox',
+    createdAt, updatedAt: createdAt, workingDirectory: '/home/agent/workspace', sessionCount: 0, activeSessionId: null,
+    sandbox: { id: 'new', template: 'k8s', status: 'ready', workingDirectory: '/home/agent/workspace' },
+    remoteArchives: [{ storageType: 'cellbox-volume', id: 'volume:a:b', volumeId: 'a', snapshotId: 'b',
+      ownerKey: 'project:one', profileId: 'k8s', sourceSandboxId: 'old', createdAt, mounts: [], threadIds: [] }],
+  }]);
+  assert.deepEqual(data.sandboxes.map(row => [row.project?.id, row.dangling]), [['one', false], [undefined, true]]);
+});

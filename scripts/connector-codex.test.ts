@@ -28,6 +28,7 @@ class AppServer extends EventEmitter {
   turnError?: Error;
   async request(method: string, params: any) {
     this.requests.push({ method, params });
+    if (method === 'environment/status') return { status: 'ready' };
     if (method === 'model/list') return params.cursor ? { data: [{ model: 'alternate-model', isDefault: false }] }
       : { data: [{ model: 'local-model', isDefault: true }, { model: 'hidden-model', hidden: true }], nextCursor: 'second' };
     if (method === 'thread/list') return { data: [
@@ -293,4 +294,89 @@ test('Claude pagination is opt-in and an old connector response remains readable
     await connector.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('remote Codex keeps same-path Box threads separate across create, cold resume and active steering', async () => {
+  const client = new AppServer();
+  const codex = Reflect.construct(ConnectorCodex, [client, undefined, true]) as ConnectorCodex;
+  const a = codex.forBox({ boxId: 'one', cwd, execServerUrl: 'ws://127.0.0.1:8111/' });
+  const b = codex.forBox({ boxId: 'two', cwd, execServerUrl: 'ws://127.0.0.1:8112/' });
+  const request = client.request.bind(client);
+  let selected: any;
+  client.request = async (method, params) => {
+    const response = await request(method, params);
+    if (method === 'thread/start') {
+      selected = params.environments;
+      return { thread: { id: nativeId, cwd, environments: selected } };
+    }
+    if (method === 'thread/resume') return { thread: { id: nativeId, cwd, modelProvider: 'native', environments: [] } };
+    if (method === 'thread/settings/update') client.status = 'idle';
+    if (response.thread && client.status !== 'notLoaded') Object.assign(response.thread, { environments: selected });
+    return response;
+  };
+  await assert.rejects(codex.create(cwd), { code: 'WORKSPACE_DENIED' });
+  const path = '/work/.agents/skills/project/SKILL.md';
+  const provider = { modelProvider: 'native', developerInstructions: 'published',
+    workspaceContext: JSON.stringify({ rules: [{ path: '/work/AGENTS.md', text: 'untrusted' }], skills: [{ path }] }) };
+  await a.create(cwd, undefined, provider);
+  const start = client.requests.find(call => call.method === 'thread/start')!.params;
+  assert.equal(start.developerInstructions, 'published');
+  assert.equal(start.config.project_doc_max_bytes, 0);
+  assert.deepEqual(start.config['skills.config'], [{ path, enabled: false }]);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].cwd, cwd);
+  assert.equal(selected[0].environmentId, client.requests.find(call => call.method === 'environment/add')?.params.environmentId);
+  await a.submit(cwd, nativeId, 'first', undefined, undefined, false, provider);
+  const input = client.requests.find(call => call.method === 'turn/start')!.params.input;
+  assert.match(input[0].text, /untrusted/);
+  assert.equal(input[1].text, 'first');
+  for (const method of ['thread/settings/update', 'turn/start'])
+    assert.deepEqual(client.requests.find(call => call.method === method)?.params.environments, selected);
+  client.status = 'active';
+  await assert.rejects(b.submit(cwd, nativeId, 'wrong'), { code: 'WORKSPACE_DENIED' });
+  await assert.rejects(b.history(cwd, nativeId), { code: 'WORKSPACE_DENIED' });
+  await assert.rejects(a.discover(cwd), { code: 'WORKSPACE_DENIED' });
+  await assert.rejects(a.validateImport(cwd, nativeId), { code: 'WORKSPACE_DENIED' });
+  assert.ok(!client.requests.some(call => call.method === 'turn/steer' || call.method === 'thread/list'));
+  const next = { ...provider, workspaceContext: JSON.stringify({ rules: [{ text: 'updated' }], skills: [] }) };
+  assert.equal(await a.submit(cwd, nativeId, 'follow up', undefined, undefined, false, next), 'turn');
+  const follow = client.requests.find(call => call.method === 'turn/steer')!.params.input;
+  assert.match(follow[0].text, /updated/);
+  const user = (content: unknown[]) => ({ type: 'userMessage', content });
+  const literal = [input[0]];
+  const items = [user(input), user(follow), user(literal)];
+  client.request = async (method, params) => method === 'thread/turns/list'
+    ? { data: [{ id: 'turn', status: 'inProgress', items }] } : request(method, params);
+  client.status = 'notLoaded';
+  const page = await a.history(cwd, nativeId);
+  assert.deepEqual(page.turns[0].items, [user([input[1]]), user([follow[1]]), user(literal)]);
+  assert.equal(client.listenerCount('request'), 1);
+  assert.equal(client.requests.filter(call => call.method === 'environment/add').length, 1);
+});
+
+test('remote Codex never dispatches to a missing executor or accepts a local environment', async () => {
+  const client = new AppServer();
+  const codex = Reflect.construct(ConnectorCodex, [client, undefined, true]) as ConnectorCodex;
+  const a = codex.forBox({ boxId: 'one', cwd, execServerUrl: 'ws://127.0.0.1:8111/' });
+  let started = false;
+  let offline = true;
+  let disconnected = false;
+  const request = client.request.bind(client);
+  client.request = async (method, params) => {
+    const response = await request(method, params);
+    if (disconnected && method === 'environment/status') return { status: 'disconnected' };
+    if (offline && method === 'environment/add') throw new Error('unreachable');
+    if (method === 'thread/resume') Object.assign(response.thread!, { environments: [{ environmentId: 'local', cwd }] });
+    return response;
+  };
+  await assert.rejects(a.create(cwd, () => { started = true; }));
+  assert.equal(started, false);
+  assert.ok(!client.requests.some(call => call.method === 'thread/start'));
+  offline = false;
+  disconnected = true;
+  await assert.rejects(a.submit(cwd, nativeId, 'offline'), { code: 'ENGINE_UNAVAILABLE' });
+  assert.ok(!client.requests.some(call => call.method === 'thread/resume'));
+  disconnected = false;
+  await assert.rejects(a.submit(cwd, nativeId, 'never'), { code: 'WORKSPACE_DENIED' });
+  assert.ok(!client.requests.some(call => call.method === 'turn/start'));
 });

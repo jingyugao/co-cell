@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
 import type { AgentHarnesses, AgentHarnessInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
@@ -126,6 +126,40 @@ export class AgentProfiles {
     if (!/^[a-f0-9]{64}$/.test(profile.release.harnessRevision)) throw new Error('Invalid Harness revision');
     return join(this.shared, 'harness/versions', profile.release.harnessRevision, 'assets');
   }
+  /** Build only a text index. Skill bodies and scripts remain on the read-only guest mount. */
+  async centralInstructions(id: string, engineRevision: string) {
+    const profile = await this.draft(id);
+    const assets = this.profileAssets(profile);
+    const revision = profile.release?.harnessRevision ?? engineRevision;
+    if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error('Invalid Harness revision');
+    const guest = (path: string) => join('/var/lib/cellbox/shared', relative(this.shared, path));
+    const instructions = await readFile(join(assets, 'AGENTS.md'), 'utf8');
+    const skills = new Map<string, string>();
+    const sources = [join(assets, 'skills')];
+    if (profile.coCellSkillEnabled) sources.unshift(join(this.shared, 'harness/versions', revision, 'product/cocell/skills'));
+    for (const source of sources) {
+      const entries = await readdir(source, { withFileTypes: true }).catch(error => {
+        if (missing(error)) return [];
+        throw error;
+      });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !skillName.test(entry.name)) continue;
+        const path = join(source, entry.name, 'SKILL.md');
+        const description = skillDescription(await readFile(path)).slice(0, 1024);
+        skills.set(entry.name, JSON.stringify({ name: entry.name, description, path: guest(path) }));
+      }
+    }
+    const index = [...skills.keys()].sort().map(name => skills.get(name)).join('\n');
+    const docs = join(assets, 'docs');
+    return [
+      `Project instructions from ${guest(assets)}/AGENTS.md`,
+      instructions,
+      await exists(docs) && `Read-only project documentation is in ${guest(docs)}.`,
+      index && 'When a skill applies, read its SKILL.md using the remote shell. Resolve relative paths from its directory. Run commands only in the bound remote workspace.',
+      index,
+    ].filter(Boolean).join('\n\n');
+  }
+
   private async sealedRecord(id: string) {
     if (!this.records || id === 'default') return;
     if (!validId.test(id)) throw new HttpError(404, 'Agent 不存在');

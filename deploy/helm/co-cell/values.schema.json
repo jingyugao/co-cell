@@ -117,6 +117,17 @@
       }
     },
     "cellboxConnector": { "type": "object" },
+    "centralRuntime": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allProjects": { "type": "boolean" },
+        "projectIds": { "type": "array", "items": { "type": "string", "format": "uuid" }, "uniqueItems": true },
+        "engineRelease": { "type": "string", "pattern": "^([a-f0-9]{64})?$" },
+        "execRelease": { "type": "string", "pattern": "^([a-f0-9]{64})?$" }
+      }
+    },
     "ingress": {
       "type": "object",
       "additionalProperties": false,

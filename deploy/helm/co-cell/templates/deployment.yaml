@@ -1,5 +1,14 @@
 {{- $managed := ne .Values.cellbox.enabled false -}}
 {{- $provider := "none" -}}
+{{- $central := .Values.centralRuntime | default dict -}}
+{{- if $central.enabled -}}
+{{- if .Values.cellboxConnector.enabled }}{{ fail "Disable the in-Box Connector before enabling centralRuntime" }}{{ end -}}
+{{- if not (and $managed .Values.sharedDirectory.enabled .Values.sharedDirectory.publisherHostPath) }}{{ fail "centralRuntime requires managed Cellbox and a mounted Harness publisher" }}{{ end -}}
+{{- if and .Values.multiApi.enabled (gt (int .Values.multiApi.replicas) 1) }}{{ fail "centralRuntime requires a single API replica" }}{{ end -}}
+{{- if eq ($central.allProjects | default false) (not (empty $central.projectIds)) }}{{ fail "Set exactly one of centralRuntime.allProjects or centralRuntime.projectIds" }}{{ end -}}
+{{- $_ := required "Set centralRuntime.engineRelease" $central.engineRelease -}}
+{{- $_ := required "Set centralRuntime.execRelease" $central.execRelease -}}
+{{- end -}}
 {{- $shared := .Values.sharedDirectory | default (dict "enabled" false "hostPath" "" "nodeName" "") -}}
 {{- if and (not .Values.image.tag) (not .Values.image.digest) -}}
 {{- fail "Set image.tag or image.digest" -}}
@@ -114,6 +123,20 @@ spec:
             - name: COCELL_HOST_GATEWAY_URL
               value: {{ printf "http://%s:3001" (include "co-cell.hostGatewayName" .) | quote }}
             {{- if $managed }}
+            {{- if $central.enabled }}
+            - name: COCELL_CENTRAL_RUNTIME
+              value: "1"
+            - name: COCELL_CENTRAL_RUNTIME_DIR
+              value: /app/data/central-runtime
+            {{- with $central.projectIds }}
+            - name: COCELL_CENTRAL_RUNTIME_PROJECT_IDS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: COCELL_EXEC_RELEASE
+              value: {{ $central.execRelease | quote }}
+            - name: COCELL_ENGINE_RELEASE
+              value: {{ $central.engineRelease | quote }}
+            {{- end }}
             - name: COCELL_CELLBOX_CONNECTOR
               value: {{ ternary "1" "0" .Values.cellboxConnector.enabled | quote }}
             {{- with .Values.cellboxConnector.projectIds }}

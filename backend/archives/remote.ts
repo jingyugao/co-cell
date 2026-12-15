@@ -1,5 +1,5 @@
 import type { SandboxState } from '../../protocol/sandbox-types.js';
-import type { RemoteArchiveMetadata, RemoteArchiveRef } from '../../protocol/remote-archive-types.js';
+import type { CellboxVolumeBackupRef, RemoteArchiveMetadata, RemoteArchiveRef } from '../../protocol/remote-archive-types.js';
 import type { WorkspaceTarget } from '../sandboxes/types.js';
 import type { SandboxMount } from '../../protocol/sandbox-types.js';
 import type { VolumeBackupPolicy } from '../../protocol/remote-archive-types.js';
@@ -21,6 +21,8 @@ export interface RemoteArchives {
     }): Promise<RemoteArchiveMetadata>;
   /** Verify that the specific owned archive still exists and matches its saved metadata. */
   inspect(reference: RemoteArchiveRef): Promise<RemoteArchiveMetadata>;
+  /** Confirm a failed create intent against live provider state and return its generation. */
+  verifyFailedCreation?(target: WorkspaceTarget, backup: CellboxVolumeBackupRef, candidate?: SandboxState): Promise<number>;
   /** Restore into a staged box. Notify about its ID before subsequent setup can fail. */
   restore(target: WorkspaceTarget, reference: RemoteArchiveRef, requestId: string,
     onCandidate: (sandbox: SandboxState) => Promise<void>, options?: {

@@ -1,3 +1,4 @@
+import { selectExecution, usesCentralRuntime, verifyExecution } from './central-runtime.js';
 import { guestNode } from '../shared-files/agent-runtime.js';
 import { requireHarnessRelease, selectHarness } from '../shared-files/harness.js';
 import { traced } from '@co-cell/sandbox';
@@ -48,6 +49,7 @@ export class CellboxRuntimeIntegration {
         this.remoteArchives = {
             policy: volumes.policy,
             list: volumes.list,
+            verifyFailedCreation: volumes.verifyFailedCreation,
             capture: volumes.capture,
             removeVolume: volumes.removeVolume,
             inspect: async (ref) => {
@@ -100,7 +102,9 @@ export class CellboxRuntimeIntegration {
                 });
             },
             activate: async (candidate) => {
-                await this.lifecycle.run({ action: 'activate', resourceKey: `sandbox:${candidate.id}`, sandboxId: candidate.id }, async () => {
+                const resourceKey = candidate.ownerKey && usesCentralRuntime(options, candidate.id, candidate.ownerKey)
+                    ? candidate.ownerKey : `sandbox:${candidate.id}`;
+                await this.lifecycle.run({ action: 'activate', resourceKey, sandboxId: candidate.id }, async () => {
                     const handle = await options.provider.connectForSetup(candidate.id);
                     await this.prepare(handle, { id: candidate.id, settings: { workingDirectory: candidate.workingDirectory }, sandbox: candidate, updatedAt: new Date().toISOString() }, AbortSignal.timeout(120000));
                     const box = await options.provider.client.getBox(candidate.id);
@@ -162,6 +166,7 @@ export class CellboxRuntimeIntegration {
             sandboxId: target.sandbox.id }, async () => {});
     }
     async appServer(boxId: string): Promise<AppServerEndpoint> {
+        if (this.options.isCentralBox?.(boxId)) throw new HttpError(409, '集中模式不在 Sandbox 内运行 App Server');
         const endpoint = await this.options.connector?.appServer(boxId);
         if (endpoint) return endpoint;
         const access = await this.options.provider.getServiceAccess(boxId, 4500);
@@ -170,7 +175,7 @@ export class CellboxRuntimeIntegration {
         return { url: url.href, headers: access.headers };
     }
     async readClaudeDefaults(boxId: string, signal: AbortSignal): Promise<ClaudeModelSettings> {
-        if (await this.options.connector?.binding(boxId)) throw new HttpError(409, '当前 Box Connector 的 ACP 宿主未提供模型设置接口');
+        if (this.options.isCentralBox?.(boxId) || await this.options.connector?.binding(boxId)) throw new HttpError(409, '当前 Box Connector 的 ACP 宿主未提供模型设置接口');
         const handle = await this.options.provider.connect(boxId, { signal });
         // Older ACP releases set this same explicit CLAUDE_CONFIG_DIR and lack the defaults endpoint.
         const path = `${CELLBOX_PRODUCT_PATHS.root}/claude`;
@@ -191,6 +196,8 @@ export class CellboxRuntimeIntegration {
         }
     }
     async verify(boxId: string) { return this.timed('product.verify', boxId, async () => {
+      if (this.options.centralRuntime && usesCentralRuntime(this.options, boxId, (await this.options.provider.client.getBox(boxId)).ownerKey))
+        return verifyExecution(this.options.provider, boxId);
       const endpoint = await this.appServer(boxId); let client: CodexAppServerClient | undefined; try {
         client = await CodexAppServerClient.spawn({ ...endpoint, requestTimeoutMs: 10000 });
     }
@@ -202,6 +209,11 @@ export class CellboxRuntimeIntegration {
         const box = await provider.client.getBox(boxId);
         if (!sharedDataRoot || !box.capabilities.workloadReleases) throw new HttpError(422, '此 Box 未配置挂载的 Harness');
         if (box.phase !== 'running') throw new HttpError(409, 'Sandbox 未运行');
+        if (usesCentralRuntime(this.options, boxId, box.ownerKey)) {
+            const revision = await selectExecution(provider, sharedDataRoot, box, requested);
+            await verifyExecution(provider, boxId);
+            return revision;
+        }
         const selection = await agentRuntime?.upgradeSelection(boxId, requested);
         requested = selection?.revision ?? requested ?? box.harnessRevision;
         if (box.harnessRevision && requested !== box.harnessRevision) throw new HttpError(409, '镜像模板已固定其他 Harness');

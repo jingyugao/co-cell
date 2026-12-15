@@ -1,3 +1,4 @@
+import { usesCentralRuntime, type CentralPolicy } from '../sandboxes/central-runtime.js';
 import { guestNode, type AgentRuntime } from '../shared-files/agent-runtime.js';
 import { proxyFetch } from 'httpxy';
 import { traced } from '@co-cell/sandbox';
@@ -115,7 +116,8 @@ export interface SandboxRuntime {
 
 export type NativeTurnObservation = { type: 'snapshot'; turn: Turn } | { type: 'event'; event: AgentEvent };
 export type { AppServerEndpoint } from './app-server-reader.js';
-export interface ContainerRuntimeOptions {
+export interface ContainerRuntimeOptions extends CentralPolicy {
+  verifyCentral?: (id: string) => Promise<void>;
   mountedHarness?: boolean;
   agentRuntime?: Pick<AgentRuntime, 'refreshCodexSkills'>;
   paths: { root: string; node: string };
@@ -183,7 +185,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   async upgradeHarness(id: string, requested?: string) {
     if (!this.options.upgradeHarness) throw new HttpError(422, 'Sandbox 不支持升级 Harness');
     const revision = await this.options.upgradeHarness(id, requested);
-    await this.reader.waitUntilReady(id);
+    if (!this.options.isCentralBox?.(id)) await this.reader.waitUntilReady(id);
     return revision;
   }
   get remoteArchives() { return this.options.remoteArchives; }
@@ -266,7 +268,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
 
   private async configureHindsight(entry: Entry, project: FollowupProject | undefined, signal: AbortSignal, fresh = false) {
-    if (!this.options.hindsightHookConfig) return;
+    if (!this.options.hindsightHookConfig || this.options.isCentralBox?.(entry.sandbox.sandboxId)) return;
     const config = JSON.stringify(this.options.hindsightHookConfig(project));
     const key = JSON.stringify([entry.info?.metadata?.generation, config]);
     if (!fresh && entry.preparation.hindsightConfig === key) return;
@@ -282,7 +284,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
 
   async prepareClaudeHooks(session: Session) {
     const { mountedHarness, hindsightHookConfig } = this.options;
-    if (!session.projectId || !session.sandbox || (!mountedHarness && !hindsightHookConfig)) return;
+    if (!session.projectId || this.options.centralRuntime?.(session.projectId) || !session.sandbox || (!mountedHarness && !hindsightHookConfig)) return;
     const signal = AbortSignal.timeout(mountedHarness ? 60_000 : 5_000);
     try {
       const entry = await this.acquire(session, false, undefined, signal);
@@ -435,7 +437,7 @@ export class ContainerCodexRuntime implements SandboxRuntime {
   }
 
   private async refreshCodexSkills(session: Session, entry: Entry, signal: AbortSignal) {
-    if (!this.options.agentRuntime) return;
+    if (!this.options.agentRuntime || this.options.isCentralBox?.(entry.sandbox.sandboxId)) return;
     const boxId = entry.sandbox.sandboxId;
     const cwd = session.settings.workingDirectory;
     await this.options.agentRuntime.refreshCodexSkills(boxId, session.projectId ?? session.id, cwd, async () => {
@@ -928,9 +930,16 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     if (!this.options.provider.resume) throw new HttpError(503, 'Sandbox 不支持恢复运行');
     const sandboxId = boundSandbox.id;
     const connector = this.options.connector;
-    const binding = await connector?.binding(sandboxId);
+    const projectKey = `project:${target.projectId ?? target.id}`;
+    const central = usesCentralRuntime(this.options, sandboxId, projectKey);
+    const binding = central ? undefined : await connector?.binding(sandboxId);
     const resume = () => traced('sandbox.resume', { 'sandbox.id': sandboxId },
-      () => this.options.provider.resume!(sandboxId, { signal, waitPorts: binding ? [40000] : [40000, 4500], onProgress }));
+      () => this.options.provider.resume!(sandboxId, { signal, waitPorts: central || binding ? [40000] : [40000, 4500], onProgress }));
+    if (central) {
+      await this.sandboxes.lifecycle.run({ action: 'resume', resourceKey: projectKey, sandboxId, signal }, resume);
+      await this.verifyCentral(sandboxId);
+      return;
+    }
     if (!binding) { await resume(); return; }
     await this.sandboxes.lifecycle.run({ action: 'resume', resourceKey: `project:${binding.projectId}`, sandboxId, signal }, resume);
     await this.waitForConnectorEngines(sandboxId, signal, 30_000);
@@ -977,8 +986,13 @@ export class ContainerCodexRuntime implements SandboxRuntime {
     return this.verifySandboxOnce(sandbox, timeoutMs ?? 30_000);
   }
 
+  private async verifyCentral(id: string) {
+    if (!this.options.verifyCentral) throw new HttpError(503, '集中执行服务未配置');
+    await this.options.verifyCentral(id);
+  }
+
   async verifyHistory(sandbox: SandboxState, threadIds: string[]) {
-    if (!threadIds.length) return;
+    if (!threadIds.length || usesCentralRuntime(this.options, sandbox.id, sandbox.ownerKey)) return;
     if (!this.options.appServer) throw new HttpError(503, 'Sandbox App Server 未配置');
     const endpoint = await this.options.appServer(sandbox.id);
     const client = new CodexAppServerClient({ ...endpoint, requestTimeoutMs: 10_000 });
@@ -997,7 +1011,9 @@ export class ContainerCodexRuntime implements SandboxRuntime {
       throw new HttpError(409, '候选 Sandbox 的身份或所有者不匹配');
     if (info.state !== 'running') throw new HttpError(502, 'Sandbox 尚未就绪');
     if (!this.options.appServer) throw new HttpError(503, 'Sandbox App Server 未配置');
-    if (await this.options.connector?.binding(sandbox.id)) await this.waitForConnectorEngines(sandbox.id, signal, timeoutMs);
+    if (usesCentralRuntime(this.options, sandbox.id, info.metadata?.ownerKey ?? sandbox.ownerKey))
+      await abortable(this.verifyCentral(sandbox.id), signal);
+    else if (await this.options.connector?.binding(sandbox.id)) await this.waitForConnectorEngines(sandbox.id, signal, timeoutMs);
     else await this.reader.waitUntilReady(sandbox.id, signal, timeoutMs);
     sandbox.status = 'ready';
     sandbox.image = info.templateIdentity;

@@ -166,3 +166,86 @@ test('new sessions and restarted projects retain their selected image version', 
     assert.deepEqual(sibling.imageSelection, selection);
   } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test('central routing covers unbound and restoring Sandboxes while isolating Host and system projects', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-central-list-'));
+  const state = new MemoryWebStateStore();
+  const at = '2026-10-01T00:00:00.000Z';
+  const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'test',
+    modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
+  const base: Project = { id: 'new', name: 'Dev', executionMode: 'sandbox', workingDirectory: defaults.workingDirectory,
+    requirementUrl: null, status: 'active', archivedAt: null, createdAt: at, updatedAt: at };
+  await state.saveProject(base);
+  await state.saveProject({ ...base, id: 'restore', status: 'archived', archivedAt: at });
+  await state.saveProject({ ...base, id: 'special', name: ' SYSTEM ' });
+  await state.saveProject({ ...base, id: 'host', executionMode: 'local', workspaceId: 'workspace' });
+  const manager = new SessionManager(directory, defaults, state);
+  try {
+    await manager.init();
+    assert.deepEqual(['new', 'restore', 'special', 'host', 'missing'].map(id => manager.supportsCentralRuntime(id)),
+      [true, true, false, false, false]);
+  } finally { await manager.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('completed projects retain the selected engine across sweeps and switch only when reactivated', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-completed-'));
+  const state = new MemoryWebStateStore();
+  const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'test',
+    modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
+  const at = '2026-10-01T00:00:00.000Z';
+  let now = Date.parse(at), busy = true, failSwitch = true;
+  const calls: string[] = [];
+  for (const id of ['legacy', 'central', 'broken', 'paused', 'current']) {
+    await state.saveProject({ id, name: id, executionMode: 'sandbox', workingDirectory: '/workspace',
+      requirementUrl: null, status: id === 'current' ? 'active' : 'completed', completedAt: id === 'paused' ? '2026-10-02T00:00:00.000Z' : at, createdAt: at, updatedAt: at,
+      sandbox: { id, template: 'test', status: 'unknown', workingDirectory: '/workspace' } });
+  }
+  const observe = (box: NonNullable<Project['sandbox']>) => ({ ...box, status: box.id === 'paused' ? 'paused' : 'ready' });
+  const runtime = {
+    async close() {}, async prepareNativeSession() {}, async openNativeConnection() {},
+    async querySandbox(box: NonNullable<Project['sandbox']>) { return observe(box); },
+    async querySandboxes(boxes: NonNullable<Project['sandbox']>[]) { return boxes.map(observe); },
+    async hasActiveThreads(box: NonNullable<Project['sandbox']>) { calls.push('old:' + box.id); return busy; },
+    async upgradeHarness(id: string) {
+      assert.equal(manager.isCentralBox(id), true);
+      calls.push('switch:' + id);
+      if (failSwitch) throw new Error('switch unavailable');
+    },
+  } as unknown as SandboxRuntime;
+  const manager = new SessionManager(directory, defaults, state, runtime, undefined, undefined, undefined,
+    { now: () => now, archivedReclaimAfterMs: 1000 });
+  manager.setCentralRuntime({
+    includes: (id: string) => manager.supportsCentralRuntime(id),
+    async busy(id: string) { calls.push('new:' + id); return busy; },
+  } as unknown as Parameters<SessionManager['setCentralRuntime']>[0], async id => {
+    if (id === 'broken') throw new Error('missing release');
+    return id === 'central' || id === 'current';
+  });
+  t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
+  await manager.init();
+  await manager.sweepSandboxLifecycle();
+  assert.equal(manager.isCentralBox('legacy'), false);
+  assert.equal(manager.isCentralBox('central'), true);
+  assert.equal(manager.isCompletedBox('current'), false);
+  assert.equal(manager.isCompletedBox('broken'), true);
+  now += 2000;
+  await manager.sweepSandboxLifecycle();
+  assert.deepEqual(calls.sort(), ['new:central', 'old:legacy']);
+  await assert.rejects(manager.updateProject('legacy', { status: 'active' }), /运行中的任务/);
+  assert.equal(manager.getProject('legacy').status, 'completed');
+  await assert.rejects(manager.updateProject('broken', { status: 'active' }), /无法确认/);
+  busy = false;
+  await assert.rejects(manager.updateProject('legacy', { status: 'active' }), /switch unavailable/);
+  assert.equal(manager.getProject('legacy').status, 'completed');
+  assert.equal(manager.isCentralBox('legacy'), false);
+  failSwitch = false;
+  calls.length = 0;
+  for (const id of ['legacy', 'central', 'paused']) {
+    await manager.updateProject(id, { status: 'active' });
+    assert.equal(manager.isCentralBox(id), true);
+  }
+  assert.deepEqual(calls, ['old:legacy', 'switch:legacy']);
+  await manager.updateProject('current', { status: 'completed' });
+  assert.equal(manager.isCompletedBox('current'), true);
+  assert.equal(manager.isCentralBox('current'), true);
+});

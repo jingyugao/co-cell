@@ -12,6 +12,7 @@ import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { connectorClose, connectorExecution, connectorV1 as v1, registerWorkspaceRequest, runtimeIdentity, serverFrame, workspaceRegistration, workspaceScope, type WorkspaceScope } from '../protocol/runtime-connector.ts';
+import { autoBindProjects, readRemoteBoxes } from './connector-remote.ts';
 import type { ConnectorExecution } from './connector-execution.ts';
 import { projectCommand } from '../deploy/box-wrap/project-cli.mjs';
 
@@ -179,7 +180,7 @@ async function forgetReceipt(name: string, pendingRemoval: Set<string>) {
 
 // Advertise only local registration receipts. Re-resolve each path before
 // announcing it so a path replaced by a symlink cannot expand a grant.
-async function* localScopes(pendingRemoval: Set<string>) {
+async function* localScopes(pendingRemoval: Set<string>, execution?: ConnectorExecution) {
   const dir = await opendir(grantsDir).catch(error => {
     if (error.code !== 'ENOENT') throw error;
     return undefined;
@@ -201,7 +202,7 @@ async function* localScopes(pendingRemoval: Set<string>) {
       console.error('已跳过路径变化或不可访问的 Workspace ' + file.name);
       continue;
     }
-    yield scope;
+    if (!execution || execution.acceptsProject(scope.projectId)) yield scope;
   }
 }
 
@@ -241,7 +242,7 @@ async function connect(identity: Identity, signal: AbortSignal, pendingRemoval: 
     let pending: { workspace?: WorkspaceScope } | undefined;
     let failure: Error | undefined;
     let timer: NodeJS.Timeout | undefined;
-    let scopes = localScopes(pendingRemoval);
+    let scopes = localScopes(pendingRemoval, execution);
     const connection = new AbortController();
     let inflight = 0;
     const abort = () => ws.terminate();
@@ -249,7 +250,7 @@ async function connect(identity: Identity, signal: AbortSignal, pendingRemoval: 
     const deadline = setTimeout(abort, v1.timeoutMs);
     async function heartbeat() {
       const scope = await scopes.next();
-      if (scope.done) scopes = localScopes(pendingRemoval);
+      if (scope.done) scopes = localScopes(pendingRemoval, execution);
       if (ws.readyState === WebSocket.OPEN) {
         const workspace = scope.value ?? undefined;
         pending = { workspace };
@@ -323,7 +324,22 @@ async function connect(identity: Identity, signal: AbortSignal, pendingRemoval: 
   });
 }
 
-async function up(server?: string) {
+const remoteHelp = `远程模式使用独立的 COCELL_CONNECTOR_HOME，先为每个项目 register 一个不同的本机空目录。
+在该配置目录写入 remote-boxes.json（0600），以下两种方式任选一种，再运行 cocell up --remote-boxes。
+自动绑定 {"cellboxUrl":"http://127.0.0.1:8090","autoBind":true}
+Host 登记不创建 Box。由可信的 Box 创建方将 ownerKey 设为 project:<register 返回的 projectId>。
+启动时只选唯一未删除且运行中的 Box，自动读取工作区。新增或替换后重启刷新。
+ownerKey 仅为标签，自动绑定限可信的专用命名空间。普通托管项目的 Box 不会按名称关联到 Host 项目。
+已有 Box 缺少上述标签或需单独指定执行器端口与令牌时，保留显式配置。
+{"cellboxUrl":"http://127.0.0.1:8090","projects":{"<projectId>":{"boxId":"<box-id>","cwd":"/home/agent/workspace","execServerPort":39001}}}
+仅使用 Cellbox 默认客户端命名空间，HTTP 仅限可信网络。每个项目使用不同的运行中 Box，cwd 填 Box 工作区根目录。
+Codex 在各 Box 内运行 codex-exec-server --listen ws://127.0.0.1:39001，宿主与执行器版本保持一致。
+执行器如需鉴权，项目可配置 authBearerToken（仅 HTTPS 或回环地址）。
+Codex 登录和模型配置使用配置目录下的 execution/remote/codex-home 作为 CODEX_HOME。
+Claude 需要 claude 与 claude-agent-acp >= 0.109.0，使用受管模型或 ANTHROPIC_* 环境变量，不读取本机 ~/.claude。
+远程模式不支持本机会话导入或 --proj 本机执行。修改配置后重启，已有会话不可更换目标。`;
+
+async function up(server?: string, remoteBoxes = false) {
   await privateDirectory(configDir);
   const identity = await readIdentity(server);
   if (!identity) throw new Error('请先运行 cocell register <path>');
@@ -331,7 +347,19 @@ async function up(server?: string) {
   const stateDirectory = join(configDir, 'execution');
   await privateDirectory(stateDirectory);
   const { ConnectorExecution } = await import('./connector-execution.ts');
-  const execution = await ConnectorExecution.create(stateDirectory);
+  let remote = await readRemoteBoxes(configDir);
+  if (remoteBoxes !== Boolean(remote)) throw new Error('远程模式须同时指定 up --remote-boxes 和 remote-boxes.json');
+  if (remote && 'autoBind' in remote) {
+    const authorized = new Set<string>(), pending = new Set<string>();
+    for await (const scope of localScopes(pending)) {
+      if (!scope.projectId) continue;
+      try { await authorizeExecution(scope, pending); }
+      catch { console.error('已跳过无效的 Host 项目授权 ' + scope.projectId); continue; }
+      authorized.add(scope.projectId);
+    }
+    remote = await autoBindProjects(remote.cellboxUrl, authorized);
+  }
+  const execution = await ConnectorExecution.create(stateDirectory, remote);
   const stop = new AbortController();
   const abort = () => stop.abort();
   process.once('SIGINT', abort); process.once('SIGTERM', abort);
@@ -400,6 +428,7 @@ try {
         async localDirectory(project) {
           if (project.status && project.status !== 'active') throw new Error('项目未激活');
           await privateDirectory(configDir);
+          if (await readRemoteBoxes(configDir)) throw new Error('远程 Connector 禁止 --proj 本机执行，请使用会话命令');
           if (projectRuntimeType(project) === 'local' && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname)
               && isAbsolute(project.workingDirectory)) return directory(project.workingDirectory);
           const identity = await readIdentity(origin);
@@ -431,9 +460,10 @@ try {
     await runProjectCommand(process.argv.slice(3));
   } else {
     const { values, positionals: [command, path, ...extra] } = parseArgs({ allowPositionals: true,
-      options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+      options: { 'remote-boxes': { type: 'boolean' }, name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
     const origin = values.server ?? process.env.COCELL_SERVER_URL;
-    if (values.help) console.log('cocell --version\ncocell doctor [--server URL] (仅本机检查)\ncocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell up --cellbox (仅供已绑定的受管 Box 启动)\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + execHelp + '\n' + sessionHelp);
+    if (values['remote-boxes'] && command !== 'up') throw new Error('--remote-boxes 仅适用于 cocell up');
+    if (values.help) console.log('cocell --version\ncocell doctor [--server URL] (仅本机检查)\ncocell connect (检查 COCELL_SERVER_URL 和 COCELL_ACCESS_TOKEN)\ncocell register <path> [--name NAME] [--server URL]\ncocell up [--server URL]\ncocell up --remote-boxes [--server URL]\ncocell up --cellbox (仅供已绑定的受管 Box 启动)\ncocell project --help\n首次配对使用 COCELL_PAIRING_CODE。Host Agent 在登记的本机目录运行，使用当前用户的原生配置。' + '\n' + remoteHelp + '\n' + execHelp + '\n' + sessionHelp);
     else if (command === 'doctor' && !path && !values.name) await doctor(values.server);
     else if (command === 'connect' && !path && !values.name) {
       if (!process.env.COCELL_ACCESS_TOKEN) throw new Error('需要 operator COCELL_ACCESS_TOKEN');
@@ -443,7 +473,7 @@ try {
       console.log(`已连接 ${server}，可访问 ${projects.length} 个项目`);
     }
     else if (command === 'register' && path && !extra.length) await register(path, values.name, origin);
-    else if (command === 'up' && !path && !values.name) await up(origin);
+    else if (command === 'up' && !path && !values.name) await up(origin, values['remote-boxes']);
     else throw new Error('请运行 cocell --help 查看用法');
   }
 } catch (error) {

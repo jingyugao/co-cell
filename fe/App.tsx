@@ -369,8 +369,9 @@ export default function App() {
   const project = projects.find(item => item.id === selectedProject) ?? null;
   const wslExecutionUnavailable = project ? isWslExecutionUnavailable(project) : false;
   const hostProject = project?.hostExecution === 'connector';
+  const connectorSession = hostProject || project?.centralRuntime === true;
   const modelBoxId = project?.sandbox?.creation ? undefined : project?.sandbox?.id;
-  const modelScope = project ? JSON.stringify([project.id, modelBoxId ?? project.agentProfileId, project.sandbox?.status, project.sandbox?.generation,
+  const modelScope = project ? JSON.stringify([project.id, project.centralRuntime, modelBoxId ?? project.agentProfileId, project.sandbox?.status, project.sandbox?.generation,
     project.hostRuntime?.generation, project.hostRuntime?.engines, project.hostRuntime?.status]) : '';
   const modelProjectId = project?.id;
   const config = modelScope && projectConfig?.scope === modelScope ? projectConfig.config : baseConfig;
@@ -432,12 +433,13 @@ export default function App() {
   const claudeAvailable = Boolean(config?.capabilities.claudeCode);
   const agentKind = selected ? selectedSummary?.agentKind ?? 'codex'
     : claudeAvailable && (!codexAvailable || draftAgentKind === 'claude-code') ? 'claude-code' : 'codex';
-  const nativeEnabled = Boolean(config?.capabilities.nativeWebSocket && agentKind === 'codex' && selectedSummary?.settings.executionMode === 'sandbox');
+  const nativeTransport = !connectorSession && config?.capabilities.nativeWebSocket;
+  const nativeEnabled = Boolean(nativeTransport && agentKind === 'codex' && selectedSummary?.settings.executionMode === 'sandbox');
   const nativeConnectEnabled = nativeEnabled && page === 'chat' && !sessions.find(item => item.id === selected)?.archivedAt && !projectReadOnly;
   const nativeHistoryManaged = nativeConnectEnabled && historyReady;
   const { session, setSession, connected: streamConnected, loadOlder, loadingOlder, loadingHistory } = useSessionStream({
     selected, enabled: !loading, historyReady, native: nativeEnabled, nativeHistoryManaged,
-    pagedHistory: Boolean(hostProject) || (agentKind === 'claude-code' && selectedSummary?.settings.executionMode === 'sandbox'),
+    pagedHistory: connectorSession || (agentKind === 'claude-code' && selectedSummary?.settings.executionMode === 'sandbox'),
     onState: async () => { await refreshWorkspace(); }, onError: setError,
   });
   const listedTitle = nativeEnabled ? sessions.find(item => item.id === selected)?.title : undefined;
@@ -746,7 +748,7 @@ export default function App() {
     if (modelConfigPending) throw new Error('项目 Agent 配置尚未加载');
     if (!codexAvailable && !claudeAvailable) throw new Error('请先为项目 Agent 配置执行引擎');
     const createKey = `cocell-host-session-create:${project.id}:${agentKind}`;
-    const clientRequestId = project.hostExecution === 'connector' ? sessionStorage.getItem(createKey) || crypto.randomUUID() : undefined;
+    const clientRequestId = connectorSession ? sessionStorage.getItem(createKey) || crypto.randomUUID() : undefined;
     if (clientRequestId) sessionStorage.setItem(createKey, clientRequestId);
     const created = await api<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ projectId: project.id, agentKind, settings, ...(clientRequestId && { clientRequestId }) }) });
     if (clientRequestId) sessionStorage.removeItem(createKey);
@@ -765,11 +767,11 @@ export default function App() {
     try {
       target = await ensureSession();
       if (!selectionCurrent(target.id)) return;
-      if (config.capabilities.nativeWebSocket && target.agentKind !== 'claude-code' && target.settings.executionMode === 'sandbox') {
+      if (nativeTransport && target.agentKind !== 'claude-code' && target.settings.executionMode === 'sandbox') {
         await native.waitUntilConnected(target.id);
         if (!selectionCurrent(target.id)) return;
         await native.send(submittedPrompt, submittedImages);
-      } else if (target.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(target.id, submittedPrompt, submittedImages, target.agentKind ?? 'codex');
+      } else if (target.agentKind === 'claude-code' || connectorSession) await submitIdentifiedTurn(target.id, submittedPrompt, submittedImages, target.agentKind ?? 'codex');
       else await api(`/api/sessions/${target.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt: submittedPrompt, images: submittedImages }) });
       setSessionDraft(target.id, '');
       if (selectionCurrent(target.id)) { setAttachments([]); }
@@ -784,7 +786,7 @@ export default function App() {
       }
       // Keep the submission visible in browser memory when the response is lost or
       // rejected; the server outcome may be uncertain until history is refreshed.
-      if (target && !(config?.capabilities.nativeWebSocket && target.agentKind !== 'claude-code' && target.settings.executionMode === 'sandbox')) {
+      if (target && !(nativeTransport && target.agentKind !== 'claude-code' && target.settings.executionMode === 'sandbox')) {
         const failedAt = new Date().toISOString();
         const failedId = `client-failure-${crypto.randomUUID()}`;
         setSession(current => {
@@ -823,7 +825,7 @@ export default function App() {
         await native.waitUntilConnected(session.id);
         if (selectionCurrent()) await native.send(prompt, []);
       }
-      else if (session.agentKind === 'claude-code' || hostProject) await submitIdentifiedTurn(session.id, prompt, [], session.agentKind ?? 'codex');
+      else if (session.agentKind === 'claude-code' || connectorSession) await submitIdentifiedTurn(session.id, prompt, [], session.agentKind ?? 'codex');
       else await api(`/api/sessions/${session.id}/turns`, { method: 'POST', body: JSON.stringify({ prompt, images: [] }) });
       await refreshWorkspace();
     }
@@ -842,14 +844,14 @@ export default function App() {
         const id = session.id;
         const updated = await api<Session>(`/api/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ settings: patch }) });
         if (activeId.current === id) setSession(updated);
-        if (config?.capabilities.nativeWebSocket && updated.agentKind !== 'claude-code' && updated.settings.executionMode === 'sandbox') { await native.waitUntilConnected(); await native.refreshConnection(); }
+        if (nativeTransport && updated.agentKind !== 'claude-code' && updated.settings.executionMode === 'sandbox') { await native.waitUntilConnected(); await native.refreshConnection(); }
       } else if (agentKind === 'claude-code') {
         if (patch.model && patch.modelEntryId) setClaudeDraftModel({ model: patch.model, modelEntryId: patch.modelEntryId });
         if (patch.claudeEffort !== undefined) setClaudeDraftEffort(patch.claudeEffort);
       } else setDraftSettings({ ...settings, ...patch });
     } finally { setBusy(false); }
   }
-  const uploadDisabled = hostProject || busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session);
+  const uploadDisabled = connectorSession || busy || running || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || Boolean(selected && !selectedSummary && !session);
 
   function transferImages(event: React.ClipboardEvent | React.DragEvent) {
     const data = 'clipboardData' in event ? event.clipboardData : event.dataTransfer;
@@ -1029,7 +1031,7 @@ export default function App() {
         </div>}{project && <ResumeTimeline timeline={resumeTimelines[project.id]} />}<div className={`composer ${running ? 'is-running' : ''}`}
           onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
           onDrop={transferImages}
-        >{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} onPaste={transferImages} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept={imageTypes.join(',')} multiple hidden onChange={event => void upload(Array.from(event.target.files ?? []))} /><button className="icon-button" aria-label="添加图片" title={hostProject ? "WSL 会话暂仅支持文字" : "添加图片"} disabled={uploadDisabled} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(claudeTerminalBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{executionAccessLabel}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
+        >{attachments.length > 0 && <div className="attachments">{attachments.map((item, index) => <span key={item.path}><Icon name="attach" size={13} />{item.name}<button aria-label={`移除 ${item.name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><Icon name="close" size={12} /></button></span>)}</div>}<textarea ref={textarea} onPaste={transferImages} disabled={busy || archivedSession || projectReadOnly || localReadOnly} aria-label="任务描述" placeholder={archivedSession ? '会话已归档，取消归档后可继续对话…' : running ? '追加消息到当前任务…' : '描述任务，或提出一个问题…'} value={prompt} rows={1} onChange={event => editPrompt(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && (!window.matchMedia('(pointer: coarse)').matches || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><div className="composer-toolbar"><div className="composer-options"><input ref={fileInput} type="file" accept={imageTypes.join(',')} multiple hidden onChange={event => void upload(Array.from(event.target.files ?? []))} /><button className="icon-button" aria-label="添加图片" title={connectorSession ? "此会话暂仅支持文字" : "添加图片"} disabled={uploadDisabled} onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} /></button>{(claudeAvailable || agentKind === 'claude-code') && <label className="agent-picker"><select aria-label="执行引擎" value={agentKind} disabled={Boolean(selected) || busy || archivedSession || projectReadOnly || localReadOnly} onChange={event => setDraftAgentKind(event.target.value as AgentKind)}>{(codexAvailable || agentKind === 'codex') && <option value="codex">Codex</option>}{(claudeAvailable || agentKind === 'claude-code') && <option value="claude-code">Claude Code</option>}</select></label>}{agentKind === 'codex' ? <ModelPicker key={selected || selectedProject || "new"} model={settings?.model || DEFAULT_MODEL} modelEntryId={settings?.modelEntryId} modelOptions={config?.modelOptions} effort={settings?.modelReasoningEffort || "medium"} models={config?.models} defaults={config?.defaults} fastMode={settings?.fastMode || false} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} /> : <ModelPicker key={selected || selectedProject || "new-claude"} model={settings?.model || ''} modelEntryId={settings?.modelEntryId} modelOptions={config?.claudeModelOptions ?? []} isClaude effort={settings?.modelReasoningEffort || "medium"} claudeEffort={settings?.claudeEffort} defaults={config?.claudeDefaults && settings ? { ...settings, ...config.claudeDefaults, claudeEffort: "default" } : undefined} disabled={!settings || modelConfigPending || busy || running || archivedSession || projectReadOnly || localReadOnly || Boolean(selected && !session)} onSettingsChange={updateSessionSettings} />}</div><button className="send-button" aria-label={running ? '追加消息' : '发送任务'} title={running ? '追加消息 (Enter)' : '发送任务 (Enter)'} disabled={busy || Boolean(claudeTerminalBlocked) || archivedSession || projectReadOnly || localReadOnly || needsProject || sandboxBlocked || (!selected && (modelConfigPending || !codexAvailable && !claudeAvailable)) || !config || !prompt.trim() || Boolean(selected && !selectedSummary && !session)} onClick={() => void send()}>{busy ? <span className="spinner" /> : <Icon name="arrow" size={20} />}</button>{running && <button className="send-button stop-button" aria-label="停止任务" title="停止任务" disabled={busy || (projectReadOnly && !projectDeleting)} onClick={() => void stop()}><Icon name="stop" size={18} /></button>}</div></div><div className="composer-meta"><button onClick={() => setSettingsOpen(true)} disabled={!settings || busy || projectDeleting}><Icon name="folder" size={12} /><span>{settings ? basename(settings.workingDirectory) : '工作目录'}</span><span className="meta-dot">·</span><span>{executionAccessLabel}</span></button><span title="最近一次已完成模型请求的输入 token 数；下一次模型响应后更新。">{contextUsage ? `上下文 ${contextUsage.inputTokens.toLocaleString()} tokens${contextUsage.cachedInputTokens !== undefined ? ` · 缓存 ${contextUsage.cachedInputTokens.toLocaleString()}` : ''}` : '上下文将在首次模型响应后显示'}</span></div></div>
       </section></div>
     </main>}
     {archiveDetail && <ArchiveViewer archiveKey={archiveDetail.key} versionId={archiveDetail.versionId} archiveMeta={archiveDetail.meta} onClose={() => setArchiveDetail(null)} />}

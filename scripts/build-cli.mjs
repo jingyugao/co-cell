@@ -10,6 +10,7 @@ await build({
     resolveDir: process.cwd(),
     contents: `#!/usr/bin/env node
       if (process.argv[2] === '--internal-questions') await import('./deploy/box-wrap/acp/questions.mjs');
+      else if (process.argv[2] === '--internal-cellbox-mcp') await import('./deploy/box-wrap/acp/cellbox-mcp.mjs');
       else await import('./scripts/cocell.ts');`,
   },
   outfile: 'dist/cocell.mjs',

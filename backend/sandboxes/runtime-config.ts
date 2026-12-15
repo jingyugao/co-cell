@@ -1,3 +1,4 @@
+import { selectExecution, usesCentralRuntime, verifyExecution, type CentralPolicy } from './central-runtime.js';
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import { selectHarness } from '../shared-files/harness.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,7 +12,8 @@ import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
 import type { BoxConnectorRuntime } from '../host-runtimes/box-runtime.js';
 import type { SharedCoordinator } from '../infra/storage/coordination.js';
 
-export interface SandboxRuntimeConfigOptions {
+export interface SandboxRuntimeConfigOptions extends CentralPolicy {
+  preserveOnConnect?: (boxId: string) => boolean;
   agentRuntime?: AgentRuntime;
   provider: CellboxSandboxProvider;
   credentialSlots?: Record<string, string>;
@@ -48,12 +50,25 @@ export class SandboxRuntimeConfig {
     pre: async context => {
       if (context.action !== 'activate') return;
       await this.sync(context);
-      if (context.sandboxId) await this.options.agentRuntime?.requireInstalled(context.sandboxId);
+      if (context.sandboxId && !this.central(context)) await this.options.agentRuntime?.requireInstalled(context.sandboxId);
     },
     post: async context => {
+      // A file download or preview must not replace a completed project's workload.
+      if (context.action === 'connect' && context.sandboxId && this.options.preserveOnConnect?.(context.sandboxId)) return;
       if (['create', 'connect', 'restore', 'reconcile'].includes(context.action)) await this.sync(context);
-      if (context.action === 'resume' && context.sandboxId && await this.options.connector?.binding(context.sandboxId))
+      if (context.action === 'resume' && context.sandboxId && (this.central(context) || await this.options.connector?.binding(context.sandboxId)))
         await this.sync(context);
+      if (this.central(context) && context.sandboxId && ['create', 'restore'].includes(context.action)) {
+        if (context.action === 'create' && context.metadata?.deferAgentInstall !== 'true') {
+          const id = context.sandboxId;
+          const box = await this.options.provider.client.getBox(id, context.signal);
+          if (box.phase === 'staged') {
+            await this.options.provider.activateBox(id, `cocell-activate-${id}`);
+            await verifyExecution(this.options.provider, id);
+          }
+        }
+        return;
+      }
       if (this.options.agentRuntime && context.sandboxId && context.metadata?.deferAgentInstall !== 'true'
           && (context.action === 'create' || context.action === 'restore')) {
         const id = context.sandboxId;
@@ -103,6 +118,11 @@ export class SandboxRuntimeConfig {
     return this.sync({ action: 'connect', resourceKey: `sandbox:${boxId}`, sandboxId: boxId }, true);
   }
 
+  private central(context: Readonly<SandboxLifecycleContext>) {
+    return usesCentralRuntime(this.options, context.sandboxId ?? '',
+      context.metadata?.projectId ? 'project:' + context.metadata.projectId : context.resourceKey);
+  }
+
   private async sync(context: Readonly<SandboxLifecycleContext>, archive = false) {
     const boxId = context.sandboxId;
     if (!boxId) throw new Error('Sandbox identity is required for runtime configuration');
@@ -135,6 +155,20 @@ export class SandboxRuntimeConfig {
     const box = await this.options.provider.client.getBox(boxId, signal);
     assertActive(signal);
     const { connector, sharedDataRoot } = this.options;
+    if (!archive && this.central(context)) {
+      // OSS import uses the protected restore helper before the outer restore
+      // selects exec-server. The staged helper release is never activated.
+      if (context.action === 'create' && context.metadata?.deferAgentInstall === 'true') {
+        if (box.phase !== 'staged' || !sharedDataRoot || !box.capabilities.workloadReleases)
+          throw new Error('OSS restore requires a staged Box with mounted releases');
+        await selectHarness(sharedDataRoot, boxId, process.env.COCELL_ENGINE_RELEASE, false,
+          revision => access(join(sharedDataRoot, 'harness', 'versions', revision, 'protected/cocell-archive-restore')));
+        return;
+      }
+      await selectExecution(this.options.provider, sharedDataRoot, box, undefined, signal);
+      if (box.phase === 'running' && context.action !== 'resume') await verifyExecution(this.options.provider, boxId);
+      return;
+    }
     const binding = archive ? undefined : await connector?.binding(boxId);
     const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
     const enableConnector = !archive && connector?.enablesNewBox(projectId) && !binding
@@ -222,7 +256,9 @@ export class SandboxRuntimeConfig {
     const acknowledge = async () => {
       const acknowledged = digests;
       assertActive(signal);
-      if (repository) await repository.markRuntimeConfigs(boxId, revision, acknowledged);
+      // A central OSS restore has no broker registration. The two temporary
+      // archive slots may be republished safely on retry.
+      if (repository && (!archive || previous)) await repository.markRuntimeConfigs(boxId, revision, acknowledged);
       assertActive(signal);
       Object.assign(applied, acknowledged);
     };

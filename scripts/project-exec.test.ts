@@ -32,7 +32,8 @@ test('real CLI, local supervisor and operator Box routes preserve execution iden
   app.get('/api/projects', c => c.json([local, { ...local, id: randomUUID() }, box]));
   app.onError((error, c) => c.json({ error: error.message }, (error as any).status || 500));
   const calls: any[] = [];
-  installProjectExec(app, 'operator', { shared: root, project: async () => box,
+  let central = false;
+  installProjectExec(app, 'operator', { shared: root, centralRuntime: () => central, project: async () => box,
     client: {
       getBox: async () => ({ id: 'box1', generation: 9, workspace: '/workspace', phase: 'running' }),
       exec: async (_: string, input: any) => {
@@ -83,11 +84,19 @@ test('real CLI, local supervisor and operator Box routes preserve execution iden
   assert.equal(receipt.result.stdout, '好'.repeat(21845));
   assert.equal(receipt.result.stderr, '');
   assert.deepEqual(await run(...args), receipt);
-  assert.deepEqual(calls, [{ expectedGeneration: 9, cwd: '/workspace', timeoutMs: 30000,
+  assert.deepEqual(calls, [{ expectedGeneration: 9, timeoutMs: 30000,
     argv: ['/var/lib/cellbox/shared/harness/versions/' + revision + '/agent-cli/claude', '-p', 'a b', '--json'] }]);
+  central = true;
+  await assert.rejects(run('box', 'claude', '-p', 'task'), /cocell session run .* --engine claude-code/);
   const lost = ['box', '--json', '--request-id', randomUUID(), '--', 'lost', 'a b'];
   for (let i = 0; i < 2; i++) await assert.rejects(run(...lost), (error: any) =>
     JSON.parse(error.stdout).state === 'unknown' && !error.stderr.includes('sensitive'));
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1].argv, ['lost', 'a b']);
+
+  // Even a loopback operator endpoint must not grant a local shell in remote mode.
+  await writeFile(join(env.COCELL_CONNECTOR_HOME, 'remote-boxes.json'), JSON.stringify({
+    cellboxUrl: 'http://127.0.0.1:8090', projects: { [local.id]: { boxId: 'box-a', cwd: '/workspace' } },
+  }), { mode: 0o600 });
+  await assert.rejects(run(local.id, '--json', '--', 'true'), /禁止 --proj 本机执行/);
 });

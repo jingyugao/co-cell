@@ -44,6 +44,8 @@ import { DEFAULT_MODEL, MODEL_OPTIONS } from '../util/models.js';
 import { NotificationStore } from './notifications/store.js';
 import { createApp } from './app.js';
 import { SessionManager } from './sessions/manager.js';
+import { centralSettings, CentralRuntime } from './execution/central.js';
+import { enableCentralEngines, selectedExecution } from './sandboxes/central-runtime.js';
 import { ContainerCodexRuntime } from './execution/container-runtime.js';
 import { AppServerReader } from './execution/app-server-reader.js';
 import { HostGateway } from './host-runtimes/gateway.js';
@@ -73,6 +75,11 @@ try { loadEnvFile(); } catch (error) { if ((error as NodeJS.ErrnoException).code
 const providerName = process.env.SANDBOX_PROVIDER ?? 'cellbox';
 if (providerName !== 'cellbox' && providerName !== 'none') throw new Error('Unsupported SANDBOX_PROVIDER: ' + providerName);
 const managed = providerName === 'cellbox';
+const configuredCentral = centralSettings(process.env);
+const central = configuredCentral && { ...configuredCentral, includes: (id: string): boolean =>
+  configuredCentral.includes(id) && manager.supportsCentralRuntime(id) };
+if (central && (!managed || process.env.COCELL_CELLBOX_CONNECTOR === '1'))
+  throw new Error('Central Runtime requires Cellbox without the in-Box Connector');
 if ((process.env.COCELL_ACCESS_TOKEN?.length ?? 0) < 32) throw new Error('COCELL_ACCESS_TOKEN must contain at least 32 bytes');
 const hindsightSync = managed ? process.env.HINDSIGHT_SYNC_ENABLED ?? 'false' : 'false';
 const hindsightUrl = process.env.HINDSIGHT_API_URL?.trim();
@@ -146,10 +153,11 @@ async function createCellbox() {
   const configOverrides = process.env.CODEX_CONFIG_OVERRIDES_JSON ? JSON.parse(process.env.CODEX_CONFIG_OVERRIDES_JSON) : undefined;
   // Catalog credentials are supplied per project. Keep the startup API key only for the login fallback.
   const appServerArguments=appServerArgs(modelConfig, configOverrides).slice(1);
-  const appServerEnv = {...(apiKey && !process.env.OPENAI_BASE_URL ? {CODEX_API_KEY:apiKey} : {}),
+  const appServerEnv = {...(!central && apiKey && !process.env.OPENAI_BASE_URL ? {CODEX_API_KEY:apiKey} : {}),
     ...(process.env.CODEX_MODEL_METADATA_JSON ? { CODEX_MODEL_METADATA_JSON: process.env.CODEX_MODEL_METADATA_JSON } : {})};
   if (!await loadSharedMountConfig()) throw new Error('CoCell requires the shared directory for the mounted Harness');
   await requireHarnessRelease(sharedDataRoot);
+  if (central) await enableCentralEngines(sharedDataRoot);
   const cellboxProvider=new CellboxSandboxProvider({baseUrl:process.env.CELLBOX_API_URL!,clientId:process.env.CELLBOX_CLIENT_ID,profileId:process.env.CELLBOX_PROFILE!,kind:'k8s-resumable',workspace:'/home/agent/workspace',templateId:process.env.CELLBOX_TEMPLATE_ID,revisionId:process.env.CELLBOX_REVISION_ID});
   await cellboxProvider.initialize();
   const boxProfile = (await cellboxProvider.client.listProfiles()).find(profile => profile.id === process.env.CELLBOX_PROFILE);
@@ -200,10 +208,15 @@ async function createCellbox() {
     process.env.COCELL_CELLBOX_CONNECTOR === '1', process.env.COCELL_CELLBOX_CONNECTOR_PROJECT_IDS?.split(',').map(id => id.trim()));
   const appServerReader: AppServerReader = new AppServerReader(id => cellboxRuntime.appServer(id),
     error => { void runtimeLog.write({ event: 'sandbox.access_release_failed', error }); }, multiApi ? 0 : undefined);
-  const cellboxRuntime=new CellboxRuntimeIntegration({agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,
+  const runtimePolicy = central && { centralRuntime: central.includes,
+    isCentralBox: (boxId: string): boolean => manager.isCentralBox(boxId),
+    preserveOnConnect: (boxId: string) => manager.isCompletedBox(boxId) };
+  const cellboxRuntime=new CellboxRuntimeIntegration({...runtimePolicy,agentRuntime,provider:cellboxProvider,profileId:process.env.CELLBOX_PROFILE!,
     extensions: [{ name: 'native-app-server-connections', pre: async context => {
-      if (context.sandboxId && ['pause', 'checkpoint', 'destroy'].includes(context.action))
+      if (context.sandboxId && ['pause', 'checkpoint', 'destroy'].includes(context.action)) {
         await closeNativeSandboxConnections(context.sandboxId);
+        return centralRuntime?.fence(context.sandboxId);
+      }
     } }, appServerReader.extension],
     sharedDataRoot,
     secrets, toolBrokerUrl, connector: boxConnector, connectorCoordinator: coordinator, logger: runtimeLog,
@@ -211,12 +224,14 @@ async function createCellbox() {
   const appServer = (id: string) => cellboxRuntime.appServer(id);
   const inventory = new CellboxSandboxInventory(cellboxProvider);
   const sandboxImage = process.env.CELLBOX_PROFILE!;
-  const agentModels = new AgentModels(models, agentCredentials, agentRuntime);
+  const agentModels = new AgentModels(models, agentCredentials, agentRuntime, central?.includes);
   const modelProvider = new DirectModelProvider(models, false, (session, boxId) => agentModels.selection(session, session.settings, 'resume', boxId));
   const autoCheckpointAfterMs = Number(process.env.SANDBOX_AUTO_CHECKPOINT_AFTER_MS ?? 60 * 60 * 1000);
   if (!Number.isFinite(autoCheckpointAfterMs) || autoCheckpointAfterMs <= 0) throw new Error('SANDBOX_AUTO_CHECKPOINT_AFTER_MS must be positive');
   // Image changes and defect turn admission also coordinate in single-instance mode.
   const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
+  const centralRuntime = central && await CentralRuntime.start(central, taskCoordinator, webState, modelProvider,
+    id => agents.centralInstructions(id, process.env.COCELL_ENGINE_RELEASE!), cellboxProvider.client);
   const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.env.CELLBOX_PROFILE!, undefined,
     () => webState.listProjects(), { defaultTemplateId: process.env.CELLBOX_TEMPLATE_ID,
       defaultRevisionId: process.env.CELLBOX_REVISION_ID, coordinator: taskCoordinator });
@@ -230,8 +245,9 @@ async function createCellbox() {
     ? new HookRetain(hindsight, process.env.COCELL_SECRET_MASTER_KEY!, brokerOrigin.origin, id => webState.getProject(id),
       (projectId, threadId) => webState.sessionIdForThread(projectId, threadId))
     : undefined;
-  const runtime = new ContainerCodexRuntime({ mountedHarness: true, agentRuntime, sandboxes: projectSandboxes, provider: cellboxProvider, apiKey: apiKey || '',
+  const runtime = new ContainerCodexRuntime({ ...runtimePolicy, verifyCentral: id => cellboxRuntime.verify(id), mountedHarness: true, agentRuntime, sandboxes: projectSandboxes, provider: cellboxProvider, apiKey: apiKey || '',
     resolveModel: (session, box, signal) => modelProvider.threadOptions(session, box.sandboxId, async (provider, credential) => {
+      if (session.projectId && central?.includes(session.projectId)) throw new HttpError(409, '集中运行时禁止向 Sandbox 写入模型凭证');
       const path = '/tmp/.' + provider;
       const command = `umask 077 && temp=$(mktemp ${path}.XXXXXX) && trap 'rm -f "$temp"' EXIT &&
         printf '%s\n' "$COCELL_LEGACY_MODEL_CREDENTIAL" > "$temp" && mv -fT "$temp" ${path}`;
@@ -246,13 +262,16 @@ async function createCellbox() {
     resolveProject: async id => { const project = await webState.getProject(id); return project?.removedAt ? undefined : project; },
     logger: runtimeLog, baseUrl: process.env.OPENAI_BASE_URL, modelConfig, configOverrides,
     appServer, appServerReader, connector: boxConnector, paths:CELLBOX_PRODUCT_PATHS, prepareRemote:(handle,target,signal,info)=>cellboxRuntime.prepare(handle,target,signal,info),
-    upgradeHarness: (id, revision) => cellboxRuntime.upgradeHarness(id, revision),
+    upgradeHarness: async (id, revision) => {
+      if (manager.isCompletedBox(id) && manager.isCentralBox(id)) await appServerReader.closeIdle(id);
+      return cellboxRuntime.upgradeHarness(id, revision);
+    },
     remoteArchives:cellboxRuntime.remoteArchives,
     serviceAccess:(id:string,port:number)=>cellboxProvider.getServiceAccess(id,port) });
   const archivedReclaimAfterMs = Number(process.env.SANDBOX_ARCHIVED_RECLAIM_AFTER_MS ?? 24 * 60 * 60 * 1000);
   const lifecycleScanIntervalMs = process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS === undefined ? undefined : Number(process.env.SANDBOX_LIFECYCLE_SCAN_INTERVAL_MS);
   if (!Number.isFinite(archivedReclaimAfterMs) || archivedReclaimAfterMs < 0) throw new Error('SANDBOX_ARCHIVED_RECLAIM_AFTER_MS must be non-negative');
-  return { boxExec: { shared: sharedDataRoot, client: cellboxProvider.client, project: (id: string) => webState.getProject(id) },
+  return { centralRuntime, boxExec: { centralRuntime: central?.includes, shared: sharedDataRoot, client: cellboxProvider.client, project: (id: string) => webState.getProject(id) },
     secrets, tools, runtime, cellboxRuntime, inventory, imageCatalog, agentBuilder, agentRuntime, agents, agentModels, retainHooks,
     sandbox: { provider: 'cellbox', kind: 'k8s-resumable', enabled: true, image: sandboxImage, workingDirectory: sandboxWorkingDirectory,
       imageIdentity: sandboxImageIdentity, archivedReclaimAfterMs } satisfies NonNullable<AppConfig['sandbox']>,
@@ -262,6 +281,7 @@ async function createCellbox() {
     connect(manager: SessionManager) {
       const claude = new ClaudeBoxClient((id, port) => cellboxProvider.getServiceAccess(id, port), session => runtime.prepareClaudeHooks(session),
         (id, signal) => cellboxRuntime.readClaudeDefaults(id, signal), (id, path, request) => boxConnector.claude(id, path, request));
+      if (centralRuntime) manager.setCentralRuntime(centralRuntime, id => selectedExecution(sharedDataRoot, id));
       manager.setClaudeRuntime(claude);
       manager.setAgentModels(agentModels);
       manager.setProjectFileReader(createProjectFileReader(cellboxProvider.client, (project, path, request) =>
@@ -287,7 +307,7 @@ async function createCellbox() {
       const reconcileProjects = async () => {
         await manager.refreshSharedState();
         for (const project of manager.listProjects()) {
-          if (project.status === 'archived' || !project.sandbox) continue;
+          if (project.status !== 'active' || !project.sandbox || project.workspaceId || project.executionMode !== 'sandbox') continue;
           const reconcile = async () => {
             await manager.refreshSharedState();
             if (manager.list().some(session => session.projectId === project.id && session.status === 'running')) return;
@@ -432,6 +452,7 @@ async function shutdown() {
   await services?.memory.close();
   await cellbox?.agentBuilder.close();
   await manager.close();
+  await cellbox?.centralRuntime?.close();
   await cellbox?.cellboxRuntime.close();
   if (services && services.taskCoordinator !== coordinator) await services.taskCoordinator.close();
   await coordinator?.close();

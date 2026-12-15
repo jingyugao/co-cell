@@ -44,8 +44,8 @@ test('API management separates configured services, role grants and project acce
   await page.route('**/api/proxy-resources', route => route.fulfill({ json: [service] }));
   await page.route('**/api/tools', route => { catalogReads++; return route.fulfill({ json: tools }); });
   await page.route('**/api/tool-roles', route => route.fulfill({ json: {
-    managedTools: [{ name: 'hindsight', enabled: true }],
-    nativeTools: [{ name: 'lark-cli', enabled: true }, { name: 'meegle', enabled: false }],
+    managedTools: [{ name: 'hindsight', enabled: true }, { name: 'lark-cli', enabled: true }],
+    nativeTools: [{ name: 'meegle', enabled: false }],
     roles: [role], defaultRoleId: role.id, availableApiResources: ['glab'], httpTools: [{ name: 'glab', enabled: true }],
   } }));
   let assignment = null;
@@ -62,7 +62,10 @@ test('API management separates configured services, role grants and project acce
   const recall = existing.getByRole('listitem').filter({ hasText: 'hindsight' });
   await expect(recall).toContainText('部分只读命令经 HTTP');
   await expect(recall).toContainText('1 个角色已授权');
-  await expect(existing.getByRole('listitem').filter({ hasText: 'lark-cli' })).toContainText('原生执行');
+  const lark = existing.getByRole('listitem').filter({ hasText: 'lark-cli' });
+  await expect(lark).toContainText('集中授权、原生登录');
+  await expect(lark).toContainText('--as user');
+  await expect(lark).toContainText('尚未授权');
   await expect(existing.getByRole('listitem').filter({ hasText: 'meegle' })).toContainText('已停用');
   await expect(existing).not.toContainText('glab');
   expect(catalogReads).toBe(0);

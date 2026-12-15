@@ -35,6 +35,11 @@
 {{- else -}}
 {{- $shared = dict "enabled" false -}}
 {{- end -}}
+{{- $oauth := .Values.oauthRelay | default dict -}}
+{{- if $oauth.enabled -}}
+{{- if not (and $managed $shared.enabled .Values.cellbox.runtimeNamespace) }}{{ fail "oauthRelay requires managed Cellbox, runtimeNamespace and sharedDirectory" }}{{ end -}}
+{{- if and $oauth.allProjects $oauth.projectIds }}{{ fail "Choose oauthRelay.allProjects or oauthRelay.projectIds" }}{{ end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -96,6 +101,21 @@ spec:
           env:
             - name: SANDBOX_PROVIDER
               value: {{ $provider | quote }}
+            {{- if $oauth.enabled }}
+            - name: COCELL_OAUTH_SOCKET
+              value: /run/cocell-oauth/relay.sock
+            - name: COCELL_OAUTH_LARK_PACKAGE
+              value: {{ required "Set oauthRelay.larkPackageVersion" $oauth.larkPackageVersion | quote }}
+            - name: COCELL_OAUTH_MEEGLE_PACKAGE
+              value: {{ required "Set oauthRelay.meeglePackageVersion" $oauth.meeglePackageVersion | quote }}
+            {{- if $oauth.allProjects }}
+            - name: COCELL_OAUTH_ALL_PROJECTS
+              value: "1"
+            {{- else if $oauth.projectIds }}
+            - name: COCELL_OAUTH_PROJECT_IDS
+              value: {{ join "," $oauth.projectIds | quote }}
+            {{- end }}
+            {{- end }}
             {{- if $managed }}
             {{- with .Values.cellbox.runtimeNamespace }}
             - name: COCELL_KUBECONFIG
@@ -306,6 +326,11 @@ spec:
               mountPath: /app/data
             - name: tmp
               mountPath: /tmp
+            {{- if $oauth.enabled }}
+            - name: oauth-socket
+              mountPath: /run/cocell-oauth
+              readOnly: true
+            {{- end }}
             {{- if $shared.enabled }}
             - name: shared
               mountPath: /app/shared
@@ -323,7 +348,38 @@ spec:
               mountPath: /app/agent-build-spool
             {{- end }}
             {{- end }}
+        {{- if $oauth.enabled }}
+        - name: oauth-relay
+          image: {{ include "co-cell.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: /app
+          command: [/usr/bin/env, "-i", HOME=/home/debug, /usr/local/bin/node, deploy/box-wrap/oauth-relay.mjs]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - name: oauth-socket
+              mountPath: /run/cocell-oauth
+            - name: oauth-tmp
+              mountPath: /tmp
+            {{- range $dir := list ".lark-cli" ".local/share/lark-cli" ".meegle" }}
+            - name: shared
+              subPath: runtime/debug-homes/{{ $dir }}
+              mountPath: /home/debug/{{ $dir }}
+            {{- end }}
+        {{- end }}
       volumes:
+        {{- if $oauth.enabled }}
+        - name: oauth-socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: oauth-tmp
+          emptyDir: {sizeLimit: 128Mi}
+        {{- end }}
         {{- if $managed }}
         {{- if .Values.cellbox.runtimeNamespace }}
         - name: proxy-identity

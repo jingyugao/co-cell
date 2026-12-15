@@ -22,7 +22,10 @@ export interface RoleCatalog { roles: ToolRole[]; defaultRoleId: string; availab
   /** Native grants and permission hooks remain authoritative for these read commands. */
   managedTools?: { name: string; enabled: boolean }[];
   httpTools?: { name: string; enabled: boolean }[] }
-/** POST /proxy/_cocell/tools/{glab|hindsight}. The socket selects the Box and project.
+/** POST /proxy/_cocell/tools/{glab|hindsight|lark-cli|meegle}. The socket selects the Box and project.
+ * OAuth commands outside the rollout receive 204 with X-CoCell-Tool: native.
+ * POST .../{lark-cli|meegle}/lease streams heartbeats after the request headers.
+ * The protected launcher sends a single completion byte when its child exits.
  * originHost only checks a Git checkout against the configured destination.
  * Returns JSON or the original bytes of GitLab raw files and job traces. */
 export interface ManagedToolCommand { args: string[]; originHost?: string }

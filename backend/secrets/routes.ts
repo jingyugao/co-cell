@@ -6,7 +6,6 @@ import { toolCredentialBootstrap } from '../../protocol/tool-credential-bootstra
 import { TOOL_NAME_PATTERN } from '../../util/tool-secrets.js';
 import { HttpError } from '../../util/errors.js';
 import { RESOURCE_NAME } from '../../protocol/api-resource-types.js';
-import { managedTool } from '../tools/managed.js';
 import type { RoleCatalog } from '../../protocol/secret-types.js';
 const id = z.string().uuid();
 const tool = z.string().trim().regex(TOOL_NAME_PATTERN);
@@ -21,8 +20,8 @@ export function installSecretRoutes(app: Hono, secrets: SecretService, projectEx
     if (!resourceNames) return roles;
     const [availableApiResources, tools] = await Promise.all([resourceNames(), secrets.tools.list()]);
     const httpTools = tools.filter(tool => tool.credentialMode === 'http').map(({ name, enabled }) => ({ name, enabled }));
-    const managedTools = tools.filter(managedTool).map(({ name, enabled }) => ({ name, enabled }));
-    const nativeTools = tools.filter(tool => tool.credentialMode !== 'http' && !managedTool(tool))
+    const managedTools = tools.filter(tool => secrets.tools.managed(tool)).map(({ name, enabled }) => ({ name, enabled }));
+    const nativeTools = tools.filter(tool => tool.credentialMode !== 'http' && !secrets.tools.managed(tool))
       .map(({ name, enabled }) => ({ name, enabled }));
     return { ...roles, availableApiResources, httpTools, managedTools, nativeTools };
   };

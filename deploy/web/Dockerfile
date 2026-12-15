@@ -5,10 +5,12 @@ WORKDIR /app
 COPY --from=oras /bin/oras /usr/local/bin/oras
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git tar util-linux \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git tar util-linux \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
-RUN npm install --global @lark-project/meegle@1.0.20
+RUN npm install --global @lark-project/meegle@1.0.20 @larksuite/cli@1.0.89 \
+  && test -x /usr/local/lib/node_modules/@larksuite/cli/bin/lark-cli \
+  && test -x "/usr/local/lib/node_modules/@lark-project/meegle/bin/meegle-linux-$(node -p process.arch)"
 
 # Fetch registry packages from the lockfile before copying application source.
 # The persistent BuildKit store makes repeated builds work offline when neither

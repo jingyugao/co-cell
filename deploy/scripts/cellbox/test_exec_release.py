@@ -41,7 +41,7 @@ exec /release/bin/node /fixture.mjs
                 self.assertFalse(any(name.startswith(('codex/', 'claude/', 'assets/draft/')) for name in names))
                 required = {'bin/co-cell', 'commands/co-cell', 'protected/cocell-proxy',
                             'product/cocell/api-resource-client.mjs', 'product/cocell/glab-http.mjs',
-                            'product/cocell/lark-http.mjs', 'product/cocell/hindsight-http.mjs',
+                            'product/cocell/lark-http.mjs', 'product/cocell/hindsight-http.mjs', 'product/cocell/oauth-http.mjs',
                             'product/cocell/protected-tool.mjs', 'product/cocell/tool-client.mjs'}
                 self.assertFalse(required - names, required - names)
                 archive.extractall(release, filter='data')
@@ -83,7 +83,7 @@ exec /release/protected/cocell-proxy --dynamic cocell_tool "$@"
                         else:
                             self.assertFalse((home / folder).exists())
                     self.assertEqual((home / '.cocell-harness').readlink(), Path('/previous-release' if existing else '/release'))
-                    self.assertEqual((home / 'result').read_text(), 'allowed,denied,glab')
+                    self.assertEqual((home / 'result').read_text(), 'allowed,denied,glab,meegle')
 
 
 # Stand in for the vendor exec-server. Run a real login shell after the launcher signals readiness.
@@ -109,12 +109,19 @@ const server = createServer(async (request, response) => {
     if (args[1] === 'user') return response.end('{"id":42}');
     return response.writeHead(403).end();
   }
+  if (request.url === '/proxy/_cocell/tools/meegle') {
+    const {args} = JSON.parse(data);
+    if (args.at(-1) === '12') return response.end('{"id":12}');
+    if (args.at(-1) === '13') return response.writeHead(204, { 'X-CoCell-Tool': 'native' }).end();
+    return response.writeHead(403).end();
+  }
   assert.equal(request.url, '/api/tool-runtime/authorize');
   const { boxId, tool, args } = JSON.parse(data);
   assert.equal(boxId, 'fixture-box');
-  assert.deepEqual(args, tool === 'glab' ? ['mr', 'list'] : ['one argument']);
+  if (tool === 'meegle') assert.equal(args.at(-1), '13');
+  else assert.deepEqual(args, tool === 'glab' ? ['mr', 'list'] : ['one argument']);
   calls.push(tool);
-  if (tool !== 'allowed' && tool !== 'glab') return response.writeHead(403).end();
+  if (tool !== 'allowed' && tool !== 'glab' && tool !== 'meegle') return response.writeHead(403).end();
   response.end(JSON.stringify({ tool, args, home: '/home/debug',
     execution: { executable: '/usr/bin/printf', args: ['%s'], env: {}, timeoutMs: 1000 } }));
 });
@@ -126,7 +133,7 @@ try {
   mkdirSync(shared + '/runtime', { recursive: true });
   mkdirSync(shared + '/tools/current', { recursive: true });
   writeFileSync(shared + '/runtime/api-proxy-origin', 'http://127.0.0.1:39001');
-  writeFileSync(shared + '/tools/current/catalog.json', JSON.stringify([{name:'glab-http', httpResource:'glab-http'}, {name:'glab', managed:true}]));
+  writeFileSync(shared + '/tools/current/catalog.json', JSON.stringify([{name:'glab-http', httpResource:'glab-http'}, {name:'glab', managed:true}, {name:'meegle', managed:true}]));
   server.listen(39001, '127.0.0.1');
   while (!existsSync('/tmp/ready')) await delay(10);
   const run = (shell, ...args) => new Promise(resolve => {
@@ -149,6 +156,10 @@ try {
   assert.notEqual(rejected.code, 0);
   assert.match(rejected.output, /HTTP 403/);
   assert.deepEqual(await run('-c', 'glab', 'mr', 'list'), { code: 0, output: 'mrlist' });
+  const query = ['meegle', 'workitem', 'get', '--project-key', 'demo', '--work-item-id'];
+  assert.deepEqual(await run('-lc', ...query, '12'), { code: 0, output: '{"id":12}' });
+  assert.equal((await run('-c', ...query, '13')).code, 0);
+  assert.match((await run('-c', ...query, '14')).output, /HTTP 403/);
   writeFileSync('/home/agent/result', calls.join(','));
 } catch (error) {
   writeFileSync('/home/agent/failed', String(error.stack));

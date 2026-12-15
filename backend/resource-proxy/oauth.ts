@@ -1,6 +1,7 @@
 import { request, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { managedOAuthArgs } from '../../deploy/box-wrap/oauth-http.mjs';
+import { join } from 'node:path';
+import { decodeCliResult } from '../../deploy/box-wrap/cli-gateway.mjs';
 import type { DynamicToolInput } from '../../protocol/tool-types.js';
 import { oauthTool } from '../tools/managed.js';
 import type { ToolAuthorization } from '../../protocol/secret-types.js';
@@ -11,10 +12,10 @@ import type { SecretService } from '../secrets/service.js';
 const unavailable = () => new HttpError(503, '原生认证服务暂不可用');
 
 /** One shared native identity per tool. Old releases and system callers use
- * the same lock via the protected launcher, independently of the read rollout. */
+ * the same lock via the protected launcher, independently of the CLI gateway rollout. */
 export class OAuthRelay {
   private readonly pending = new Set<string>();
-  constructor(private coordinator: SharedCoordinator, private socketPath: string, private projects: ReadonlySet<string>,
+  constructor(private coordinator: SharedCoordinator, private socketDirectory: string, private projects: ReadonlySet<string>,
     private packages: Record<'lark-cli' | 'meegle', string>) {
     if (!['lark-cli', 'meegle'].every(name => /^[a-f0-9]{64}$/.test(packages[name as keyof typeof packages])))
       throw new Error('OAuth relay requires both verified package versions');
@@ -22,6 +23,7 @@ export class OAuthRelay {
   matches(tool: DynamicToolInput) {
     return (tool.name === 'lark-cli' || tool.name === 'meegle') && tool.packageVersion === this.packages[tool.name] && oauthTool(tool);
   }
+  forwards(project: string) { return this.projects.has('*') || this.projects.has(project); }
   get forwarding() { return this.projects.size > 0; }
 
   async exclusive<T>(tool: string, action: (signal: AbortSignal) => Promise<T>, signal = new AbortController().signal) {
@@ -51,25 +53,27 @@ export class OAuthRelay {
   }
 
   async handle(secrets: SecretService, box: string, project: string, tool: string, args: string[],
-    native: boolean, response: ServerResponse, signal: AbortSignal) {
-    if (!native && !managedOAuthArgs(tool, args)) throw new HttpError(400, '不支持此只读命令');
+    action: 'legacy' | 'run' | 'lease', response: ServerResponse, signal: AbortSignal) {
     const authorize = async () => {
       try { return await secrets.authorize(box, tool, args, '', project); }
       catch (error) { throw new HttpError(error instanceof HttpError ? error.status : 503, '工具未获授权或配置不可用'); }
     };
     // Reject before contending for a lock. Only script-free definitions are eligible.
     const initial = await authorize();
-    if (!native && !this.projects.has('*') && !this.projects.has(project)) {
+    // Older clients expect a business JSON response. Return them to the
+    // protected broker, which now hands them the same CLI gateway client.
+    if (action === 'legacy' || (action === 'run' && !this.forwards(project))) {
       response.writeHead(204, { 'X-CoCell-Tool': 'native', 'Cache-Control': 'no-store' }).end();
       return;
     }
+    if (action === 'lease' && this.forwards(project)) throw new HttpError(403, '此项目已切换到 CLI 网关');
     await this.exclusive(tool, async held => {
       // Grants or the original package may have changed while waiting.
       const auth = await authorize();
       held.throwIfAborted();
       if (JSON.stringify(initial.execution) !== JSON.stringify(auth.execution)) throw unavailable();
-      if (native) return hold(response, held, auth.execution.timeoutMs);
-      const bytes = await readTool(this.socketPath, auth, held);
+      if (action === 'lease') return hold(response, held, auth.execution.timeoutMs);
+      const bytes = await runTool(join(this.socketDirectory, tool, 'relay.sock'), auth, held);
       held.throwIfAborted();
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       response.end(bytes);
@@ -97,13 +101,13 @@ async function hold(response: ServerResponse, signal: AbortSignal, timeout: numb
   }
 }
 
-async function readTool(socketPath: string, { tool, args, execution }: ToolAuthorization, held: AbortSignal) {
+async function runTool(socketPath: string, { tool, args, execution }: ToolAuthorization, held: AbortSignal) {
   const { timeoutMs, env } = execution;
   const signal = AbortSignal.any([held, AbortSignal.timeout(timeoutMs + 1000)]);
   const body = Buffer.from(JSON.stringify({ tool, args, timeoutMs, user: env.USER }));
   try {
     const response = await new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
-      request({ socketPath, method: 'POST', path: '/read', signal, agent: false,
+      request({ socketPath, method: 'POST', path: '/run', signal, agent: false,
         headers: { 'content-type': 'application/json', 'content-length': body.length } }, resolve)
         .once('error', reject).end(body);
     });
@@ -114,11 +118,11 @@ async function readTool(socketPath: string, { tool, args, execution }: ToolAutho
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of response) {
-      if ((size += chunk.length) > 4 * 1024 * 1024) throw unavailable();
+      if ((size += chunk.length) > 2 * 1024 * 1024) throw unavailable();
       chunks.push(chunk);
     }
     const bytes = Buffer.concat(chunks);
-    JSON.parse(bytes.toString('utf8'));
+    decodeCliResult(JSON.parse(bytes.toString('utf8')));
     return bytes;
-  } catch { throw new HttpError(signal.aborted ? 504 : 502, '托管工具查询失败'); }
+  } catch { throw new HttpError(signal.aborted ? 504 : 502, 'CLI 网关调用失败'); }
 }

@@ -361,18 +361,20 @@ test('managed recall rejects a denied bank or missing hook before touching the H
   assert.equal(reads, 1);
 });
 
-test('OAuth relay checks the caller, serializes old native and HTTP users and never falls back on failure', async t => {
+test('CLI gateway routes old and new callers once, preserves argv and exits, and keeps native leases outside rollout', async t => {
   const { createServer } = await import('node:http');
   const { spawn } = await import('node:child_process');
-  const { text } = await import('node:stream/consumers');
+  const { text, buffer } = await import('node:stream/consumers');
   const { MemoryCoordinator } = await import('../infra/storage/coordination.js');
   const { OAuthRelay } = await import('../resource-proxy/oauth.js');
   const { createResourceProxy } = await import('../resource-proxy/proxy.js');
   const shared = new MemoryCoordinator();
   const projects = new Set<string>();
-  const socket = join(tmpdir(), randomUUID() + '.sock');
+  const sockets = await mkdtemp(join(tmpdir(), 'cli-'));
+  t.after(() => rm(sockets, { recursive: true, force: true }));
+  await mkdir(join(sockets, 'meegle'));
   const pins = { 'lark-cli': 'a'.repeat(64), meegle: 'b'.repeat(64) };
-  const oauth = new OAuthRelay(shared, socket, projects, pins);
+  const oauth = new OAuthRelay(shared, sockets, projects, pins);
   const { service, tools, toolRoot, projectId, definitions } = fixture([], oauth);
   t.after(() => rm(toolRoot, { recursive: true, force: true }));
   await tools.init();
@@ -383,18 +385,22 @@ test('OAuth relay checks the caller, serializes old native and HTTP users and ne
   const tool = 'meegle';
   await tools.save(definition(tool, { packageVersion: pkg.version, executable: 'meegle.mjs', env: { USER: 'fixture' },
     credentialPath: '.meegle/config.json', credentialPaths: ['.meegle'] }));
-  const args = ['workitem', 'get', '--project-key', 'demo', '--work-item-id', '12'];
+  const args = ['new-command', '', 'a b', '--output', 'X', '--', '中文 $HOME'];
   const role = await service.roles.save({ name: 'Readers', permissions: [{ tool, enabled: true }] });
   await service.registerRuntime('caller', projectId, 1);
-  let calls = 0;
-  const output = '{ "ok": true }\n';
+  const calls: string[][] = [];
+  const output = { stdout: Buffer.from([255, 0, 12]).toString('base64'), stderr: Buffer.from('cli error').toString('base64'), exitCode: 29 };
   const runner = createServer(async (req, res) => {
-    ++calls;
     assert.equal(await shared.tryAcquire('oauth:meegle'), null);
-    assert.equal(req.url, '/read');
-    assert.deepEqual(JSON.parse(await text(req)), { tool, args, timeoutMs: 20_000, user: 'fixture' });
-    res.writeHead(calls === 1 ? 200 : 502, { 'content-type': 'application/json' }).end(calls === 1 ? output : 'sensitive');
-  }).listen(socket);
+    assert.equal(req.url, '/run');
+    const input = JSON.parse(await text(req));
+    assert.deepEqual(input, { tool, args: input.args, timeoutMs: 20_000, user: 'fixture' });
+    calls.push(input.args);
+    res.setHeader('content-type', 'application/json');
+    if (calls.length === 4) return res.writeHead(502).end('sensitive');
+    if (calls.length === 5) return res.end(JSON.stringify({ ...output, exitCode: -1 }));
+    res.end(JSON.stringify(output));
+  }).listen(join(sockets, 'meegle', 'relay.sock'));
   t.after(() => runner.close());
   const server = createServer(createResourceProxy({
     projectForBox: async () => projectId, available: async () => [], upstream: async () => { throw new Error(); },
@@ -404,7 +410,7 @@ test('OAuth relay checks the caller, serializes old native and HTTP users and ne
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const origin = 'http://127.0.0.1:' + address.port;
-  const post = (body: object, path = '') => fetch(origin + '/proxy/_cocell/tools/meegle' + path, {
+  const post = (body: object, path = '/run') => fetch(origin + '/proxy/_cocell/tools/meegle' + path, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   assert.equal((await fetch(origin + '/proxy/_cocell/tools/meegle/lease', {
@@ -415,13 +421,7 @@ test('OAuth relay checks the caller, serializes old native and HTTP users and ne
   const skipped = await post({ args });
   assert.equal(skipped.status, 204);
   assert.equal(skipped.headers.get('x-cocell-tool'), 'native');
-  projects.add(projectId);
-  assert.equal((await post({ args, tool: 'lark-cli' })).status, 400);
-  assert.equal((await post({ args: [...args, '--output', 'file'] })).status, 400);
-  assert.equal(calls, 0);
-
-  // Launch the exact immutable wrapper from the legacy authorization, only
-  // remapping fixture mounts. An old client can still run non-relayed commands.
+  // Launch the exact immutable wrapper, only remapping fixture mounts.
   const auth = await service.authorize('caller', tool, ['auth', 'status']);
   assert.equal(auth.execution.executable, 'node');
   const preload = `import fs from 'node:fs/promises'; import { syncBuiltinESMExports } from 'node:module';
@@ -429,21 +429,40 @@ test('OAuth relay checks the caller, serializes old native and HTTP users and ne
     fs.readFile = (path, ...args) => path === '/var/lib/cellbox/shared/runtime/api-proxy-origin'
       ? Promise.resolve('${origin}') : read(path, ...args);
     syncBuiltinESMExports();`;
-  const launch = () => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload),
-    ...auth.execution.args.map(arg => arg.replace('/var/lib/cellbox/shared', toolRoot)), ...auth.args], { detached: true, timeout: 7000 });
+  const launch = (setup = auth) => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload),
+    ...setup.execution.args.map(arg => arg.replace('/var/lib/cellbox/shared', toolRoot)), ...setup.args], { detached: true, timeout: 7000 });
   const child = launch();
   const closed = once(child, 'close');
   const [line] = await once(child.stdout, 'data');
   assert.deepEqual(JSON.parse(line.toString()), ['auth', 'status']);
   assert.equal(await shared.tryAcquire('oauth:meegle'), null);
+  projects.add(projectId);
   const read = post({ args });
   child.stdin.end();
   assert.equal((await closed)[0], 0);
   assert.equal(await text(child.stderr), '');
-  assert.equal(await (await read).text(), output);
+  assert.deepEqual(await (await read).json(), output);
+  for (const bad of [{ args, tool: 'lark-cli' }, { args, cwd: '/' }, { args, env: {} }, { args, originHost: 'foo' },
+    { args: Array(33).fill('') }, { args: ['a\0b'] }, { args: ['中'.repeat(2800)] }])
+    assert.equal((await post(bad)).status, 400);
+  assert.deepEqual(await (await post({ args: [] })).json(), output);
+  assert.equal((await fetch(origin + '/proxy/_cocell/tools/meegle/lease', {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: '.',
+  })).status, 403, 'a migrated project cannot obtain a native lease');
+  const legacy = await post({ args }, '');
+  assert.equal(legacy.status, 204);
+  assert.equal(legacy.headers.get('x-cocell-tool'), 'native');
+  const viaBroker = await service.authorize('caller', tool, args);
+  const old = launch(viaBroker);
+  const [status, stdout, stderr] = await Promise.all([once(old, 'close'), buffer(old.stdout), text(old.stderr)]);
+  assert.equal(status[0], output.exitCode);
+  assert.equal(stdout.toString('base64'), output.stdout);
+  assert.equal(stderr, 'cli error');
+  assert.deepEqual(calls, [args, [], args]);
   const failed = await post({ args });
   assert.equal(failed.status, 502);
   assert.doesNotMatch(await failed.text(), /sensitive/);
+  assert.equal((await post({ args })).status, 502);
   await service.roles.assign(projectId, null);
   assert.equal((await post({ args })).status, 403);
   await service.roles.assign(projectId, role.id);
@@ -453,8 +472,12 @@ test('OAuth relay checks the caller, serializes old native and HTTP users and ne
   pins.meegle = pkg.version;
   definitions.get(tool)!.permissionScriptId = randomUUID();
   assert.equal((await post({ args })).status, 403);
-  assert.equal(calls, 2);
+  assert.equal(calls.length, 5);
+  projects.delete(projectId);
   delete definitions.get(tool)!.permissionScriptId;
+  const stale = launch(viaBroker);
+  assert.equal((await once(stale, 'close'))[0], 1, 'a stale gateway launcher must not dispatch twice after a rollout change');
+  assert.equal(calls.length, 5);
   const interrupted = launch();
   const exited = once(interrupted, 'close');
   await once(interrupted.stdout, 'data');

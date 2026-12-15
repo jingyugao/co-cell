@@ -101,3 +101,28 @@ test('real CLI relays only to the authorized resource, with no credential or nat
   await assert.rejects(cli(['glab-http', 'mr', 'list', '-R', 'team/repo']), /HTTP 403/);
   assert.equal(calls, 12);
 });
+
+test('managed reads bind the peer, preserve raw bytes and never accept an upstream or Box from the client', async t => {
+  const bytes = Buffer.from([0, 1, 2, 255, 254, 10]);
+  let requests = 0;
+  const proxy = createServer(createResourceProxy({
+    projectForBox: async box => { assert.equal(box, 'peer'); return 'project'; },
+    available: async () => [],
+    upstream: async () => assert.fail('must not use a same-named API resource'),
+  }, async () => 'peer', undefined, async (box, project, tool, args, _signal, host) => {
+    requests++;
+    assert.deepEqual([box, project, tool, args, host], ['peer', 'project', 'glab', ['api', 'projects/42/jobs/34/trace'], 'git.example']);
+    return bytes;
+  }));
+  const url = await listen(proxy) + '/proxy/_cocell/tools/glab';
+  t.after(() => proxy.close());
+  const call = (extra = {}) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ args: ['api', 'projects/42/jobs/34/trace'], originHost: 'git.example', ...extra }) });
+  assert.equal((await call({ boxId: 'other' })).status, 400);
+  assert.equal((await call({ endpoint: 'https://other.invalid' })).status, 400);
+  assert.equal((await fetch(url)).status, 405);
+  const result = await call();
+  assert.equal(result.headers.get('content-type'), 'application/octet-stream');
+  assert.deepEqual(Buffer.from(await result.arrayBuffer()), bytes);
+  assert.equal(requests, 1);
+});

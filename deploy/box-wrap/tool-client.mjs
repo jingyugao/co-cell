@@ -62,11 +62,13 @@ if (builtin === 'serve') {
   }
 } else {
   const tool = name === 'help' ? input[0] : name;
-  const relay = tool && readCatalog().find(item => item?.name === tool && item.httpResource === tool);
-  if (relay) {
+  const entry = tool && readCatalog().find(item => item?.name === tool);
+  if (entry && (entry.httpResource === tool || (entry.managed && name !== 'help'))) {
     try {
-      const { runHttpTool } = await import('./api-resource-client.mjs');
-      await runHttpTool(tool, name === 'help' ? ['--help'] : input, ['mr', 'issue'].includes(input[0]) ? nativeExecutable('git') : undefined);
+      const { runHttpTool, runManagedTool } = await import('./api-resource-client.mjs');
+      const git = ['glab', 'glab-http'].includes(tool) ? nativeExecutable('git') : undefined;
+      if (entry.httpResource === tool) await runHttpTool(tool, name === 'help' ? ['--help'] : input, git);
+      else if (!await runManagedTool(tool, input, git)) runDynamicTool(name, input);
     } catch (error) {
       console.error(error.message);
       process.exitCode = 1;

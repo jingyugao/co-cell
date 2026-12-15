@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { ToolAuthorization, ToolCatalogEntry } from '../../protocol/secret-types.js';
 import { toolCredentialBootstrap, type ToolCredentialBootstrapRequest } from '../../protocol/tool-credential-bootstrap.mjs';
 import { HttpError } from '../../util/errors.js';
+import { managedTool } from '../tools/managed.js';
 import type { DynamicTools } from '../tools/service.js';
 import { ToolScripts } from '../tools/scripts.js';
 import { ToolCredentialFiles } from '../tools/credentials.js';
@@ -133,12 +134,14 @@ export class SecretService {
     return this.repository.registerRuntime(boxId, projectId, generation);
   }
   /** Checks current grants and scripts without reading any credential contents. */
-  async authorize(boxId: string, tool: string, args: string[], peer = ''): Promise<ToolAuthorization> {
+  async authorize(boxId: string, tool: string, args: string[], peer = '', managedProjectId?: string): Promise<ToolAuthorization> {
     const identity = await this.repository.runtime(boxId);
     if (!identity) throw new HttpError(404, 'Box 未绑定项目');
     const definition = await this.tools.get(toolName(tool));
     if (!definition) throw new HttpError(404, '工具未注册或已删除');
     if (!definition.enabled) throw new HttpError(403, '此工具已停用');
+    if (managedProjectId !== undefined && (identity.projectId !== managedProjectId || !managedTool(definition)))
+      throw new HttpError(403, '此项目或工具不支持托管请求');
     // A stale release must never fall back to HOME credentials after migration.
     if (definition.credentialMode === 'http' && !(tool === 'meegle' && systemMeegleRead(args) &&
         await this.isSystemBox?.(identity.projectId, boxId, peer)))

@@ -18,6 +18,13 @@ export interface ToolRole { id: string; name: string; permissions: ToolPermissio
 /** Omit apiResources on update to preserve the role's existing proxy grants. */
 export interface ToolRoleInput { name: string; permissions: ToolPermission[]; apiResources?: string[]; expectedUpdatedAt?: string }
 export interface RoleCatalog { roles: ToolRole[]; defaultRoleId: string; availableApiResources?: string[];
+  nativeTools?: { name: string; enabled: boolean }[];
+  /** Native grants and permission hooks remain authoritative for these read commands. */
+  managedTools?: { name: string; enabled: boolean }[];
   httpTools?: { name: string; enabled: boolean }[] }
+/** POST /proxy/_cocell/tools/{glab|hindsight}. The socket selects the Box and project.
+ * originHost only checks a Git checkout against the configured destination.
+ * Returns JSON or the original bytes of GitLab raw files and job traces. */
+export interface ManagedToolCommand { args: string[]; originHost?: string }
 export interface ProjectRoleAssignment { roleId: string | null }
 export interface ProjectRoleState extends ProjectRoleAssignment { permissions: ToolPermission[]; apiResources?: string[] }

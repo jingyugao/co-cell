@@ -32,3 +32,21 @@ test('serve delegates credential setup only when explicitly requested', () => {
     assert.equal(result.stdout, output);
   }
 });
+
+test('managed glab claims only compatible, fixed GET routes, leaving other commands native', async () => {
+  const { managedGlabPath } = await import('./glab-http.mjs');
+  for (const endpoint of ['user', 'projects/team%2Fsub%2Frepo', 'projects/22/pipelines?ref=main&per_page=10',
+    'projects/22/pipelines/12/jobs?scope[]=failed', 'projects/22/jobs/17/trace', 'projects/22/merge_requests/4',
+    'projects/22/repository/tree?path=src&recursive=true', 'projects/22/repository/branches/feat%2Fx',
+    'projects/team%2Frepo/repository/files/src%2Fapp.ts/raw?ref=feature%2Fx']) {
+    assert.equal(managedGlabPath(['api', endpoint]), '/' + endpoint);
+    assert.equal(managedGlabPath(['api', '-X', 'GET', '/' + endpoint]), '/' + endpoint);
+  }
+  for (const args of [['mr', 'list'], ['auth', 'status'], ['api', 'user', '--hostname', 'other.invalid'],
+    ['api', 'user', '--jq', '.id'], ['api', 'user', '-X', 'POST'], ['api', 'projects/22/jobs', '--paginate'],
+    ['api', 'projects/22/jobs?private_token=fixture'], ['api', 'projects/22/jobs/17/retry'],
+    ['api', 'projects/22/repository/files/..%2Fsecret/raw'], ['api', 'projects/a%252Fb/repository/tree'],
+    ['api', 'projects/22/repository/files/a%252fsecret/raw'], ['api', 'https://other.invalid/api/v4/user']]) {
+    assert.equal(managedGlabPath(args), undefined);
+  }
+});

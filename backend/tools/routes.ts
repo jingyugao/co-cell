@@ -20,7 +20,7 @@ const input = z.object({
   args: z.array(z.string().max(8192)).max(32), env: z.record(z.string().max(128), z.string().max(8192)).refine(value => Object.keys(value).length <= 64, '环境变量最多 64 项'),
   credentialPath: z.string().min(1).max(256).nullish().transform(value => value ?? undefined),
   credentialPaths: z.array(z.string().min(1).max(256)).max(16).optional(),
-  credentialMode: z.enum(['shared', 'named']).optional(),
+  credentialMode: z.enum(['shared', 'named', 'http']).optional(),
   credentialExcludedPaths: z.array(z.string().min(1).max(256)).max(16).optional(),
   credentialContext: z.object({ identity: identity.optional(), targetIdentity: identity.optional() }).strict().optional(),
   permissionScriptId: scriptId, credentialParseScriptId: scriptId, credentialSaveScriptId: scriptId,

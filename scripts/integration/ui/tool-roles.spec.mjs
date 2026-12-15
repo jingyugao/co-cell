@@ -8,7 +8,7 @@ const tool = (name, credentials, defaultCredential) => credentials
 
 async function openRoles(page) {
   await page.goto('/#connections');
-  await page.getByRole('tab', { name: '工具角色', exact: true }).click();
+  await page.getByRole('tab', { name: '角色权限', exact: true }).click();
 }
 
 test('roles configure generic tool switches and named credentials from the catalog', async ({ page, ui }) => {

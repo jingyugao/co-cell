@@ -1,32 +1,133 @@
+import { spawnSync } from 'node:child_process';
+import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { get as httpGet } from 'node:http';
-import { get as httpsGet } from 'node:https';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { parseArgs } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 
-export const resourceUsage = 'Usage: co-cell api list\n       co-cell api get <resource> [/<path>?<query>]';
+export const resourceUsage = `Usage: co-cell api list
+       co-cell api get <resource> [/<path>?<query>]
+       co-cell api request <resource> METHOD /path [--input FILE|- | --data JSON] [--params JSON]`;
+const apiUsage = 'api METHOD /path [--input FILE|- | --data JSON] [--params JSON]';
+const glabUsage = name => `api PATH [-X METHOD] [--input FILE|-] [-f KEY=VALUE] [-F KEY=VALUE]
+       co-cell ${name} mr view ID [-R GROUP/PROJECT]`;
+const isGlab = name => name === 'glab' || name === 'glab-http';
+export function httpToolUsage(name) {
+  return 'Usage: co-cell ' + name + ' ' + (isGlab(name) ? glabUsage(name) : apiUsage) +
+    '\nHTTP relay returns the raw API response. Native CLI options and authentication commands are unavailable.';
+}
+
+function parse(args, options) {
+  try { return parseArgs({ args, options, allowPositionals: true }); }
+  catch { throw new Error('Unsupported HTTP relay options. See co-cell help <tool>.'); }
+}
+
+const string = { type: 'string' };
+function json(value) {
+  try { return JSON.parse(value); } catch { throw new Error('Expected JSON input'); }
+}
+function withQuery(path, params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Expected a JSON object for query parameters');
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value && typeof value === 'object') throw new Error('Expected scalar query parameters');
+    query.append(key, String(value));
+  }
+  return query.size ? path + (path.includes('?') ? '&' : '?') + query : path;
+}
 
 export async function runResourceCommand(args) {
-  const [action, name, suffix = '/', ...extra] = args;
-  if (!action || ['help', '-h', '--help'].includes(action)) {
-    console.log(resourceUsage);
-    return;
-  }
+  const [action, name, ...rest] = args;
+  if (!action || ['help', '-h', '--help'].includes(action)) return console.log(resourceUsage);
+  if (action === 'list' && args.length === 1) return send('GET', '/proxy');
+  if (action === 'get' && rest.length <= 1) return request(name, 'GET', rest[0] ?? '/');
+  if (action === 'request') return runApi(name, rest);
+  throw new Error(resourceUsage);
+}
 
-  let path;
-  if (action === 'list' && args.length === 1) path = '/proxy';
-  else if (action === 'get' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name ?? '') && !extra.length &&
-      suffix.startsWith('/') && !suffix.startsWith('//') && !/[#\\\u0000-\u0020\u007f]/.test(suffix)) {
-    path = '/proxy/' + name + suffix;
-  } else {
-    throw new Error(resourceUsage);
+function runApi(name, args) {
+  const { positionals, values } = parse(args, { data: string, params: string, input: string });
+  if (positionals.length !== 2 || (values.data !== undefined && values.input !== undefined)) throw new Error(resourceUsage);
+  const [method, path] = positionals;
+  if (values.data === '-' || values.data?.startsWith('@')) {
+    values.input = values.data === '-' ? '-' : values.data.slice(1);
+    delete values.data;
   }
+  if (values.data !== undefined) json(values.data);
+  return request(name, method, values.params === undefined ? path : withQuery(path, json(values.params)), values);
+}
 
+function originProject(git) {
+  const result = git && spawnSync(git, ['remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 3000, maxBuffer: 8192 });
+  const remote = result?.status === 0 ? result.stdout.trim() : '';
+  const match = /^(?:[a-z]+:\/\/[^/]+\/|[^/:]+:)(.+)$/.exec(remote);
+  return match?.[1].replace(/\.git$/, '');
+}
+
+export async function runHttpTool(name, args, git) {
+  const usage = httpToolUsage(name);
+  if (!args.length || ['-h', '--help', 'help'].includes(args[0])) return console.log(usage);
+  if (!isGlab(name)) {
+    if (args[0] !== 'api') throw new Error(usage);
+    return runApi(name, args.slice(1));
+  }
+  if (args[0] === 'mr' && args[1] === 'view') {
+    const { positionals, values } = parse(args.slice(2), { repo: { ...string, short: 'R' } });
+    const project = values.repo ?? originProject(git);
+    if (positionals.length !== 1 || !/^[1-9]\d*$/.test(positionals[0]) ||
+        !project || !/^[\w.-]+(?:\/[\w.-]+)+$/.test(project)) throw new Error(usage);
+    return request(name, 'GET', '/projects/' + encodeURIComponent(project) + '/merge_requests/' + positionals[0]);
+  }
+  if (args[0] !== 'api') throw new Error(usage);
+  const { positionals, values } = parse(args.slice(1), { method: { ...string, short: 'X' }, input: string,
+    'raw-field': { ...string, short: 'f', multiple: true }, field: { ...string, short: 'F', multiple: true } });
+  if (positionals.length !== 1) throw new Error(usage);
+  let path = positionals[0].replace(/^\/?/, '/');
+  const fields = Object.create(null);
+  for (const type of ['raw-field', 'field']) {
+    for (const field of values[type] ?? []) {
+      const match = /^([\w.-]+)=([\s\S]*)$/.exec(field);
+      if (!match || Object.hasOwn(fields, match[1])) throw new Error(usage);
+      const [, key, value] = match;
+      if (type === 'field' && value.startsWith('@')) throw new Error('Use --input to upload a file');
+      fields[key] = type === 'field' && /^(?:true|false|null|-?(?:0|[1-9]\d*))$/.test(value) ? json(value) : value;
+    }
+  }
+  const hasFields = Object.keys(fields).length > 0;
+  const method = values.method?.toUpperCase() ?? (values.input !== undefined || hasFields ? 'POST' : 'GET');
+  const query = method === 'GET' || values.input !== undefined;
+  if (hasFields && query) path = withQuery(path, fields);
+  return request(name, method, path, { input: values.input, data: hasFields && !query ? JSON.stringify(fields) : undefined });
+}
+
+async function request(name, method, path, { input, data } = {}) {
+  method = method.toUpperCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name ?? '') ||
+      !['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'].includes(method) ||
+      !path.startsWith('/') || path.startsWith('//') || /[#\\\u0000-\u0020\u007f]/.test(path)) throw new Error(resourceUsage);
+  if (['GET', 'HEAD'].includes(method) && (input !== undefined || data !== undefined))
+    throw new Error('GET and HEAD do not accept input. Use --params for query parameters.');
+  let body = data === undefined ? undefined : Buffer.from(data);
+  if (input !== undefined) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of input === '-' ? process.stdin : createReadStream(input)) {
+      if ((size += chunk.length) > 16 * 1024 * 1024) throw new Error('Input exceeds 16 MiB');
+      chunks.push(chunk);
+    }
+    body = Buffer.concat(chunks);
+  }
+  return send(method, '/proxy/' + name + path, body);
+}
+
+async function send(method, path, body) {
   const origin = await readProxyOrigin();
-  // The proxy resolves the project from the Sandbox connection's source IP.
-  const get = origin.protocol === 'https:' ? httpsGet : httpGet;
+  const dispatch = origin.protocol === 'https:' ? httpsRequest : httpRequest;
   const signal = AbortSignal.timeout(65_000);
+  const headers = { accept: 'application/json', ...(body && { 'content-type': 'application/json', 'content-length': body.length }) };
   const response = await new Promise((resolve, reject) => {
-    get(origin, { path, agent: false, signal, headers: { accept: 'application/json' } }, resolve).once('error', reject);
+    dispatch(origin, { method, path, agent: false, signal, headers }, resolve).once('error', reject).end(body);
   });
   const status = response.statusCode ?? 0;
   if (status < 200 || status >= 300) {

@@ -1,4 +1,7 @@
-/** Operator-managed tool definitions. Credential values remain in native HOME files. */
+export const HTTP_TOOL_NAMES = ['glab', 'lark-cli', 'meegle', 'hindsight',
+  'glab-http', 'lark-cli-http', 'meegle-http', 'hindsight-http'] as const;
+
+/** Operator-managed tool definitions. HTTP mode uses the same-named API resource and its independent role grants. */
 export interface DynamicToolInput {
   name: string;
   description: string;
@@ -14,7 +17,7 @@ export interface DynamicToolInput {
   /** Files or directories relative to the tool's debug HOME. */
   credentialPaths?: string[];
   /** Named mode discovers names through the Load hook and requires a selected name from the permission hook. */
-  credentialMode?: 'shared' | 'named';
+  credentialMode?: 'shared' | 'named' | 'http';
   /** Relative paths excluded from credential snapshots, such as CLI caches. */
   credentialExcludedPaths?: string[];
   /** Operator-declared metadata for native credential hooks; never passed to permission hooks. */

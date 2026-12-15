@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { HTTP_TOOL_NAMES } from '../../protocol/tool-types.js';
 import type { DynamicToolCreateInput, DynamicToolExecution, DynamicToolInput } from '../../protocol/tool-types.js';
 import { MAX_TOOL_TIMEOUT_MS, validateDynamicToolExecution } from '../../util/dynamic-tool-config.mjs';
 import { HttpError } from '../../util/errors.js';
@@ -45,8 +46,13 @@ export class DynamicTools {
     if (['api', 'co-cell', 'help', 'tool', 'cellbox-container-agent'].includes(input.name))
       throw new HttpError(400, '此名称由内置工具保留，请使用其他工具名');
     if (input.credentialPath) credentialPath(input.credentialPath);
-    if (input.credentialMode !== undefined && !['shared', 'named'].includes(input.credentialMode))
+    if (input.credentialMode !== undefined && !['shared', 'named', 'http'].includes(input.credentialMode))
       throw new HttpError(400, '凭据模式无效');
+    if (input.credentialMode === 'http') {
+      if (!HTTP_TOOL_NAMES.some(name => name === input.name)) throw new HttpError(400, '此工具不支持 HTTP 中转');
+      if ((await this.get(input.name))?.credentialMode === 'named')
+        throw new HttpError(409, '请先检查并移除命名凭据授权，再从共享模式切换到 HTTP 中转');
+    }
     if (input.credentialMode === 'named') {
       if (!input.credentialPath || !input.credentialParseScriptId || !input.permissionScriptId)
         throw new HttpError(400, '多凭据模式需要主配置路径、Load hook 和权限脚本');
@@ -92,6 +98,8 @@ export class DynamicTools {
   }
   save(input: DynamicToolInput, version?: number) {
     return this.serial(async () => {
+      if (version !== undefined && input.credentialMode === undefined && (await this.get(input.name))?.credentialMode === 'http')
+        throw new HttpError(409, '请明确选择凭据模式，不能隐式退出 HTTP 中转');
       await this.validate(input);
       const saved = await this.repository.save(input, version);
       await this.publish();
@@ -109,7 +117,8 @@ export class DynamicTools {
   /** Definitions are loaded afresh under the shared lock; restarts never reset operator changes. */
   private async publish() {
     const tools = (await this.repository.list()).filter(tool => tool.enabled);
-    const catalog = JSON.stringify(tools.map(({ name, description, instructions }) => ({ name, description, instructions })));
+    const catalog = JSON.stringify(tools.map(({ name, description, instructions, credentialMode }) =>
+      ({ name, description, instructions, ...(credentialMode === 'http' && { httpResource: name }) })));
     const files = [{ path: 'catalog.json', content: catalog, mode: 0o644 }, ...tools.map(tool => ({
       path: `bin/${tool.name}`, mode: 0o755,
       content: `#!/bin/sh\nexec "${"$"}{COCELL_HARNESS_BIN:?CoCell Harness is unavailable}/co-cell" '${tool.name}' "$@"\n`,

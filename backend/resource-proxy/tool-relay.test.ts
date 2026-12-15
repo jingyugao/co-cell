@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { text } from 'node:stream/consumers';
+import test from 'node:test';
+import { HTTP_TOOL_NAMES } from '../../protocol/tool-types.js';
+import { HttpError } from '../../util/errors.js';
+import { createResourceProxy } from './proxy.js';
+
+async function listen(server: Server) {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  return 'http://127.0.0.1:' + address.port;
+}
+
+test('real CLI relays only to the authorized resource, with no credential or native fallback on errors', async t => {
+  let calls = 0;
+  const upstream = createServer(async (req, res) => {
+    calls++;
+    assert.equal(req.headers.authorization, 'Bearer fixture-token');
+    assert.equal(req.headers['x-tenant'], 'fixture-tenant');
+    assert.equal(req.headers.cookie, undefined);
+    res.setHeader('set-cookie', 'bad');
+    res.setHeader('x-tenant', 'modified');
+    res.setHeader('x-echo', 'echo: fixture-token');
+    if (req.url === '/v4/redirect') res.writeHead(302, { location: '/v4/other' });
+    if (req.url === '/v4/error') { res.statusCode = 500; return res.end('fixture-token'); }
+    res.end(JSON.stringify({ method: req.method, url: req.url, body: await text(req) }));
+  });
+  const endpoint = await listen(upstream) + '/v4/';
+  t.after(() => upstream.close());
+  let granted = true;
+  const proxy = createServer(createResourceProxy({
+    projectForBox: async id => { assert.equal(id, 'verified-box'); return 'caller'; },
+    available: async () => [],
+    upstream: async (project, name) => {
+      assert.equal(project, 'caller');
+      if (!granted || !['glab-http', 'lark-cli', 'sample'].includes(name)) throw new HttpError(403, 'denied');
+      return { endpoint, headers: { authorization: 'Bearer fixture-token', 'x-tenant': 'fixture-tenant' }, authHeader: 'authorization' };
+    },
+  }, async peer => { assert.equal(peer, '127.0.0.1'); return 'verified-box'; }));
+  const origin = await listen(proxy);
+  t.after(() => proxy.close());
+  // Emulate just the read-only shared catalog and broker origin in a real CLI process.
+  const preload = `import fs from 'node:fs';
+    import fsp from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const sync = fs.readFileSync, read = fsp.readFile;
+    fs.readFileSync = (path, ...args) => path === '/var/lib/cellbox/shared/tools/current/catalog.json'
+      ? JSON.stringify(${JSON.stringify(HTTP_TOOL_NAMES)}.map(name => ({ name, httpResource: name }))) : sync(path, ...args);
+    fsp.readFile = (path, ...args) => path === '/var/lib/cellbox/shared/runtime/api-proxy-origin'
+      ? Promise.resolve(${JSON.stringify(origin)}) : read(path, ...args);
+    syncBuiltinESMExports();`;
+  async function cli(args: string[], stdin = '') {
+    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload),
+      'deploy/box-wrap/tool-client.mjs', ...args], { env: {}, timeout: 5000 });
+    child.stdin.end(stdin);
+    const [stdout, stderr, code] = await Promise.all([text(child.stdout), text(child.stderr),
+      new Promise(resolve => child.once('close', resolve))]);
+    assert.doesNotMatch(stdout + stderr, /fixture-token|fixture-tenant|Cellbox tool unavailable/);
+    if (code !== 0) throw new Error(stderr);
+    return JSON.parse(stdout);
+  }
+  assert.deepEqual(await cli(['glab-http', 'api', 'projects/42', '--input', '-', '-X', 'PATCH', '-f', 'key=a b'], '{"ok":true}'),
+    { method: 'PATCH', url: '/v4/projects/42?key=a+b', body: '{"ok":true}' });
+  assert.equal((await cli(['glab-http', 'mr', 'view', '12', '-R', 'team/repo'])).url, '/v4/projects/team%2Frepo/merge_requests/12');
+  assert.equal((await cli(['lark-cli', 'api', 'GET', '/docs', '--params', '{"id":42}'])).url, '/v4/docs?id=42');
+  assert.equal((await cli(['api', 'request', 'sample', 'POST', '/echo', '--data', '{"ok":true}'])).body, '{"ok":true}');
+  const res = await fetch(origin + '/proxy/sample/check', { headers: { cookie: 'ignored', authorization: 'ignored' } });
+  for (const header of ['x-tenant', 'x-echo', 'set-cookie']) assert.equal(res.headers.has(header), false);
+  await res.text();
+  await assert.rejects(cli(['glab-http', 'api', 'upload', '--input', '-'], 'a'.repeat(16 * 1024 * 1024 + 1)), /16 MiB/);
+  await assert.rejects(cli(['glab-http', 'api', 'redirect']), /HTTP 302/);
+  await assert.rejects(cli(['glab-http', 'api', 'error']), /HTTP 500/);
+  await assert.rejects(cli(['glab-http', 'api', '%252e%252e/secret']), /HTTP 400/);
+  await assert.rejects(cli(['glab-http', 'auth', 'status']), /Usage/);
+  await assert.rejects(cli(['meegle', 'api', 'GET', '/items']), /HTTP 403/);
+  granted = false;
+  await assert.rejects(cli(['glab-http', 'api', 'projects/42']), /HTTP 403/);
+  assert.equal(calls, 7);
+});

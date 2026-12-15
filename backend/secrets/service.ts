@@ -16,13 +16,25 @@ const knownHosts = Buffer.from(
   'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n' +
   'lab.yuebai.site ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPWn80rG8sNKGHmSmONVaNMnYMEexBq5FJI4NNV5+scm\n');
 
+// SystemTools calls the protected dispatcher directly, including on older releases.
+function systemMeegleRead(args: string[]) {
+  if (args.at(-2) !== '--format' || args.at(-1) !== 'json') return false;
+  const flags = args.slice(2, -2);
+  if (flags.length % 2 || flags.some((value, i) => i % 2 && (!value || value.startsWith('-') || value.startsWith('@')))) return false;
+  const shape = [args[0], args[1], ...flags.filter((_, i) => !(i % 2))].join(' ');
+  return ['auth status', 'url decode --url', 'project search --project-key', 'relation meta-definitions --project-key',
+    'relation list --project-key --work-item-id --relation-id --params', 'workitem query --project-key --mql',
+    'workitem get --project-key --work-item-id --fields', 'workitem get --project-key --work-item-id --select'].includes(shape);
+}
+
 /** Tool authorization owns metadata; native credential files are authoritative. */
 export class SecretService {
   homes?: MountedToolHomes;
   credentialFiles?: ToolCredentialFiles;
   readonly roles: ToolRoles;
   readonly scripts: ToolScripts;
-  constructor(readonly repository: SecretRepository, readonly tools: DynamicTools, private runtimeCatalogKey?: string) {
+  constructor(readonly repository: SecretRepository, readonly tools: DynamicTools, private runtimeCatalogKey?: string,
+    private isSystemBox?: (projectId: string, boxId: string, peer: string) => Promise<boolean>) {
     this.roles = new ToolRoles(repository, () => this.toolCatalog(), action => tools.coordinate(action));
     this.scripts = new ToolScripts(tools.repository.scripts, action => tools.coordinate(action));
   }
@@ -49,14 +61,17 @@ export class SecretService {
     const revision = JSON.stringify([definition.version, roots, excludedPaths, context, load?.id, load?.version, save?.id, save?.version]);
     return { roots, excludedPaths, context, load, save, scriptVersion: parseInt(createHash('sha256').update(revision).digest('hex').slice(0, 12), 16) };
   }
-  async toolCatalog(allowed?: ReadonlySet<string>): Promise<ToolCatalogEntry[]> {
+  async toolCatalog(allowed?: ReadonlySet<string>, apiResources?: readonly string[]): Promise<ToolCatalogEntry[]> {
     const catalog: ToolCatalogEntry[] = [];
     // Hooks use bounded workers, so one catalog request must not flood the pool.
     for (const definition of await this.tools.list()) {
-      if (allowed && (!definition.enabled || !allowed.has(definition.name))) continue;
       const name = definition.name;
+      if (allowed) {
+        const granted = definition.credentialMode === 'http' ? apiResources?.includes(name) : allowed.has(name);
+        if (!definition.enabled || !granted) continue;
+      }
       if (definition.credentialMode !== 'named') {
-        catalog.push({ name, kind: 'tool' });
+        catalog.push({ name, kind: 'tool', ...(definition.credentialMode === 'http' && { httpResource: name }) });
         continue;
       }
       if (!definition.credentialPath || !definition.credentialParseScriptId || !definition.permissionScriptId)
@@ -105,8 +120,9 @@ export class SecretService {
     if (!identity) throw new HttpError(404, 'Box 未绑定项目');
     const state = await this.roles.state(identity.projectId);
     const grants = new Map(state.permissions.filter(permission => permission.enabled).map(permission => [permission.tool, permission]));
-    const entries = await this.toolCatalog(new Set(grants.keys()));
+    const entries = await this.toolCatalog(new Set(grants.keys()), state.apiResources);
     return entries.flatMap<ToolCatalogEntry>(entry => {
+      if (entry.kind === 'tool' && entry.httpResource) return [entry];
       const grant = grants.get(entry.name)!;
       if (entry.kind === 'tool') return grant.credentials === undefined ? [entry] : [];
       const credentials = entry.credentials.filter(name => grant.credentials?.includes(name));
@@ -117,12 +133,16 @@ export class SecretService {
     return this.repository.registerRuntime(boxId, projectId, generation);
   }
   /** Checks current grants and scripts without reading any credential contents. */
-  async authorize(boxId: string, tool: string, args: string[]): Promise<ToolAuthorization> {
+  async authorize(boxId: string, tool: string, args: string[], peer = ''): Promise<ToolAuthorization> {
     const identity = await this.repository.runtime(boxId);
     if (!identity) throw new HttpError(404, 'Box 未绑定项目');
     const definition = await this.tools.get(toolName(tool));
     if (!definition) throw new HttpError(404, '工具未注册或已删除');
     if (!definition.enabled) throw new HttpError(403, '此工具已停用');
+    // A stale release must never fall back to HOME credentials after migration.
+    if (definition.credentialMode === 'http' && !(tool === 'meegle' && systemMeegleRead(args) &&
+        await this.isSystemBox?.(identity.projectId, boxId, peer)))
+      throw new HttpError(403, '工具已切换到 HTTP 中转，请更新 Box 执行器并检查同名 API 资源授权');
     const permission = (await this.roles.state(identity.projectId)).permissions.find(permission => permission.tool === tool);
     if (!permission?.enabled) throw new HttpError(403, '项目未授权此工具');
     if (permission.credentials !== undefined && definition.credentialMode !== 'named')

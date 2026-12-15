@@ -40,7 +40,7 @@ exec /release/bin/node /fixture.mjs
                 self.assertFalse(names.intersection({'agent.yaml', 'apply-agent.mjs', 'harness-entry.mjs'}))
                 self.assertFalse(any(name.startswith(('codex/', 'claude/', 'assets/draft/')) for name in names))
                 required = {'bin/co-cell', 'commands/co-cell', 'protected/cocell-proxy',
-                            'product/cocell/protected-tool.mjs', 'product/cocell/tool-client.mjs'}
+                            'product/cocell/api-resource-client.mjs', 'product/cocell/protected-tool.mjs', 'product/cocell/tool-client.mjs'}
                 self.assertFalse(required - names, required - names)
                 archive.extractall(release, filter='data')
             # Simulate only the Cellbox RPC boundary. The command, proxy, policy checks and subprocess are real.
@@ -66,7 +66,7 @@ exec /release/protected/cocell-proxy --dynamic cocell_tool "$@"
                             (home / folder / 'session.jsonl').write_text('unchanged')
                     subprocess.run([bwrap, '--unshare-all', '--die-with-parent', '--ro-bind', '/usr', '/usr',
                         '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
-                        '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--bind', home, '/home/agent',
+                        '--tmpfs', '/var/lib/cellbox/shared', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--bind', home, '/home/agent',
                         '--ro-bind', release, '/release', '--ro-bind', fixture, '/fixture.mjs',
                         '--ro-bind', rpc, '/opt/cellbox/bin/cellbox-container-agent',
                         '--clearenv', '--setenv', 'CELLBOX_BOX_ID', 'fixture-box',
@@ -88,13 +88,18 @@ exec /release/protected/cocell-proxy --dynamic cocell_tool "$@"
 FIXTURE = r"""
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 const calls = [];
 const server = createServer(async (request, response) => {
   let data = '';
   for await (const bytes of request) data += bytes;
+  if (request.url === '/proxy/glab-http/user') {
+    assert.equal(request.method, 'GET');
+    assert.equal(request.headers.authorization, undefined);
+    return response.end('via HTTP');
+  }
   assert.equal(request.url, '/api/tool-runtime/authorize');
   const { boxId, tool, args } = JSON.parse(data);
   assert.equal(boxId, 'fixture-box');
@@ -108,10 +113,15 @@ try {
   assert.equal(process.env.COCELL_TOOL_RUNTIME, undefined);
   assert.equal(process.env.COCELL_HARNESS_BIN, '/release/bin');
   writeFileSync('/tmp/descriptor', JSON.stringify({ mode: 'home', boxId: 'fixture-box', url: 'http://127.0.0.1:39001' }));
+  const shared = '/var/lib/cellbox/shared';
+  mkdirSync(shared + '/runtime', { recursive: true });
+  mkdirSync(shared + '/tools/current', { recursive: true });
+  writeFileSync(shared + '/runtime/api-proxy-origin', 'http://127.0.0.1:39001');
+  writeFileSync(shared + '/tools/current/catalog.json', JSON.stringify([{name:'glab-http', httpResource:'glab-http'}]));
   server.listen(39001, '127.0.0.1');
   while (!existsSync('/tmp/ready')) await delay(10);
-  const run = (shell, tool) => new Promise(resolve => {
-    const child = spawn('/bin/bash', [shell, 'co-cell "$1" "one argument"', 'test', tool], {
+  const run = (shell, ...args) => new Promise(resolve => {
+    const child = spawn('/bin/bash', [shell, 'co-cell "$@"', 'test', ...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, PATH: '/usr/bin:/bin', BASH_ENV: shell === '-lc' ? '' : process.env.BASH_ENV },
     });
@@ -120,8 +130,9 @@ try {
     child.stderr.on('data', chunk => output += chunk);
     child.on('close', code => resolve({ code, output }));
   });
-  assert.deepEqual(await run('-lc', 'allowed'), { code: 0, output: 'one argument' });
-  const denied = await run('-c', 'denied');
+  assert.deepEqual(await run('-lc', 'allowed', 'one argument'), { code: 0, output: 'one argument' });
+  assert.deepEqual(await run('-lc', 'glab-http', 'api', 'user'), { code: 0, output: 'via HTTP' });
+  const denied = await run('-c', 'denied', 'one argument');
   assert.notEqual(denied.code, 0);
   assert.match(denied.output, /HTTP 403/);
   writeFileSync('/home/agent/result', calls.join(','));

@@ -220,3 +220,37 @@ test('bootstrap accepts only the bound Box identity and delivers only allowliste
   await repository.forgetRuntime(box);
   assert.equal((await request(token)).status, 403);
 });
+
+test('HTTP aliases require resource grants and refuse the native path even with legacy tool grants', async t => {
+  const { service, tools, projectId, toolRoot, repository } = fixture([definition('glab'), definition('meegle')]);
+  t.after(() => rm(toolRoot, { recursive: true, force: true }));
+  await tools.init();
+  await service.init();
+  await service.registerRuntime('box', projectId, 1);
+  const permissions = ['glab', 'meegle'].map(tool => ({ tool, enabled: true }));
+  const old = await service.roles.save({ name: 'old', permissions });
+  await service.roles.assign(projectId, old.id);
+  const token = service.runtimeCatalogToken('box')!;
+  await service.authorize('box', 'glab', ['api', 'user']);
+  for (const tool of ['glab', 'meegle']) await tools.save(definition(tool, { credentialMode: 'http' }), 1);
+  await assert.rejects(service.authorize('box', 'glab', ['api', 'user']), /HTTP/);
+  await assert.rejects(service.authorize('box', 'meegle', ['auth', 'status', '--format', 'json']), /HTTP/);
+  assert.deepEqual(await service.runtimeToolCatalog('box', token), []);
+  const role = await service.roles.save({ name: 'api access', permissions: [], apiResources: ['glab'] });
+  await service.roles.assign(projectId, role.id);
+  assert.deepEqual(await service.runtimeToolCatalog('box', token), [{ name: 'glab', kind: 'tool', httpResource: 'glab' }]);
+  await service.roles.assign(projectId, null);
+  assert.deepEqual(await service.runtimeToolCatalog('box', token), []);
+  await assert.rejects(tools.create({ name: 'ssh', credentialMode: 'http' }), /HTTP/);
+  await assert.rejects(tools.save(definition('glab'), 1), /不能隐式退出/);
+  await tools.create({ name: 'glab-http', credentialMode: 'http' });
+  assert.equal((await tools.get('glab-http'))?.credentialMode, 'http');
+
+  const internal = new SecretService(repository, tools, undefined, async (_, box, peer) => box === 'box' && peer === 'verified');
+  const status = ['auth', 'status', '--format', 'json'];
+  await assert.rejects(internal.authorize('box', 'meegle', status, 'verified'), /未授权/);
+  await internal.roles.assign(projectId, old.id);
+  await assert.rejects(internal.authorize('box', 'meegle', status, 'other'), /HTTP/);
+  await assert.rejects(internal.authorize('box', 'meegle', ['auth', 'logout'], 'verified'), /HTTP/);
+  assert.deepEqual((await internal.authorize('box', 'meegle', status, 'verified')).args, status);
+});

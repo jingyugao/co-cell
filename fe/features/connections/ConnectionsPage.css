@@ -10,3 +10,23 @@
 .api-resource-header-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .api-resource-header-row input { width: 100%; min-width: 0; }
 @media (max-width: 600px) { .api-resource-header-row { grid-template-columns: minmax(0, 1fr) auto; } .api-resource-header-row > label:first-child { grid-column: 1 / -1; } }
+.api-management { max-width: 1240px; margin: 0 auto; }
+.api-management .connections-tabs { flex-wrap: wrap; }
+.api-management .connections-tabs button { white-space: nowrap; }
+.api-management .connections-heading { flex-wrap: wrap; }
+.api-management .connections-heading > div:first-child { flex: 1 1 340px; }
+.api-management .connections-heading p, .api-management .connection-card p { line-height: 1.7; overflow-wrap: anywhere; }
+.api-project-picker { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; }
+.api-project-picker label { display: grid; gap: 6px; flex: 1 1 240px; min-width: 0; font-size: 13px; }
+.api-project-picker select { min-width: 0; width: 100%; padding: 9px; border: 1px solid #dce5d4; border-radius: 6px; background: white; }
+.api-management .api-resource-details { grid-template-columns: auto minmax(0, 1fr); line-height: 1.5; }
+.api-management .connections-heading h2 { margin: 0 0 6px; font-size: 18px; font-weight: 600; }
+.api-management .connections-heading p { color: #626b58; font-size: 13px; }
+.api-management .connections-heading, .api-management .connections-tabs { margin-bottom: 18px; }
+.api-management .connection-profile-title h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.api-guide { display: grid; gap: 6px; margin-bottom: 18px; border-radius: 10px; background: #eef4e8; padding: 14px 16px; color: #43593a; font-size: 13px; }
+.api-guide p { margin: 0; }
+.api-guide code { font-size: 12px; }
+.api-advanced { display: flex; gap: 8px; margin-bottom: 18px; }
+.api-advanced button[aria-pressed=true] { background: #e8efde; border-color: #cbd3c1; }
+@media (max-width: 420px) { .api-management .connections-tabs [role=tab] { padding: 8px 4px; } }

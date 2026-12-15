@@ -9,14 +9,16 @@ const methods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIO
 const requestHeaders = ['accept', 'accept-encoding', 'accept-language', 'content-type', 'content-encoding', 'content-length',
   'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range', 'range', 'user-agent', 'idempotency-key'];
 const responseExcluded = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailer', 'transfer-encoding', 'upgrade', 'set-cookie']);
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'set-cookie', 'authorization']);
 
 function upstreamPath(endpoint: URL, suffix: string) {
   const query = suffix.indexOf('?');
   const path = query < 0 ? suffix : suffix.slice(0, query);
   let decoded: string;
   try { decoded = decodeURIComponent(path); } catch { throw new HttpError(400, '请求路径编码无效'); }
-  if (decoded.startsWith('//') || decoded.includes('\\') || decoded.split('/').some(part => part === '.' || part === '..'))
+  // Reject nested escapes that a second URL decoder could turn into traversal.
+  if (/%[a-f0-9]{2}/i.test(decoded) || /[\u0000-\u001f\u007f]/.test(decoded) ||
+      decoded.startsWith('//') || decoded.includes('\\') || decoded.split('/').some(part => part === '.' || part === '..'))
     throw new HttpError(400, '无效的上游路径');
   return endpoint.pathname.replace(/\/$/, '') + (path || '/') + (query < 0 ? '' : suffix.slice(query));
 }
@@ -71,8 +73,16 @@ export function createResourceProxy(store: Pick<ApiResourceStore, 'projectForBox
         const outgoingHeaders = { ...upstreamResponse.headers };
         for (const name of [...responseExcluded, ...connectionHeaders, upstream.authHeader]) delete outgoingHeaders[name];
         // Keep response representation metadata, but suppress echoed custom credential headers.
+        const secrets: string[] = [];
         for (const [name, value] of Object.entries(upstream.headers)) {
-          if (!name.startsWith('content-') && outgoingHeaders[name] === value) delete outgoingHeaders[name];
+          if (name.startsWith('content-')) continue;
+          delete outgoingHeaders[name];
+          if (value) secrets.push(value);
+          const token = name === upstream.authHeader && value.match(/^[\w-]+ (.+)$/)?.[1];
+          if (token) secrets.push(token);
+        }
+        for (const [name, value] of Object.entries(outgoingHeaders)) {
+          if (secrets.some(secret => String(value).includes(secret))) delete outgoingHeaders[name];
         }
         outgoingHeaders['cache-control'] = 'no-store';
         response.writeHead(upstreamResponse.statusCode ?? 502, outgoingHeaders);

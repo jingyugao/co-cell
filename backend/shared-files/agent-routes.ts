@@ -6,7 +6,7 @@ import type { AgentProfiles } from './agent-profiles.js';
 import { SharedFiles } from './service.js';
 import { installSharedFilesRoutes } from './routes.js';
 import { HttpError } from '../../util/errors.js';
-import { agentHarnessInput, claudeConnectionInput, harnessKinds } from './agent-harnesses.js';
+import { agentHarnessInput, claudeConnectionInput, harnessKinds, modelCatalogInput } from './agent-harnesses.js';
 
 const modelDiscoveryConnectionInput = claudeConnectionInput.extend({ agentId: z.string().max(36).optional() });
 const modelDiscoveryInput = modelDiscoveryConnectionInput.extend({ kind: z.enum(harnessKinds) });
@@ -44,13 +44,26 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles, models?: A
   const bindingChange = z.object({ expectedRevision: revision }).strict();
   app.get('/api/agents', async (c) => c.json((await catalog.list()).map(profile =>
     models?.centralDefaultsEnabled && !profile.release ? { ...profile, centralDefaultsEnabled: true } : profile)));
+  const engine = z.object({ id: z.string(), kind: z.enum(harnessKinds) });
+  app.get('/api/agents/:id/models/:kind', async c => {
+    if (!models) throw new HttpError(503, 'Agent 模型服务尚未初始化');
+    const { id, kind } = engine.parse(c.req.param());
+    return c.json(await models.modelCatalog(await catalog.projectHarnesses(id), kind));
+  });
+  app.put('/api/agents/:id/models/:kind', async c => {
+    if (!models) throw new HttpError(503, 'Agent 模型服务尚未初始化');
+    const { id, kind } = engine.parse(c.req.param());
+    const input = modelCatalogInput.extend({ expectedRevision: revision }).strict().parse(await c.req.json());
+    const profile = await catalog.setModelCatalog(id, kind, input, models);
+    return c.json({ ...profile, centralDefaultsEnabled: models.centralDefaultsEnabled });
+  });
   app.get('/api/agents/:id/model-defaults', async c => {
     if (!models?.centralDefaultsEnabled) throw new HttpError(409, '尚未启用集中运行时');
     return c.json(await models.centralDefaults(await catalog.projectHarnesses(c.req.param('id'))));
   });
   app.put('/api/agents/:id/model-defaults/:kind', async c => {
     if (!models?.centralDefaultsEnabled) throw new HttpError(409, '尚未启用集中运行时');
-    const { id, kind } = z.object({ id: z.string(), kind: z.enum(harnessKinds) }).parse(c.req.param());
+    const { id, kind } = engine.parse(c.req.param());
     const input = z.object({ expectedRevision: revision,
       model: z.string().trim().min(1).max(200).nullable() }).strict().parse(await c.req.json());
     const profile = await catalog.setCentralModelDefault(id, kind, input, models);

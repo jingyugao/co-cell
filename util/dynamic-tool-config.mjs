@@ -5,6 +5,7 @@ const NATIVE_EXECUTABLE = /^\/(?:usr\/bin|usr\/local\/bin)\/[A-Za-z0-9._+-]+$/;
 const PACKAGE_EXECUTABLE = /^\/var\/lib\/cellbox\/shared\/tools\/packages\/[a-f0-9]{64}\/(?:[A-Za-z0-9._+-]+\/)*[A-Za-z0-9._+-]+$/;
 
 export const MAX_TOOL_TIMEOUT_MS = 60 * 60 * 1000;
+const utf8 = new TextEncoder();
 
 function validExecutable(path) {
   if (typeof path !== 'string' || path.length > 4096 || path === 'co-cell' || path.endsWith('/co-cell') || path.includes('\\') ||
@@ -18,7 +19,7 @@ export function validateDynamicToolExecution(value, { credentialAvailable } = {}
       Object.keys(value).some(key => !['executable', 'args', 'env', 'timeoutMs'].includes(key)) ||
       !validExecutable(value.executable) || !Array.isArray(value.args) || value.args.length > 32 ||
       value.args.some(arg => typeof arg !== 'string' || arg.includes('\0')) ||
-      value.args.reduce((size, arg) => size + Buffer.byteLength(arg), 0) > 8192 ||
+      value.args.reduce((size, arg) => size + utf8.encode(arg).byteLength, 0) > 8192 ||
       !value.env || typeof value.env !== 'object' || Array.isArray(value.env) || Object.keys(value.env).length > 64 ||
       !Number.isInteger(value.timeoutMs) || value.timeoutMs < 100 || value.timeoutMs > MAX_TOOL_TIMEOUT_MS)
     throw new Error('Invalid dynamic tool execution');
@@ -29,7 +30,7 @@ export function validateDynamicToolExecution(value, { credentialAvailable } = {}
       throw new Error('Invalid dynamic tool environment');
     if (credentialAvailable === false && template.includes('${CREDENTIAL}'))
       throw new Error('Dynamic tool requires a configured credential');
-    environmentBytes += Buffer.byteLength(key) + Buffer.byteLength(template);
+    environmentBytes += utf8.encode(key).byteLength + utf8.encode(template).byteLength;
   }
   if (environmentBytes > 64 * 1024) throw new Error('Dynamic tool environment is too large');
   return value;

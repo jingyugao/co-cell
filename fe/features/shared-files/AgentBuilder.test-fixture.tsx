@@ -5,7 +5,7 @@ import type { AppConfig, ProjectSummary } from '../../../protocol/types';
 import '../../styles.css';
 
 export function mountAgentManagement(element: HTMLElement) {
-  createRoot(element).render(<AgentManagement projects={[]} onMenu={() => {}} onDirtyChange={() => {}} />);
+  createRoot(element).render(<AgentManagement onMenu={() => {}} onDirtyChange={() => {}} />);
 }
 
 export function mountProjects(element: HTMLElement) {

@@ -102,6 +102,8 @@ test('changing a shared CLI to HTTP requires confirmation and preserves native s
   const card = page.getByRole('article', { name: 'glab' });
   await card.getByRole('button', { name: '编辑', exact: true }).click();
   const editor = page.getByRole('dialog', { name: '编辑工具：glab' });
+  await editor.getByLabel('可执行文件').fill('unexpected');
+  await editor.getByLabel('环境变量（JSON 对象）').fill('unfinished draft');
   await editor.getByLabel('凭据模式').selectOption('http');
   await expect(editor).toContainText('co-cell glab api <path>');
   await expect(editor.getByLabel('主凭据文件路径')).toHaveCount(0);

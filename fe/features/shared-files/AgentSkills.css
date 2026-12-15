@@ -1,0 +1,10 @@
+.agent-skill-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px 18px;
+}
+.agent-skill-row a { color: #415333; font-size: 15px; font-weight: 600; }
+.agent-skill-row small { display: block; margin-top: 4px; color: #606e53; }

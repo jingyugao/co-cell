@@ -23,7 +23,9 @@ const connectionInput = z.object({
   credential: z.string().trim().max(4096).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '凭据格式无效').nullable().optional(),
 }).strict();
 export const claudeConnectionInput = connectionInput.extend({ authMode: z.enum(['api-key', 'bearer']).optional() });
-const modelInput = { model: modelName, models: z.array(modelName).min(1).max(500).optional() };
+const modelList = z.array(modelName).min(1).max(500);
+export const modelCatalogInput = z.object({ model: modelName, models: modelList });
+const modelInput = { model: modelName, models: modelList.optional() };
 const hasDefaultModel = (input: { model: string; models?: string[] }) => !input.models || input.models.includes(input.model);
 const defaultModelError = '默认模型必须在已选择的模型中';
 export const agentHarnessInput = z.object({
@@ -33,6 +35,8 @@ export const agentHarnessInput = z.object({
 
 type StoredHarness = Omit<AgentHarnessConfig, 'hasCredential'> & {
   ciphertext?: string;
+  // Old Codex model lists were build inputs only, not central runtime restrictions.
+  explicitModels?: true;
   claudeModelAliases?: ModelSelection['claudeModelAliases'];
 };
 export interface StoredAgentHarnesses {
@@ -83,13 +87,21 @@ export class AgentHarnessCredentials {
       if (!entry) continue;
       const old = previous?.harnesses[kind];
       const { model, credential } = entry;
+      if (old?.explicitModels) {
+        const previousModels = new Set(harnessModels(old));
+        const nextModels = entry.models && new Set(entry.models);
+        if (!previousModels.has(model) || nextModels && (previousModels.size !== nextModels.size ||
+            [...nextModels].some(name => !previousModels.has(name))))
+          throw new HttpError(409, '请在管理模型中修改启用范围');
+      }
       const endpoint = harnessBaseUrl(kind, entry.endpoint);
       checkCredentialOrigin(endpoint, credential, old);
       const ciphertext = credential === null ? undefined : credential
         ? this.crypto.seal(kind, context, Buffer.from(credential)) : old?.ciphertext;
       const claude = kind === 'claude-code' ? validated[kind] : undefined;
       harnesses[kind] = { endpoint, model,
-        ...(entry.models || claude ? { models: [...new Set(entry.models ?? [model])] } : {}),
+        ...(old?.explicitModels ? { models: harnessModels(old), explicitModels: true }
+          : entry.models || claude ? { models: [...new Set(entry.models ?? [model])] } : {}),
         ...(claude ? { authMode: claude.authMode ?? old?.authMode ?? 'api-key' } : {}),
         ...(ciphertext ? { ciphertext } : {}),
         ...(old?.claudeModelAliases ? { claudeModelAliases: old.claudeModelAliases } : {}) };

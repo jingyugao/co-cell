@@ -4,6 +4,7 @@ import { HTTP_TOOL_NAMES, type DynamicTool, type DynamicToolCreateInput, type Dy
 import type { ToolScript } from '../../../protocol/tool-script-types';
 import type { ToolCatalogEntry } from '../../../protocol/secret-types';
 import { TOOL_NAME_PATTERN } from '../../../util/tool-secrets';
+import { MAX_TOOL_TIMEOUT_MS, validateDynamicToolExecution } from '../../../util/dynamic-tool-config.mjs';
 import { api, errorMessage } from '../../lib/api';
 import ToolCredentialBrowser from './ToolCredentialBrowser';
 import EditorDialog from './EditorDialog';
@@ -17,9 +18,16 @@ type Editor = DynamicTool | 'new' | null;
 type Draft = Pick<DynamicToolInput, 'name' | 'enabled' | 'permissionScriptId' | 'credentialParseScriptId' | 'credentialSaveScriptId'> & {
   credentialMode: NonNullable<DynamicToolInput['credentialMode']>;
   credentialPath: string;
+  executable: string;
+  packageVersion: string;
+  envText: string;
+  instructions: string;
 };
 
-const blank: Draft = { name: '', enabled: true, credentialMode: 'shared', credentialPath: '', permissionScriptId: '', credentialParseScriptId: '', credentialSaveScriptId: '' };
+const blank: Draft = {
+  name: '', enabled: true, credentialMode: 'shared', credentialPath: '', permissionScriptId: '', credentialParseScriptId: '', credentialSaveScriptId: '',
+  executable: '', packageVersion: '', envText: '', instructions: '',
+};
 const catalogChanged = () => window.dispatchEvent(new Event('cocell:tool-catalog-changed'));
 
 function readJson<T>(value: string, expected: string): T {
@@ -119,7 +127,11 @@ export default function ToolManager() {
     if (draftGuard && !draftGuard.canLeave(['tool-editor', 'credential-browser'])) return;
     setBrowsing(null);
     setEmbeddedCredentialOpen(Boolean(item));
-    const nextDraft: Draft = item ? { name: item.name, enabled: item.enabled, credentialMode: item.credentialMode ?? 'shared', credentialPath: item.credentialPath ?? '', permissionScriptId: item.permissionScriptId ?? '', credentialParseScriptId: item.credentialParseScriptId ?? '', credentialSaveScriptId: item.credentialSaveScriptId ?? '' } : { ...blank };
+    const nextDraft: Draft = item ? {
+      ...blank, name: item.name, enabled: item.enabled, credentialMode: item.credentialMode ?? 'shared', credentialPath: item.credentialPath ?? '',
+      permissionScriptId: item.permissionScriptId ?? '', credentialParseScriptId: item.credentialParseScriptId ?? '', credentialSaveScriptId: item.credentialSaveScriptId ?? '',
+      executable: item.executable, packageVersion: item.packageVersion ?? '', instructions: item.instructions ?? '',
+    } : { ...blank };
     const nextArgs = JSON.stringify(item?.args ?? [], null, 2);
     const nextPaths = (item?.credentialPaths ?? []).join('\n');
     editorBaseline.current = JSON.stringify({ draft: nextDraft, argsText: nextArgs, credentialPathsText: nextPaths });
@@ -140,6 +152,49 @@ export default function ToolManager() {
     }
   }
 
+  function nativeFields(item?: DynamicTool): Partial<DynamicToolInput> {
+    if (httpMode && draft.name !== 'meegle') return {};
+    const credentialPath = draft.credentialPath.trim();
+    if (draft.credentialMode === 'named') {
+      if (!credentialPath) throw new Error('命名凭据模式需要填写主凭据文件路径');
+      if (!draft.credentialParseScriptId) throw new Error('命名凭据模式需要配置 Load hook');
+      if (!draft.permissionScriptId) throw new Error('命名凭据模式需要配置权限检查脚本');
+    }
+    const executable = draft.executable.trim() || draft.name.trim();
+    const packageVersion = draft.packageVersion.trim() || undefined;
+    if (packageVersion && !/^[a-f0-9]{64}$/.test(packageVersion)) throw new Error('请填写已有工具包的 64 位小写十六进制版本号');
+    const args = readJson<unknown>(argsText, '启动参数');
+    if (!Array.isArray(args) || !args.every(value => typeof value === 'string')) throw new Error('启动参数必须是字符串数组');
+    const env = draft.envText.trim() ? readJson<Record<string, string>>(draft.envText, '环境变量') : item?.env ?? {};
+    if (!env || typeof env !== 'object' || Array.isArray(env) || Object.values(env).some(value => typeof value !== 'string'))
+      throw new Error('环境变量必须是值为字符串的 JSON 对象');
+    if (!credentialPath && Object.values(env).some(value => value.includes('${CREDENTIAL}')))
+      throw new Error('使用 ${CREDENTIAL} 时必须填写主凭据文件路径');
+    try {
+      validateDynamicToolExecution({
+        executable: packageVersion ? `/var/lib/cellbox/shared/tools/packages/${packageVersion}/${executable}` : executable,
+        args, env, timeoutMs: item?.timeoutMs ?? MAX_TOOL_TIMEOUT_MS,
+      });
+    } catch (error) {
+      throw new Error(errorMessage(error).includes('environment')
+        ? '请检查环境变量的名称、大小和占位符，不能覆盖 HOME、PATH 等保留变量'
+        : '请检查可执行文件路径和启动参数，工具包内需使用相对路径');
+    }
+    const credentialPaths = credentialPathsText.split(/\r?\n/).map(path => path.trim()).filter(Boolean);
+    return {
+      executable: item || draft.executable.trim() ? executable : undefined,
+      packageVersion,
+      args: item || args.length ? args : undefined,
+      env: item || draft.envText.trim() ? env : undefined,
+      instructions: item || draft.instructions ? draft.instructions : undefined,
+      credentialPath: credentialPath || undefined,
+      credentialPaths: credentialPaths.length ? credentialPaths : undefined,
+      permissionScriptId: draft.permissionScriptId || undefined,
+      credentialParseScriptId: draft.credentialParseScriptId || undefined,
+      credentialSaveScriptId: draft.credentialSaveScriptId || undefined,
+    };
+  }
+
   async function save(event: FormEvent) {
     event.preventDefault();
     if (draftGuard && !draftGuard.canLeave(['credential-browser'])) return;
@@ -150,39 +205,18 @@ export default function ToolManager() {
     setEmbeddedCredentialOpen(false);
     setBusy(true); setError(''); setMessage('');
     try {
-      const args = readJson<unknown>(argsText, '启动参数');
-      if (!Array.isArray(args) || !args.every(value => typeof value === 'string')) throw new Error('启动参数必须是字符串数组');
-      const credentialPaths = credentialPathsText.split(/\r?\n/).map(path => path.trim()).filter(Boolean);
       if (!editing) return;
       const creating = editing === 'new';
-      const credentialPath = draft.credentialPath.trim();
-      if (draft.credentialMode === 'named') {
-        if (!credentialPath) throw new Error('命名凭据模式需要填写主凭据文件路径');
-        if (!draft.credentialParseScriptId) throw new Error('命名凭据模式需要配置 Load hook');
-        if (!draft.permissionScriptId) throw new Error('命名凭据模式需要配置权限检查脚本');
-      }
-      const savedMode = draft.credentialMode !== 'shared' || (!creating && editing.credentialMode !== undefined)
-        ? { credentialMode: draft.credentialMode } : {};
       const changes: DynamicToolCreateInput = {
         name: draft.name.trim(), enabled: draft.enabled,
-        ...savedMode,
-        ...(credentialPath ? { credentialPath } : {}),
-        ...(!creating || args.length ? { args } : {}),
-        ...(credentialPaths.length ? { credentialPaths } : {}),
-        ...(draft.permissionScriptId ? { permissionScriptId: draft.permissionScriptId } : {}),
-        ...(draft.credentialParseScriptId ? { credentialParseScriptId: draft.credentialParseScriptId } : {}),
-        ...(draft.credentialSaveScriptId ? { credentialSaveScriptId: draft.credentialSaveScriptId } : {}),
+        credentialMode: draft.credentialMode !== 'shared' || (!creating && editing.credentialMode !== undefined)
+          ? draft.credentialMode : undefined,
+        ...nativeFields(creating ? undefined : editing),
       };
       let body: object = changes;
       if (!creating) {
-        const { version, createdAt: _createdAt, updatedAt: _updatedAt, ...settings } = editing as DynamicTool;
-        body = { ...settings, ...changes,
-          credentialPath: credentialPath || null,
-          credentialPaths,
-          permissionScriptId: draft.permissionScriptId || null,
-          credentialParseScriptId: draft.credentialParseScriptId || null,
-          credentialSaveScriptId: draft.credentialSaveScriptId || null,
-          version };
+        const { createdAt: _createdAt, updatedAt: _updatedAt, ...settings } = editing;
+        body = { ...settings, ...changes };
       }
       const saved = await api<DynamicTool>(creating ? '/api/tool-definitions' : `/api/tool-definitions/${encodeURIComponent(draft.name)}`, {
         method: creating ? 'POST' : 'PUT',
@@ -210,7 +244,7 @@ export default function ToolManager() {
   }
 
   return <section className="tool-manager" aria-labelledby="dynamic-tools-title">
-    <div className="connections-heading"><div><h2 id="dynamic-tools-title">工具管理</h2><p>SSH 和未迁移工具沿用受保护入口。要迁移 CLI，请先配置同名服务和项目授权，再编辑工具的凭据模式。也可新建带 -http 后缀的同名服务和工具并行试用。站点初始化的 Git、MySQL 本地凭据不受此处控制。</p></div>
+    <div className="connections-heading"><div><h2 id="dynamic-tools-title">工具管理</h2><p>原生工具需在运行环境中预装或使用已有工具包。保存后请在角色权限中授权。支持 HTTP 中转的工具也可配置同名 API 服务。站点初始化的 Git、MySQL 本地凭据不受此处控制。</p></div>
       <div className="tool-manager-actions"><button className="secondary-button" disabled={busy} onClick={() => void reload()}>刷新目录</button><button className="primary-button" disabled={busy} onClick={() => start()}>添加工具</button></div></div>
     {error && !editing && <p className="connections-error" role="alert">{error}</p>}{message && <p className="connections-message" role="status">{message}</p>}
     {editing && <EditorDialog title={editing === 'new' ? '添加工具' : `编辑工具：${editing.name}`} busy={busy} error={error} onClose={closeEditor}>
@@ -234,8 +268,18 @@ export default function ToolManager() {
       {httpMode && <HttpToolHelp name={draft.name.trim()} />}
       {(!httpMode || draft.name === 'meegle') && <>
       {httpMode && <p className="tool-permission-help">下方原生配置仅供系统内置 Meegle 只读调用使用。</p>}
+      <div className="tool-form-grid">
+        <label>可执行文件<input maxLength={1024} value={draft.executable} onChange={event => setField('executable', event.target.value)} placeholder={draft.name || '默认同工具名'} /></label>
+        <label>工具包版本<input maxLength={64} value={draft.packageVersion} onChange={event => setField('packageVersion', event.target.value)} placeholder="留空使用预装程序" /></label>
+      </div>
+      <p className="tool-permission-help">工具名用于调用。可执行文件留空时默认同名，也可填预装命令，如 kubectl。使用已有工具包时，填入版本摘要和包内可执行文件的相对路径。</p>
+      <label>使用说明<textarea maxLength={16000} rows={2} value={draft.instructions} onChange={event => setField('instructions', event.target.value)} placeholder="可选，说明调用方式和凭据选择参数" /></label>
       <label>启动参数（JSON 字符串数组）<textarea aria-label="启动参数（JSON 字符串数组）" className="tool-json" rows={3} spellCheck={false} value={argsText} onChange={event => setArgsText(event.target.value)} /></label>
       <label>主凭据文件路径<input aria-label="主凭据文件路径" value={draft.credentialPath} required={draft.credentialMode === 'named'} onChange={event => setField('credentialPath', event.target.value)} placeholder="例如 .ssh/config" /></label>
+      <label>环境变量（JSON 对象）<textarea className="tool-json" rows={2} spellCheck={false} autoComplete="off" placeholder={'{"KUBECONFIG":"${CREDENTIAL}"}'} value={draft.envText} onChange={event => setField('envText', event.target.value)} /></label>
+      <p className="tool-permission-help">主路径相对受保护的 HOME，请先准备好原生配置。环境变量值可引用 <code>{'${HOME}'}</code> 和主文件路径 <code>{'${CREDENTIAL}'}</code>，请勿填入密钥。
+        {editing !== 'new' && Object.keys(editing.env).length > 0 && <> 已配置 {Object.keys(editing.env).join('、')}。留空保留，填写后整体替换，输入 <code>{'{}'}</code> 清空。</>}
+      </p>
       <ScriptSelector label="权限检查脚本" binding={SCRIPT_BINDINGS[0]} value={draft.permissionScriptId ?? ''} scripts={scripts} required={draft.credentialMode === 'named'}
         onChange={value => setField('permissionScriptId', value)} onPreview={script => setPreview({ id: script.id, binding: SCRIPT_BINDINGS[0], toolName: draft.name })} />
       <p className="tool-permission-help">权限脚本读取 input.args 和 input.permission，返回允许或拒绝结果；项目角色授权始终生效。命名凭据模式还需返回 {'{allow: true, credential: "名称"}'}。</p>
@@ -249,7 +293,7 @@ export default function ToolManager() {
         <p className="tool-permission-help">Load hook 读取 path、content（原文件 Base64）和 files，可返回文本或 {'{content, encoding, names}'}；encoding 可为 utf8、base64 或 parsed（默认 parsed）。命名凭据模式用 names 提供可授权的名称。</p>
         <p className="tool-permission-help">凭据 hook 还可读取 tool、primaryPath；加密工具可读取 identity 和 targetIdentity。TypeScript 可用 codec.yaml.parse 解析 YAML。</p>
         <p className="tool-permission-help">Save hook 配置后每次保存都会运行，输入 path、编辑后的 content、encoding、original（原文件 Base64）和 files。TypeScript 返回规范文件 Base64；Bash 可将原始字节写到 stdout，或更新临时 HOME 中的暂存文件。</p>
-        {editing === 'new' ? <p className="tool-permission-help">保存工具后，可在这里浏览并编辑其凭据文件。</p> : embeddedCredentialOpen && editing && <ToolCredentialBrowser key={`editor-${editing.name}`} tool={editing.name} embedded onClose={() => setEmbeddedCredentialOpen(false)} />}
+        {editing === 'new' ? <p className="tool-permission-help">保存后可在「查看凭据」中检查已有文件。</p> : embeddedCredentialOpen && editing && <ToolCredentialBrowser key={`editor-${editing.name}`} tool={editing.name} embedded onClose={() => setEmbeddedCredentialOpen(false)} />}
       </details>
       </>}
       <div className="secret-actions"><button className="primary-button" disabled={busy || !draft.name.trim()}>{busy ? '保存中…' : '保存工具'}</button><button type="button" className="secondary-button" disabled={busy} onClick={closeEditor}>取消</button></div>

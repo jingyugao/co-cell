@@ -3,7 +3,7 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeF
 import { dirname, join, relative } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
-import type { AgentHarnesses, AgentHarnessInput, AgentModelDefaultsInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
+import type { AgentHarnesses, AgentHarnessInput, AgentModelCatalogInput, AgentModelDefaultsInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
 import { AgentHarnessCredentials, agentModelAsset, harnessKinds, harnessModels, publicHarnesses, sameClaudeConnection, type AgentModelDiscoveryInput, type StoredAgentHarnesses } from './agent-harnesses.js';
 import type { AgentModels } from '../models/agent-models.js';
@@ -291,6 +291,32 @@ export class AgentProfiles {
     return { runtime: await this.runtime(profile.revision), frozen: Boolean(profile.release),
       centralModelDefaults: profile.centralModelDefaults, revision: defaultsRevision(profile) };
   }
+  async setModelCatalog(id: string, kind: AgentKind, input: AgentModelCatalogInput,
+    models: Pick<AgentModels, 'modelCatalog' | 'centralDefaultsEnabled' | 'catalogSaved'>) {
+    const source = await this.projectHarnesses(id);
+    if (source.revision !== input.expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+    // Check live availability outside the Agent lock. Never trust client-side discovery results.
+    const catalog = await models.modelCatalog(source, kind);
+    const available = new Set(catalog.compatible ?? catalog.models);
+    const selected = new Set(input.models);
+    if (!selected.has(input.model)) throw new HttpError(400, '默认模型必须在已选择的模型中');
+    if (input.models.some(name => !available.has(name))) throw new HttpError(409, '模型当前不可用，请刷新后重新选择');
+    const runtime = source.runtime!;
+    const entry = runtime.harnesses[kind]!;
+    const preferenceOnly = models.centralDefaultsEnabled && catalog.explicit && selected.size === catalog.enabled.length &&
+      catalog.enabled.every(name => selected.has(name));
+    const updated = preferenceOnly
+      ? await this.savePreference(id, kind, input.expectedRevision, input.model === entry.model ? null : input.model)
+      : await this.lock(id, async () => {
+        const profile = await this.draft(id);
+        if (defaultsRevision(profile) !== input.expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+        const next = { ...entry, models: [...selected], model: input.model, explicitModels: true as const };
+        this.applyPreference(profile, kind, null);
+        return this.save(profile, async () => {}, { harnesses: { ...runtime.harnesses, [kind]: next } });
+      });
+    models.catalogSaved(source, kind);
+    return updated;
+  }
   // Preferences must not republish the assets. Their paths appear in pinned session instructions.
   async setCentralModelDefault(id: string, kind: AgentKind, { model, expectedRevision }: AgentModelDefaultsInput,
     models: Pick<AgentModels, 'centralDefaults'>) {
@@ -304,15 +330,21 @@ export class AgentProfiles {
       const { engines } = await models.centralDefaults(source, kind);
       if (!engines[kind]?.models.includes(model)) throw new HttpError(409, '模型当前不可用，请刷新后重新选择');
     }
+    return this.savePreference(id, kind, expectedRevision, model === entry.model ? null : model);
+  }
+  private applyPreference(profile: AgentRecord, kind: AgentKind, model: string | null) {
+    const defaults = { ...profile.centralModelDefaults };
+    if (model === null) delete defaults[kind];
+    else defaults[kind] = model;
+    profile.centralModelDefaults = Object.keys(defaults).length ? defaults : undefined;
+  }
+  private savePreference(id: string, kind: AgentKind, expectedRevision: string, model: string | null) {
     return this.lock(id, async () => {
       const profile = await this.readRecord(id);
       if (profile.release) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
       if (defaultsRevision(profile) !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
       const result = await this.get(id);
-      const defaults = { ...profile.centralModelDefaults };
-      if (model === null || model === entry.model) delete defaults[kind];
-      else defaults[kind] = model;
-      profile.centralModelDefaults = Object.keys(defaults).length ? defaults : undefined;
+      this.applyPreference(profile, kind, model);
       await this.writeRecord(this.record(id), profile, 0o644);
       return { ...result, centralModelDefaults: profile.centralModelDefaults };
     });

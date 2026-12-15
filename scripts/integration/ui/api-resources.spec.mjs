@@ -38,24 +38,33 @@ test('API resource management shows the display name and saves edits against the
 test('API management separates configured services, role grants and project access before a save', async ({ page, ui }) => {
   const service = { name: 'glab', description: 'Fixture', endpoint: 'https://git.example/api/v4',
     authHeader: 'Authorization', authScheme: 'Bearer', headerNames: [], revision: 'revision' };
-  const role = { id: 'reader', name: '代码检索', permissions: [], apiResources: ['glab'] };
+  const role = { id: 'reader', name: '代码检索', permissions: [{ tool: 'hindsight', enabled: true }], apiResources: ['glab'] };
   const tools = [{ name: 'glab', kind: 'tool', httpResource: 'glab' }];
   let catalogReads = 0;
   await page.route('**/api/proxy-resources', route => route.fulfill({ json: [service] }));
   await page.route('**/api/tools', route => { catalogReads++; return route.fulfill({ json: tools }); });
   await page.route('**/api/tool-roles', route => route.fulfill({ json: {
+    managedTools: [{ name: 'hindsight', enabled: true }],
+    nativeTools: [{ name: 'lark-cli', enabled: true }, { name: 'meegle', enabled: false }],
     roles: [role], defaultRoleId: role.id, availableApiResources: ['glab'], httpTools: [{ name: 'glab', enabled: true }],
   } }));
   let assignment = null;
   await page.route('**/api/projects/paused/tool-role', route => {
     if (route.request().method() === 'PUT') assignment = route.request().postDataJSON();
-    return route.fulfill({ json: { roleId: assignment?.roleId ?? null, permissions: [], apiResources: assignment ? ['glab'] : [] } });
+    return route.fulfill({ json: { roleId: assignment?.roleId ?? null, permissions: assignment ? role.permissions : [], apiResources: assignment ? ['glab'] : [] } });
   });
   await page.goto('/#api-resources');
   const card = page.getByRole('article').filter({ hasText: 'Fixture' });
   await expect(card.getByText('已配置', { exact: true })).toBeVisible();
   await expect(card).toContainText('已配置 HTTP 中转');
   await expect(card).toContainText('代码检索');
+  const existing = page.getByRole('region', { name: '已有工具与授权' });
+  const recall = existing.getByRole('listitem').filter({ hasText: 'hindsight' });
+  await expect(recall).toContainText('部分只读命令经 HTTP');
+  await expect(recall).toContainText('1 个角色已授权');
+  await expect(existing.getByRole('listitem').filter({ hasText: 'lark-cli' })).toContainText('原生执行');
+  await expect(existing.getByRole('listitem').filter({ hasText: 'meegle' })).toContainText('已停用');
+  await expect(existing).not.toContainText('glab');
   expect(catalogReads).toBe(0);
   await page.getByRole('tab', { name: '项目授权' }).click();
   await page.getByRole('combobox', { name: '项目', exact: true }).selectOption('paused');
@@ -72,6 +81,7 @@ test('API management separates configured services, role grants and project acce
   expect(assignment).toEqual({ roleId: role.id });
   await edit.click();
   await expect(dialog).toContainText('已授权 API · glab');
+  await expect(dialog).toContainText('已授权工具 · hindsight');
 });
 
 test('changing a shared CLI to HTTP requires confirmation and preserves native settings for rollback', async ({ page, ui }) => {

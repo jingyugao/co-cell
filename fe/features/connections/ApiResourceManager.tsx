@@ -5,6 +5,7 @@ import { HTTP_TOOL_NAMES } from '../../../protocol/tool-types';
 import { api, errorMessage } from '../../lib/api';
 import { useDraftStatus } from './DraftGuard';
 import EditorDialog from './EditorDialog';
+import ExistingToolAccess from './ExistingToolAccess';
 
 const path = '/api/proxy-resources';
 type Draft = ApiResourceSettings & { headers: ApiResourceHeader[] };
@@ -85,8 +86,9 @@ export default function ApiResourceManager() {
         <button className="primary-button" disabled={loading || busy} onClick={() => start()}>新建服务</button>
       </div>
     </div>
+    {roles && <ExistingToolAccess catalog={roles} />}
     <div className="api-guide">
-      <p><strong>沙箱调用</strong>　用 <code>co-cell api list</code> 查看项目可见的服务。实际请求才能验证上游连通性与认证。</p>
+      <p><strong>沙箱调用</strong>　用 <code>co-cell api list</code> 查看项目获准调用的独立 API 服务。实际请求才能验证上游连通性与认证。</p>
       <p><strong>并行试用 CLI</strong>　例如新建 <code>glab-http</code> 服务并授权，再到「高级」添加同名工具，选择 HTTP 中转。原有 <code>glab</code> 保持不变。</p>
       <p><strong>本地凭据</strong>　站点可在沙箱 HOME 初始化 Git 和 MySQL 明文凭据，角色变更不会撤销本地访问。</p>
     </div>

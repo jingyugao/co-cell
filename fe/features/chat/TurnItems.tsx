@@ -5,8 +5,7 @@ import type { MarkdownResources } from './Markdown';
 import ItemView from './ItemView';
 import SubagentConversations from './SubagentConversations';
 import ReasoningSummary, { groupThreadItems } from './ReasoningSummary';
-import UserInputCard from './UserInputCard';
-import type { Session } from '../../../protocol/types';
+import UserInputCard, { type OnUserInputAnswered } from './UserInputCard';
 import ToolCallGroup from './ToolCallGroup';
 import { userInputReplyDisplayText } from '../../../util/user-input';
 import { CompactionBoundaries, isCompactionBoundaryItem } from './CompactionMessage';
@@ -18,7 +17,7 @@ export default function TurnItems({ turn, highlightedItemIds, subagents = [], ..
   subagents?: SubagentConversation[];
   sessionId?: string;
   readOnly?: boolean;
-  onUserInputAnswered?: (session: Session) => void;
+  onUserInputAnswered?: OnUserInputAnswered;
   onNativeAnswer?: (request: import('../../../protocol/user-input-types').UserInputRequest, answer: string, answers: string[]) => Promise<void>;
 } & MarkdownResources) {
   const displayStatus = turn.turnOrigin === 'terminal' && !turn.completedAt ? 'unknown' : turn.status;

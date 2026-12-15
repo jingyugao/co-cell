@@ -1,6 +1,6 @@
 import NotificationFold from './NotificationFold';
 import { Disclosure, FoldScope, LongText } from './Disclosure';
-import UserInputCard from './UserInputCard';
+import UserInputCard, { type OnUserInputAnswered } from './UserInputCard';
 import { memo } from 'react';
 import type { Session, SubagentConversation } from '../../../protocol/types';
 import type { UserInputRequest } from '../../../protocol/user-input-types';
@@ -24,7 +24,7 @@ export function ConversationHistory({ session, latestProgress, billingSelection,
   billingSelection: BillingSelection;
   projectReadOnly: boolean;
   subagents: SubagentConversation[];
-  onUserInputAnswered: (session: Session) => void;
+  onUserInputAnswered: OnUserInputAnswered;
   onNativeAnswer?: (request: UserInputRequest, answer: string, answers: string[]) => Promise<void>;
   onOpenFile: (file: FileSelection) => void;
 }) {

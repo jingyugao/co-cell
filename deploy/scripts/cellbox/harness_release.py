@@ -125,26 +125,15 @@ def pack_tree(root, output, *, include=None):
         staged.unlink(missing_ok=True)
 
 
-def product_assets(root, assets):
-    if assets is not None and (assets.is_symlink() or not assets.is_dir()):
-        raise ValueError("Expected a Profile assets directory containing agent.yaml")
-    manifest = (PRODUCT if assets is None else assets) / "agent.yaml"
-    with os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise ValueError(f"Expected a regular deployment manifest: {manifest}")
-        manifest_data = source.read(1024**2 + 1)
-        if len(manifest_data) > 1024**2:
-            raise ValueError("Deployment manifest exceeds size limit")
-        with (root / "agent.yaml").open("xb") as target:
-            target.write(manifest_data)
+def tool_assets(root):
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "project-cli.mjs", "coordinator-codex.mjs", "api-resource-client.mjs", "protected-tool.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs", "cellbox-connector.mjs", "tool-credential-bootstrap.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "api-resource-client.mjs", "protected-tool.mjs", "tool-credential-bootstrap.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)
     (root / "protocol").mkdir()
-    for name in ("cellbox-connector.mjs", "tool-credential-bootstrap.mjs"):
-        shutil.copyfile(PRODUCT.parents[1] / "protocol" / name, root / "protocol" / name)
+    bootstrap = Path("protocol/tool-credential-bootstrap.mjs")
+    shutil.copyfile(PRODUCT.parents[1] / bootstrap, root / bootstrap)
     for name in ("tool-working-directory.mjs", "tool-runtime-identity.mjs", "dynamic-tool-config.mjs"):
         dest = root / "util" / name
         dest.parent.mkdir(exist_ok=True)
@@ -159,8 +148,27 @@ def product_assets(root, assets):
     proxy = root / "cellbox/tools/cocell-proxy.mjs"
     proxy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PRODUCT / "tools/cocell-proxy", proxy)
-    for name, target in (("cocell-proxy", "cellbox/tools/cocell-proxy.mjs"),
-                         ("cocell-archive-restore", "product/cocell/oss-archive-restore.mjs"),
+    script(root / "protected/cocell-proxy", 'root=${0%/*}/..\nexec "$root/bin/node" "$root/cellbox/tools/cocell-proxy.mjs" "$@"')
+
+
+def product_assets(root, assets):
+    if assets is not None and (assets.is_symlink() or not assets.is_dir()):
+        raise ValueError("Expected a Profile assets directory containing agent.yaml")
+    manifest = (PRODUCT if assets is None else assets) / "agent.yaml"
+    with os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError(f"Expected a regular deployment manifest: {manifest}")
+        manifest_data = source.read(1024**2 + 1)
+        if len(manifest_data) > 1024**2:
+            raise ValueError("Deployment manifest exceeds size limit")
+        with (root / "agent.yaml").open("xb") as target:
+            target.write(manifest_data)
+    tool_assets(root)
+    for name in ("coordinator-codex.mjs", "oss-archive-restore.mjs", "install-retain-hooks.mjs", "cellbox-connector.mjs"):
+        shutil.copyfile(PRODUCT / name, root / "product/cocell" / name)
+    connector = Path("protocol/cellbox-connector.mjs")
+    shutil.copyfile(PRODUCT.parents[1] / connector, root / connector)
+    for name, target in (("cocell-archive-restore", "product/cocell/oss-archive-restore.mjs"),
                          ("setup", "product/cocell/install-retain-hooks.mjs")):
         script(root / "protected" / name, 'root=${0%/*}/..\nexec "$root/bin/node" "$root/' + target + '" "$@"')
     shutil.copytree(PRODUCT / "skills", root / "product/cocell/skills")

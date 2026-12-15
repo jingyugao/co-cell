@@ -211,5 +211,10 @@ test('project subdirectories resolve beneath the verified Box root and only expo
   assert.deepEqual(requests.slice(0, 4).map(([method, path]) => [method, new URL(path, 'http://localhost').searchParams.get('path')]), [
     ['PUT', 'team/project/file.txt'], ['GET', 'team/project/file.txt'], ['GET', 'AGENTS.override.md'], ['GET', 'team/.claude/skills/example/SKILL.md'],
   ]);
-  assert.equal(JSON.parse(requests[4][2]).cwd, 'team/project/sub');
+  const exec = JSON.parse(requests[4][2]);
+  assert.equal(exec.cwd, 'team/project/sub');
+  assert.equal(exec.argv.at(-1), 'pwd');
+  assert.match(exec.argv[2], /COCELL_HARNESS_BIN/);
+  assert.match(exec.argv[2], /harness\/boxes\/box-a/);
+  assert.ok(!exec.argv[2].includes('pwd'));
 });

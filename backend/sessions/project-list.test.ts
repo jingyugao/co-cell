@@ -249,3 +249,32 @@ test('completed projects retain the selected engine across sweeps and switch onl
   assert.equal(manager.isCompletedBox('current'), true);
   assert.equal(manager.isCentralBox('current'), true);
 });
+
+test('central refresh rejects busy sessions and fences the executor until even a failed switch finishes', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cocell-refresh-'));
+  const state = new MemoryWebStateStore();
+  const at = new Date().toISOString();
+  const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/workspace', model: 'test',
+    modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
+  await state.saveProject({ id: 'one', name: 'Dev', executionMode: 'sandbox', workingDirectory: '/workspace',
+    requirementUrl: null, status: 'active', createdAt: at, updatedAt: at,
+    sandbox: { id: 'box', template: 'test', status: 'ready', workingDirectory: '/workspace' } });
+  const calls: string[] = [];
+  let busy = true;
+  const manager = new SessionManager(directory, defaults, state, {
+    async close() {},
+    async upgradeHarness() { calls.push('refresh'); throw Error('switch failed'); },
+  } as unknown as SandboxRuntime);
+  t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
+  manager.setCentralRuntime({
+    includes: () => true,
+    busy: async () => busy,
+    async fence(box: string) { calls.push('lock:' + box); return () => calls.push('unlock'); },
+  } as unknown as Parameters<SessionManager['setCentralRuntime']>[0]);
+  await manager.init();
+  await assert.rejects(manager.refreshProjectSandboxRuntime('one'), /运行中的任务/);
+  assert.deepEqual(calls, []);
+  busy = false;
+  await assert.rejects(manager.refreshProjectSandboxRuntime('one'), /switch failed/);
+  assert.deepEqual(calls, ['lock:box', 'refresh', 'unlock']);
+});

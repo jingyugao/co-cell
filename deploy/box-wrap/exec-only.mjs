@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import { installExecutionShell } from './release-shell.mjs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -32,9 +33,7 @@ try {
   // The installed SSH ProxyCommand resolves Node and its helper through
   // this immutable release. Existing HOME links remain owned by their creator.
   stage = 'home-link';
-  await symlink(root, env.HOME + '/.cocell-harness').catch(error => {
-    if (error.code !== 'EEXIST') throw error;
-  });
+  Object.assign(env, await installExecutionShell(env.HOME, root));
   // The site initializer handles existing HOME and partial retries. Never log
   // its output or pass through environment credentials from a prior workload.
   stage = 'home-init';

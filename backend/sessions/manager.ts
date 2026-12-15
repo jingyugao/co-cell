@@ -2390,6 +2390,13 @@ export class SessionManager {
       if (options.archivedProject && project.archiveCleanupSourceId) throw new HttpError(409, '请先完成归档清理');
       if (!this.sandboxOperations) throw new SandboxNotConfiguredError();
       if (eligible && !eligible(project)) return;
+      if (kind === 'refresh' && project.sandbox && this.central?.includes(id)) {
+        await this.assertClaudeProjectIdle(project);
+        const unlock = await this.central.fence(project.sandbox.id);
+        try { await this.sandboxOperations.run(id, kind, options); }
+        finally { unlock(); }
+        return;
+      }
       options.onResumeProgress?.({ stage: 'preparing' });
       if (kind === 'create' || kind === 'checkpoint' || kind === 'resume' || kind === 'release') {
         const prior = options.key === undefined ? undefined : requestReceipt(project, options.key);

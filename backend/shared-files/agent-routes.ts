@@ -6,7 +6,7 @@ import type { AgentProfiles } from './agent-profiles.js';
 import { SharedFiles } from './service.js';
 import { installSharedFilesRoutes } from './routes.js';
 import { HttpError } from '../../util/errors.js';
-import { agentHarnessInput, claudeConnectionInput, harnessKinds, modelCatalogInput } from './agent-harnesses.js';
+import { agentHarnessInput, claudeConnectionInput, connectionInput, harnessKinds, modelCatalogInput } from './agent-harnesses.js';
 
 const modelDiscoveryConnectionInput = claudeConnectionInput.extend({ agentId: z.string().max(36).optional() });
 const modelDiscoveryInput = modelDiscoveryConnectionInput.extend({ kind: z.enum(harnessKinds) });
@@ -45,6 +45,12 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles, models?: A
   app.get('/api/agents', async (c) => c.json((await catalog.list()).map(profile =>
     models?.centralDefaultsEnabled && !profile.release ? { ...profile, centralDefaultsEnabled: true } : profile)));
   const engine = z.object({ id: z.string(), kind: z.enum(harnessKinds) });
+  app.patch('/api/agents/:id/connections/:kind', async c => {
+    const { id, kind } = engine.parse(c.req.param());
+    const schema = kind === 'claude-code' ? claudeConnectionInput : connectionInput;
+    const input = schema.extend({ expectedRevision: revision }).parse(await c.req.json());
+    return c.json(await catalog.updateConnection(id, kind, input));
+  });
   app.get('/api/agents/:id/models/:kind', async c => {
     if (!models) throw new HttpError(503, 'Agent 模型服务尚未初始化');
     const { id, kind } = engine.parse(c.req.param());
@@ -54,7 +60,7 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles, models?: A
     if (!models) throw new HttpError(503, 'Agent 模型服务尚未初始化');
     const { id, kind } = engine.parse(c.req.param());
     const input = modelCatalogInput.extend({ expectedRevision: revision }).strict().parse(await c.req.json());
-    const profile = await catalog.setModelCatalog(id, kind, input, models);
+    const profile = await models.updateModels(catalog, id, kind, input);
     return c.json({ ...profile, centralDefaultsEnabled: models.centralDefaultsEnabled });
   });
   app.get('/api/agents/:id/model-defaults', async c => {
@@ -66,7 +72,7 @@ export function installAgentRoutes(app: Hono, catalog: AgentProfiles, models?: A
     const { id, kind } = engine.parse(c.req.param());
     const input = z.object({ expectedRevision: revision,
       model: z.string().trim().min(1).max(200).nullable() }).strict().parse(await c.req.json());
-    const profile = await catalog.setCentralModelDefault(id, kind, input, models);
+    const profile = await models.updateModels(catalog, id, kind, input);
     return c.json({ ...profile, centralDefaultsEnabled: true });
   });
   app.get('/api/agents/:id/release', async c => c.body(await catalog.releaseManifest(c.req.param('id')), 200, { 'Content-Type': 'application/json' }));

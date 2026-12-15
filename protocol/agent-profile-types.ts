@@ -66,6 +66,15 @@ export interface AgentHarnessConfig {
   authMode?: ModelAuthMode;
 }
 
+export interface AgentConnectionInput {
+  expectedRevision: string;
+  endpoint: string;
+  /** Claude Code only. */
+  authMode?: ModelAuthMode;
+  /** null clears the key. A changed destination or authentication scheme requires an explicit choice. */
+  credential?: string | null;
+}
+
 export interface AgentHarnessInput {
   endpoint: string;
   model: string;

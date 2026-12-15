@@ -300,9 +300,14 @@ test('installed Box native model IDs respect explicit Agent selections without r
   await store.saveProject({ id: projectId, name: 'Project', type: 1, requirementUrl: null,
     executionMode: 'sandbox', workingDirectory: defaults.workingDirectory, status: 'active', sandbox, createdAt: at, updatedAt: at });
   let names = ['b', 'a'];
+  let reads = 0, offline = false, paused = false;
   const manager = new SessionManager(directory, defaults, store, {
-    async close() {}, async querySandbox() { return sandbox; },
-    async codexModels() { return names.map(model => ({ model, isDefault: model === 'b' })); },
+    async close() {}, async querySandbox() { return paused ? { ...sandbox, status: 'paused' } : sandbox; },
+    async codexModels() {
+      reads++;
+      if (offline) throw new Error('unavailable');
+      return names.map(model => ({ model, isDefault: model === 'b' }));
+    },
   } as unknown as SandboxRuntime);
   t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
   const legacy = {} as ModelService;
@@ -315,22 +320,57 @@ test('installed Box native model IDs respect explicit Agent selections without r
     undefined, undefined, undefined, undefined, agents);
   await manager.init();
   const get = async () => (await app.request('/api/config?projectId=' + projectId, { headers: { host: 'localhost' } })).json();
-  const submit = async (model: string, id?: string) => app.request('/api/sessions' + (id ? '/' + id : ''), {
+  const submit = async (settings?: Partial<Settings>, id?: string) => app.request('/api/sessions' + (id ? '/' + id : ''), {
     headers: { host: 'localhost', 'Content-Type': 'application/json' }, method: id ? 'PATCH' : 'POST',
-    body: JSON.stringify({ ...(!id && { projectId }), settings: native(model) }),
+    body: JSON.stringify({ ...(!id && { projectId }), settings }),
   });
   assert.deepEqual((await get()).models, names);
-  const old = await submit('b');
-  assert.equal(old.status, 201, await old.text());
+  const old = await submit(native('b'));
+  assert.equal(old.status, 201);
+  const oldId = (await old.json()).id;
   runtime.harnesses.codex!.explicitModels = true;
   assert.deepEqual((await get()).models, ['a']);
-  assert.equal((await submit('b')).status, 400);
-  const allowed = await submit('a');
+  assert.equal((await submit(native('b'))).status, 400);
+  reads = 0;
+  const allowed = await submit(native('a'));
   assert.equal(allowed.status, 201);
-  assert.equal((await submit('b', (await allowed.json()).id)).status, 400);
+  assert.equal(reads, 1);
+  assert.equal((await submit(native('b'), (await allowed.json()).id)).status, 400);
+  const agent = { model: 'a', modelEntryId: 'agent-codex' };
+  assert.equal((await submit(agent)).status, 201);
+  assert.equal((await submit()).status, 201);
   names = ['b'];
   const empty = await get();
   assert.deepEqual(empty.models, []);
   assert.equal(empty.defaults.model, '');
   assert.equal(empty.capabilities.codex, false);
+  assert.equal(empty.codexModelError.code, 'CODEX_MODEL_UNAVAILABLE');
+  assert.equal((await submit()).status, 409);
+  for (const input of [agent, { model: 'a' }, native('a')]) {
+    assert.equal((await submit(input)).status, 400);
+    assert.equal((await submit(input, oldId)).status, 400);
+  }
+  names = [];
+  assert.equal((await submit()).status, 409);
+  offline = true;
+  const unavailable = await get();
+  assert.equal(unavailable.codexModelError.code, 'CODEX_MODELS_UNAVAILABLE');
+  assert.equal(unavailable.capabilities.codex, false);
+  assert.equal((await submit()).status, 503);
+  assert.equal((await submit(agent, oldId)).status, 503);
+  // A paused Box keeps its pinned Agent choices without reading the native model list.
+  paused = true;
+  reads = 0;
+  assert.deepEqual((await get()).models, ['a']);
+  assert.equal((await submit()).status, 201);
+  assert.equal((await submit(native('a'))).status, 503);
+  assert.equal(reads, 0);
+  paused = offline = false;
+  runtime.harnesses.codex!.models = ['a', 'b'];
+  names = ['b'];
+  const fallback = await get();
+  assert.equal(fallback.defaults.model, 'b');
+  const created = await submit();
+  assert.equal(created.status, 201);
+  assert.equal((await created.json()).settings.modelEntryId, fallback.defaults.modelEntryId);
 });

@@ -306,6 +306,37 @@ test('native aliases use registered hooks, a protected config path and original 
   expect(writes).toHaveLength(2);
 });
 
+test('tool package entries require relative paths and preserve unchanged legacy definitions', async ({ page, ui }) => {
+  const executable = `/var/lib/cellbox/shared/tools/packages/${version}/bin/kubectl`;
+  const writes = [];
+  await toolScriptPage(page, { tools: [dynamicTool('fleetctl', { executable })], onDefinitionWrite: body => writes.push(body) });
+  const edit = page.getByRole('article', { name: 'fleetctl' }).getByRole('button', { name: '编辑', exact: true });
+  await edit.click();
+  const form = page.getByRole('dialog', { name: '编辑工具：fleetctl' });
+  const path = form.getByLabel('可执行文件'), save = form.getByRole('button', { name: '保存工具' });
+  await path.fill(executable + '-other');
+  await save.click();
+  await expect(form.getByRole('alert')).toContainText('可执行文件路径');
+  await path.fill(executable);
+  await form.getByLabel('使用说明').fill('updated');
+  await save.click();
+  await expect(form).toBeHidden();
+  expect(writes).toEqual([expect.objectContaining({ executable, instructions: 'updated' })]);
+  await edit.click();
+  await form.getByLabel('工具包版本').fill(version);
+  for (const invalid of ['/usr/bin/kubectl', 'bin/../kubectl', 'bin/co-cell', 'a'.repeat(513)]) {
+    await path.fill(invalid);
+    await save.click();
+    await expect(form.getByRole('alert')).toContainText('工具包内需使用相对路径');
+  }
+  expect(writes).toHaveLength(1);
+  await path.fill('bin/kubectl');
+  await save.click();
+  await expect(form).toBeHidden();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toMatchObject({ executable: 'bin/kubectl', packageVersion: version });
+});
+
 test('native editor validates environment, clears package fields and retains unrelated settings', async ({ page, ui }) => {
   const hidden = { description: 'retained', credentialContext: { identity: { username: 'fixture', hostname: 'fixture' } },
     credentialExcludedPaths: ['.fixture/cache'], credentialPaths: ['.fixture'], timeoutMs: 5678 };

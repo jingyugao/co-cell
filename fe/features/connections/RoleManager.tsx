@@ -8,6 +8,9 @@ const emptyPermission = (entry: ToolCatalogEntry): ToolPermission => entry.kind 
   ? { tool: entry.name, enabled: false, credentials: [] }
   : { tool: entry.name, enabled: false };
 
+// A named grant remains narrower than a whole-tool grant after a catalog change.
+const grantsWholeTool = (permission: ToolPermission) => permission.enabled && permission.credentials === undefined;
+
 function permissionSummary(permission: ToolPermission, catalog: RoleCatalog) {
   if (!permission.enabled) return null;
   const relayed = catalog.httpTools?.some(item => item.name === permission.tool);
@@ -96,7 +99,7 @@ export default function RoleManager() {
         const credentials = permission.enabled ? [...new Set(permission.credentials ?? [])] : [];
         return { tool: entry.name, enabled: credentials.length > 0, credentials };
       }
-      return { tool: entry.name, enabled: permission.enabled };
+      return { tool: entry.name, enabled: grantsWholeTool(permission) };
     }), ...current.filter(permission => permission.enabled && !(tools ?? []).some(entry => entry.name === permission.tool)).map(permission => ({
       tool: permission.tool, enabled: permission.enabled,
       ...(permission.enabled && permission.credentials?.length ? { credentials: [...new Set(permission.credentials)] } : {}),
@@ -155,7 +158,8 @@ export default function RoleManager() {
         if (entry.kind === 'tool' && entry.httpResource && entry.name !== 'meegle' && (editing === 'new' || !editing.permissions.some(item => item.tool === entry.name && item.enabled))) return null;
         if (entry.kind === 'tool') return <fieldset className="role-tool-group" key={entry.name} disabled={busy}>
           <legend>{entry.name}{['git', 'mysql'].includes(entry.name) && ' · 仅限旧版受保护入口'}</legend>
-          <label className="role-credential-check"><input type="checkbox" aria-label={`${entry.name} 工具权限`} checked={permission.enabled}
+          {permission.enabled && permission.credentials !== undefined && <p className="role-tool-hint">原授权仅限指定连接。保存时将停用此授权，如需允许整个工具，请重新勾选。</p>}
+          <label className="role-credential-check"><input type="checkbox" aria-label={`${entry.name} 工具权限`} checked={grantsWholeTool(permission)}
             onChange={event => setSimplePermission(entry.name, event.target.checked)} /><span>{entry.httpResource
               ? entry.name === 'meegle' ? '系统内置 Meegle 只读调用' : '保留旧授权（仅恢复原生工具后生效）'
               : '允许调用此工具'}</span></label>
@@ -164,7 +168,7 @@ export default function RoleManager() {
         const unavailable = [...selected].filter(credential => !entry.credentials.includes(credential));
         return <fieldset className="role-tool-group" key={entry.name} disabled={busy}>
           <legend>{entry.name}{['git', 'mysql'].includes(entry.name) && ' · 仅限旧版受保护入口'}</legend>
-          <p className="role-tool-hint">仅允许使用所选名称。连接配置仍由共享 HOME 管理。</p>
+          <p className="role-tool-hint">按所选连接名称授权。原生工具仍能读取整个配置文件，请分开存放需要隔离的凭据。</p>
           <div className="role-credential-options">
             {!entry.credentials.length && !unavailable.length && <p>当前没有可用连接名称。</p>}
             {entry.credentials.map(credential => <div className={`role-credential-option${selected.has(credential) ? ' is-selected' : ''}`} key={credential}>

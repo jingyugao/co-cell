@@ -164,3 +164,24 @@ test('role and tool catalog failures block saves in both role and project permis
   expect(saveCalls).toBe(0);
   expect(ui.calls.some(call => call.path.endsWith('/tool-permissions'))).toBe(false);
 });
+
+test('editing a role never promotes a named grant to a whole tool without an explicit check', async ({ page, ui }) => {
+  const role = { ...defaultRole, permissions: ['fleetctl', 'pilotoss'].map(tool =>
+    ({ tool, enabled: true, credentials: ['alpha'] })) };
+  let saved;
+  await page.route('**/api/tools', route => route.fulfill({ json: [tool('fleetctl'), tool('pilotoss')] }));
+  await page.route('**/api/tool-roles**', route => {
+    if (route.request().method() === 'PUT') saved = route.request().postDataJSON();
+    return route.fulfill({ json: { roles: [role], defaultRoleId: role.id } });
+  });
+  await openRoles(page);
+  await page.getByRole('button', { name: '编辑角色：默认角色' }).click();
+  const form = page.getByRole('dialog', { name: '编辑角色：默认角色' });
+  await expect(form.getByLabel('fleetctl 工具权限')).not.toBeChecked();
+  await form.getByLabel('pilotoss 工具权限').check();
+  await form.getByRole('button', { name: '保存角色' }).click();
+  await expect(form).toBeHidden();
+  expect(saved.permissions).toEqual([
+    { tool: 'fleetctl', enabled: false }, { tool: 'pilotoss', enabled: true },
+  ]);
+});

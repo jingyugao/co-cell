@@ -269,3 +269,67 @@ test('missing tool scripts stay distinct from optional unconfigured hooks', asyn
   await expect(editor.getByRole('button', { name: '查看权限检查脚本', exact: true })).toBeDisabled();
   expect(requests.filter(request => request.method !== 'GET')).toEqual([]);
 });
+
+test('native aliases use registered hooks, a protected config path and original CLI arguments', async ({ page, ui }) => {
+  const load = { ...sharedScript, id: scriptId.replace(/1$/, '2'), name: 'Native Load' };
+  const writes = [];
+  await toolScriptPage(page, { tools: [], scripts: [sharedScript, load] });
+  await page.route('**/api/tool-definitions', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    return route.fulfill({ status: 201, json: dynamicTool(body.name, body) });
+  });
+  for (const definition of [
+    { name: 'fleetctl', executable: 'kubectl', credentialPath: '.fleet-kubeconfig',
+      env: { KUBECONFIG: '${CREDENTIAL}' }, instructions: 'Specify --context NAME first.' },
+    { name: 'pilotoss', executable: 'ossutil', credentialPath: '.pilotoss-config',
+      args: ['--config-file=~/.pilotoss-config'], env: {}, instructions: 'Specify --profile NAME first.' },
+  ]) {
+    await page.getByRole('button', { name: '添加工具' }).click();
+    const form = page.getByRole('dialog', { name: '添加工具' });
+    await form.getByLabel('工具名').fill(definition.name);
+    await form.getByLabel('可执行文件').fill(definition.executable);
+    await form.getByLabel('凭据模式').selectOption('named');
+    await form.getByLabel('主凭据文件路径').fill(definition.credentialPath);
+    await form.getByLabel('环境变量（JSON 对象）').fill(JSON.stringify(definition.env));
+    await form.getByLabel('使用说明').fill(definition.instructions);
+    if (definition.args) await form.getByLabel('启动参数（JSON 字符串数组）').fill(JSON.stringify(definition.args));
+    await form.getByLabel('权限检查脚本', { exact: true }).selectOption(scriptId);
+    await form.getByText('凭据配置', { exact: true }).click();
+    await form.getByLabel('Load hook', { exact: true }).selectOption(load.id);
+    await form.getByRole('button', { name: '保存工具' }).click();
+    await expect(form).toBeHidden();
+    expect(writes.at(-1)).toEqual({ ...definition, enabled: true, credentialMode: 'named',
+      permissionScriptId: scriptId, credentialParseScriptId: load.id });
+  }
+  expect(writes).toHaveLength(2);
+});
+
+test('native editor validates environment, clears package fields and retains unrelated settings', async ({ page, ui }) => {
+  const hidden = { description: 'retained', credentialContext: { identity: { username: 'fixture', hostname: 'fixture' } },
+    credentialExcludedPaths: ['.fixture/cache'], credentialPaths: ['.fixture'], timeoutMs: 5678 };
+  const original = dynamicTool('fleetctl', { ...hidden, executable: 'bin/kubectl', packageVersion: version, env: { OLD: 'synthetic-value' } });
+  const writes = [];
+  await toolScriptPage(page, { tools: [original], onDefinitionWrite: body => writes.push(body) });
+  await page.getByRole('article', { name: 'fleetctl' }).getByRole('button', { name: '编辑', exact: true }).click();
+  const form = page.getByRole('dialog', { name: '编辑工具：fleetctl' });
+  const env = form.getByLabel('环境变量（JSON 对象）'), save = form.getByRole('button', { name: '保存工具' });
+  await expect(env).toHaveValue('');
+  await expect(form).not.toContainText('synthetic-value');
+  await form.getByLabel('工具包版本').fill('');
+  await form.getByLabel('可执行文件').fill('kubectl');
+  await env.fill('{"HOME":"bad"}');
+  await save.click();
+  await expect(form.getByRole('alert')).toContainText('保留变量');
+  await env.fill('{"CONFIG":"${CREDENTIAL}"}');
+  await save.click();
+  await expect(form.getByRole('alert')).toContainText('主凭据文件路径');
+  expect(writes).toHaveLength(0);
+  await env.fill('{}');
+  await save.click();
+  await expect(form).toBeHidden();
+  expect(writes[0]).toMatchObject({ ...hidden, executable: 'kubectl', version: 1 });
+  expect(writes[0].env).toEqual({});
+  expect(writes[0]).not.toHaveProperty('packageVersion');
+});

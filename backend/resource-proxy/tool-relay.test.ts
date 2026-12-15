@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import { text } from 'node:stream/consumers';
 import test from 'node:test';
@@ -36,7 +39,7 @@ test('real CLI relays only to the authorized resource, with no credential or nat
     available: async () => [],
     upstream: async (project, name) => {
       assert.equal(project, 'caller');
-      if (!granted || !['glab-http', 'lark-cli', 'sample'].includes(name)) throw new HttpError(403, 'denied');
+      if (!granted || !['glab-http', 'lark-cli', 'meegle-http', 'sample'].includes(name)) throw new HttpError(403, 'denied');
       return { endpoint, headers: { authorization: 'Bearer fixture-token', 'x-tenant': 'fixture-tenant' }, authHeader: 'authorization' };
     },
   }, async peer => { assert.equal(peer, '127.0.0.1'); return 'verified-box'; }));
@@ -52,9 +55,13 @@ test('real CLI relays only to the authorized resource, with no credential or nat
     fsp.readFile = (path, ...args) => path === '/var/lib/cellbox/shared/runtime/api-proxy-origin'
       ? Promise.resolve(${JSON.stringify(origin)}) : read(path, ...args);
     syncBuiltinESMExports();`;
+  // Credentials and hosts in a checkout's remote must never enter the relay path or CLI output.
+  const bin = await mkdtemp(join(tmpdir(), 'cocell-relay-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  await writeFile(join(bin, 'git'), '#!/bin/sh\necho https://user:fixture-token@other.invalid/team/repo.git\n', { mode: 0o755 });
   async function cli(args: string[], stdin = '') {
     const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload),
-      'deploy/box-wrap/tool-client.mjs', ...args], { env: {}, timeout: 5000 });
+      'deploy/box-wrap/tool-client.mjs', ...args], { env: { PATH: bin }, timeout: 5000 });
     child.stdin.end(stdin);
     const [stdout, stderr, code] = await Promise.all([text(child.stdout), text(child.stderr),
       new Promise(resolve => child.once('close', resolve))]);
@@ -65,7 +72,20 @@ test('real CLI relays only to the authorized resource, with no credential or nat
   assert.deepEqual(await cli(['glab-http', 'api', 'projects/42', '--input', '-', '-X', 'PATCH', '-f', 'key=a b'], '{"ok":true}'),
     { method: 'PATCH', url: '/v4/projects/42?key=a+b', body: '{"ok":true}' });
   assert.equal((await cli(['glab-http', 'mr', 'view', '12', '-R', 'team/repo'])).url, '/v4/projects/team%2Frepo/merge_requests/12');
+  assert.deepEqual(await cli(['glab-http', 'mr', 'list', '-R', 'group/sub/repo', '-M', '-s', 'feat/a', '-t', 'main',
+    '-p', '2', '-P', '15', '--search', 'fix & docs']), { method: 'GET', body: '',
+    url: '/v4/projects/group%2Fsub%2Frepo/merge_requests?page=2&per_page=15&search=fix+%26+docs&source_branch=feat%2Fa&state=merged&target_branch=main' });
+  assert.equal((await cli(['glab-http', 'issue', 'list', '-R', 'team/repo', '-l', 'bug', '-l', 'ui', '-c'])).url,
+    '/v4/projects/team%2Frepo/issues?in=title%2Cdescription&labels=bug%2Cui&page=1&per_page=30&state=closed');
+  assert.equal((await cli(['glab-http', 'issue', 'view', '54'])).url, '/v4/projects/team%2Frepo/issues/54');
+  for (const args of [['mr', 'list', '-R', 'team/../repo'], ['issue', 'list', '-R', 'https://fixture-token@other.invalid/team/repo'],
+    ['issue', 'view', '4/notes', '-R', 'team/repo'], ['issue', 'list', '-M'], ['mr', 'list', '--hostname', 'other.invalid'],
+    ['api', 'https://other.invalid/api/v4/user']]) await assert.rejects(cli(['glab-http', ...args]), /Usage|Unsupported/);
   assert.equal((await cli(['lark-cli', 'api', 'GET', '/docs', '--params', '{"id":42}'])).url, '/v4/docs?id=42');
+  assert.equal((await cli(['lark-cli', 'wiki', 'spaces', 'get_node', '--token', 'doc123', '--obj-type', 'docx'])).url,
+    '/v4/open-apis/wiki/v2/spaces/get_node?token=doc123&obj_type=docx');
+  assert.equal((await cli(['meegle-http', 'workitem', 'meta-create-fields', '--project-key', 'demo', '--work-item-type', 'story'])).url,
+    '/v4/open_api/demo/work_item/story/meta');
   assert.equal((await cli(['api', 'request', 'sample', 'POST', '/echo', '--data', '{"ok":true}'])).body, '{"ok":true}');
   const res = await fetch(origin + '/proxy/sample/check', { headers: { cookie: 'ignored', authorization: 'ignored' } });
   for (const header of ['x-tenant', 'x-echo', 'set-cookie']) assert.equal(res.headers.has(header), false);
@@ -78,5 +98,6 @@ test('real CLI relays only to the authorized resource, with no credential or nat
   await assert.rejects(cli(['meegle', 'api', 'GET', '/items']), /HTTP 403/);
   granted = false;
   await assert.rejects(cli(['glab-http', 'api', 'projects/42']), /HTTP 403/);
-  assert.equal(calls, 7);
+  await assert.rejects(cli(['glab-http', 'mr', 'list', '-R', 'team/repo']), /HTTP 403/);
+  assert.equal(calls, 12);
 });

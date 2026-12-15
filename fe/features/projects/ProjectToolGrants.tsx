@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ProjectRoleState, RoleCatalog, ToolCatalogEntry, ToolPermission } from '../../../protocol/secret-types';
 import { api, errorMessage } from '../../lib/api';
+import { useDraftStatus } from '../connections/DraftGuard';
 import '../connections/SecretManager.css';
 
 type Selection = 'none' | string;
@@ -11,6 +12,7 @@ export default function ProjectToolGrants({ projectId, name, onClose }: { projec
   const [selection, setSelection] = useState<Selection>('none');
   const [loading, setLoading] = useState(true), [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  useDraftStatus('project-role', loaded && selection !== (state?.roleId ?? 'none'), busy);
   const panel = useRef<HTMLElement>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -53,25 +55,27 @@ export default function ProjectToolGrants({ projectId, name, onClose }: { projec
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
       }}>
       <div className="tool-secret-heading"><h2>{name} · 工具权限</h2><button type="button" className="secondary-button" disabled={busy} onClick={onClose}>关闭</button></div>
-      <p className="tool-secret-description">所有项目共用 HOME 和连接配置。角色决定可调用的工具及连接名称；调用时会按角色所选名称校验权限，保留共享配置和登录状态。</p>
+      <p className="tool-secret-description">角色控制 HTTP 中转和受保护工具。站点初始化的 Git、MySQL 本地明文凭据保存在沙箱 HOME，修改角色不会撤销这些凭据。</p>
       {error && <p className="connections-error" role="alert">{error}</p>}
       {loading ? <p role="status">正在读取项目工具权限…</p> : loaded && <>
+        <p className="tool-secret-note">当前角色 · {state?.roleId ? catalog?.roles.find(item => item.id === state.roleId)?.name ?? '角色已不存在' : '无'}<br />
+          已授权 API · {state?.apiResources?.join('、') || '无'}。在沙箱运行 <code>co-cell api list</code> 确认可见范围。</p>
         <fieldset className="project-role-options" disabled={busy}>
           <legend>项目角色</legend>
           {catalog?.roles.map(item => <label className={`tool-secret-option${selection === item.id ? ' is-selected' : ''}`} key={item.id}>
             <input type="radio" name="project-role" checked={selection === item.id} onChange={() => setSelection(item.id)} />
             <span>{item.name}</span>{item.id === catalog.defaultRoleId && <small>默认角色</small>}
           </label>)}
-          <label className={`tool-secret-option${selection === 'none' ? ' is-selected' : ''}`}><input type="radio" name="project-role" checked={selection === 'none'} onChange={() => setSelection('none')} /><span>无权限</span></label>
+          <label className={`tool-secret-option${selection === 'none' ? ' is-selected' : ''}`}><input type="radio" name="project-role" checked={selection === 'none'} onChange={() => setSelection('none')} /><span>不分配角色</span></label>
         </fieldset>
-        {!role && selection !== 'none' ? <p className="tool-secret-note" role="status">当前项目关联的角色已不存在。请明确选择一个角色或“无权限”后保存。</p> : role && <section className="project-role-preview" aria-label={`${role.name} 权限预览`}>
+        {!role && selection !== 'none' ? <p className="tool-secret-note" role="status">当前项目关联的角色已不存在。请明确选择一个角色或“不分配角色”后保存。</p> : role && <section className="project-role-preview" aria-label={`${role.name} 权限预览`}>
           <h3>{role.name} · 权限预览</h3>
-          {!!role.apiResources?.length && <p>API 资源 · {role.apiResources.join('、')}</p>}
-          {!role.permissions.some(permission => permission.enabled) ? <p className="tool-secret-note">此角色没有启用的工具。</p> : <ul>{role.permissions.filter(permission => permission.enabled).map(permission => <PermissionPreview key={permission.tool} permission={permission} tools={tools!} />)}</ul>}
+          {!!role.apiResources?.length && <p>API 服务 · {role.apiResources.map(name => catalog?.availableApiResources && !catalog.availableApiResources.includes(name) ? name + '（未配置）' : name).join('、')}</p>}
+          {!role.permissions.some(permission => permission.enabled) ? <p className="tool-secret-note">未授权受保护工具。</p> : <ul>{role.permissions.filter(permission => permission.enabled).map(permission => <PermissionPreview key={permission.tool} permission={permission} tools={tools!} />)}</ul>}
         </section>}
       </>}
       <div className="tool-secret-actions"><button className="secondary-button" disabled={busy} onClick={onClose}>取消</button>
-        <button className="primary-button" disabled={busy || !loaded || !catalog || !tools || loading} onClick={() => void save()}>{busy ? '保存中…' : '保存'}</button></div>
+        <button className="primary-button" disabled={busy || !loaded || !catalog || !tools || loading || (!role && selection !== 'none')} onClick={() => void save()}>{busy ? '保存中…' : '保存'}</button></div>
     </section>
   </div>;
 }
@@ -79,7 +83,8 @@ export default function ProjectToolGrants({ projectId, name, onClose }: { projec
 function PermissionPreview({ permission, tools }: { permission: ToolPermission; tools: ToolCatalogEntry[] }) {
   const entry = tools.find(tool => tool.name === permission.tool);
   const names = permission.credentials ?? [];
-  return <li><strong>{permission.tool}</strong>{names.map(name => {
+  return <li><strong>{permission.tool}</strong>
+    {entry?.kind === 'tool' && entry.httpResource && <span>{entry.name === 'meegle' ? '仅系统内置只读调用' : '旧授权，仅恢复原生工具后生效'}</span>}{['git', 'mysql'].includes(permission.tool) && <span>仅限旧版受保护入口</span>}{names.map(name => {
     const missing = entry?.kind === 'tool-with-credential' && !entry.credentials.includes(name);
     return <code key={name}>{name}{missing ? ' · 已不存在' : ''}</code>;
   })}{entry?.kind === 'tool-with-credential' && !names.length && <span>未选择连接</span>}</li>;

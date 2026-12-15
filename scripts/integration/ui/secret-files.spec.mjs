@@ -112,7 +112,7 @@ test('native multi-file credentials load on selection and save only the selected
   await detail.getByRole('button', { name: '工具权限', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '暂停项目 工具权限', exact: true });
   await expect(dialog.getByRole('radio', { name: '默认角色 默认角色', exact: true })).toBeChecked();
-  await expect(dialog.getByText('此角色没有启用的工具。', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('未授权受保护工具。', { exact: true })).toBeVisible();
   expect(ui.calls.some(call => call.path.endsWith('/tool-permissions'))).toBe(false);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
@@ -221,7 +221,7 @@ test('shared script usage lists each referencing tool and hook purpose', async (
     dynamicTool('tool-beta', { credentialParseScriptId: scriptId }),
   ];
   await toolScriptPage(page, { tools });
-  await page.getByRole('tab', { name: '脚本管理', exact: true }).click();
+  await page.getByRole('button', { name: '脚本管理', exact: true }).click();
   const card = page.getByRole('article', { name: sharedScript.name, exact: true });
   await expect(card.getByText('tool-alpha · 权限检查', { exact: true })).toBeVisible();
   await expect(card.getByText('tool-beta · 凭据读取', { exact: true })).toBeVisible();
@@ -239,7 +239,7 @@ test('shared script usage lists each referencing tool and hook purpose', async (
 
 test('failed tool-reference lookup stays unknown instead of labeling a shared script unused', async ({ page, ui }) => {
   await toolScriptPage(page, { tools: [], definitionsStatus: 503 });
-  await page.getByRole('tab', { name: '脚本管理', exact: true }).click();
+  await page.getByRole('button', { name: '脚本管理', exact: true }).click();
 
   const card = page.getByRole('article', { name: sharedScript.name, exact: true });
   await expect(card.locator('.script-usage-unknown')).toContainText('引用信息未加载');

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { DynamicTool, DynamicToolCreateInput, DynamicToolInput } from '../../../protocol/tool-types';
+import { HTTP_TOOL_NAMES, type DynamicTool, type DynamicToolCreateInput, type DynamicToolInput } from '../../../protocol/tool-types';
 import type { ToolScript } from '../../../protocol/tool-script-types';
 import type { ToolCatalogEntry } from '../../../protocol/secret-types';
 import { TOOL_NAME_PATTERN } from '../../../util/tool-secrets';
@@ -15,7 +15,7 @@ import './ToolManager.css';
 
 type Editor = DynamicTool | 'new' | null;
 type Draft = Pick<DynamicToolInput, 'name' | 'enabled' | 'permissionScriptId' | 'credentialParseScriptId' | 'credentialSaveScriptId'> & {
-  credentialMode: 'shared' | 'named';
+  credentialMode: NonNullable<DynamicToolInput['credentialMode']>;
   credentialPath: string;
 };
 
@@ -55,6 +55,8 @@ export default function ToolManager() {
   const [preview, setPreview] = useState<{ id: string; binding: ScriptBinding; toolName: string } | null>(null);
   const previewScript = scripts.find(script => script.id === preview?.id);
   const [browsing, setBrowsing] = useState<string | null>(null);
+  const httpMode = draft.credentialMode === 'http';
+  const supportsHttp = HTTP_TOOL_NAMES.some(name => name === draft.name.trim());
   const editorBaseline = useRef('');
   const editorDirty = editing !== null && JSON.stringify({ draft, argsText, credentialPathsText }) !== editorBaseline.current;
   const draftGuard = useDraftStatus('tool-editor', editorDirty, busy && editing !== null);
@@ -129,6 +131,10 @@ export default function ToolManager() {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (draftGuard && !draftGuard.canLeave(['credential-browser'])) return;
+    if (editing && editing !== 'new' && (editing.credentialMode === 'http') !== httpMode &&
+      !window.confirm(httpMode
+        ? '切换后，CLI 只支持中转命令，并按同名 API 服务授权。旧版命令可能无法运行，原生权限脚本不限制 API 调用。确认切换？'
+        : '恢复原生工具后，已有受保护工具授权和原生凭据可能重新生效。API 服务授权仍会保留。确认切换？')) return;
     setEmbeddedCredentialOpen(false);
     setBusy(true); setError(''); setMessage('');
     try {
@@ -143,7 +149,7 @@ export default function ToolManager() {
         if (!draft.credentialParseScriptId) throw new Error('命名凭据模式需要配置 Load hook');
         if (!draft.permissionScriptId) throw new Error('命名凭据模式需要配置权限检查脚本');
       }
-      const savedMode = draft.credentialMode === 'named' || (!creating && editing.credentialMode === 'named')
+      const savedMode = draft.credentialMode !== 'shared' || (!creating && editing.credentialMode !== undefined)
         ? { credentialMode: draft.credentialMode } : {};
       const changes: DynamicToolCreateInput = {
         name: draft.name.trim(), enabled: draft.enabled,
@@ -192,19 +198,32 @@ export default function ToolManager() {
   }
 
   return <section className="tool-manager" aria-labelledby="dynamic-tools-title">
-    <div className="connections-heading"><div><h2 id="dynamic-tools-title">工具管理</h2><p>通过 cocell &lt;工具名&gt; 调用，权限修改在下次调用时生效。</p></div>
+    <div className="connections-heading"><div><h2 id="dynamic-tools-title">工具管理</h2><p>SSH 和未迁移工具沿用受保护入口。要迁移 CLI，请先配置同名服务和项目授权，再编辑工具的凭据模式。也可新建带 -http 后缀的同名服务和工具并行试用。站点初始化的 Git、MySQL 本地凭据不受此处控制。</p></div>
       <div className="tool-manager-actions"><button className="secondary-button" disabled={busy} onClick={() => void reload()}>刷新目录</button><button className="primary-button" disabled={busy} onClick={() => start()}>添加工具</button></div></div>
     {error && !editing && <p className="connections-error" role="alert">{error}</p>}{message && <p className="connections-message" role="status">{message}</p>}
     {editing && <EditorDialog title={editing === 'new' ? '添加工具' : `编辑工具：${editing.name}`} busy={busy} error={error} onClose={closeEditor}>
       <form className="secret-form tool-definition-form" onSubmit={event => void save(event)}>
       <div className="tool-form-grid">
-        <label>工具名<input required maxLength={64} pattern={TOOL_NAME_PATTERN.source} value={draft.name} disabled={editing !== 'new'} onChange={event => setField('name', event.target.value)} placeholder="例如 acme" /></label>
+        <label>工具名<input required maxLength={64} pattern={TOOL_NAME_PATTERN.source} value={draft.name} disabled={editing !== 'new'} onChange={event => {
+          const name = event.target.value;
+          const trial = name.endsWith('-http') && HTTP_TOOL_NAMES.some(tool => tool === name);
+          setDraft({ ...draft, name, credentialMode: trial ? 'http' : httpMode ? 'shared' : draft.credentialMode });
+        }} placeholder="例如 acme" /></label>
         <label className="tool-enabled"><input type="checkbox" checked={draft.enabled} onChange={event => setField('enabled', event.target.checked)} />启用</label>
       </div>
-      <label>启动参数（JSON 字符串数组）<textarea aria-label="启动参数（JSON 字符串数组）" className="tool-json" rows={3} spellCheck={false} value={argsText} onChange={event => setArgsText(event.target.value)} /></label>
-      <label>凭据模式<select aria-label="凭据模式" value={draft.credentialMode} onChange={event => setField('credentialMode', event.target.value as Draft['credentialMode'])}>
+      <label>凭据模式<select aria-label="凭据模式" value={draft.credentialMode} onChange={event => {
+        if (draftGuard && !draftGuard.canLeave(['credential-browser'])) return;
+        setField('credentialMode', event.target.value as Draft['credentialMode']);
+      }}>
         <option value="shared">共享凭据</option><option value="named">命名凭据</option>
+        {supportsHttp && <option value="http" disabled={editing !== 'new' && editing.credentialMode === 'named'}>HTTP 中转</option>}
       </select></label>
+      {supportsHttp && editing !== 'new' && editing.credentialMode === 'named' && <p className="tool-permission-help">命名凭据不能直接切换到 HTTP 中转，请先核对并移除命名授权。</p>}
+      {httpMode && <p className="tool-permission-help">只支持部分 CLI 命令，需新版 Harness 及同名 API 服务授权。原生参数、凭据和脚本保留，普通中转请求不使用这些配置。
+        <br /><code>co-cell {draft.name} api {draft.name.replace(/-http$/, '') === 'glab' ? '<path>' : 'GET <path>'}</code></p>}
+      {(!httpMode || draft.name === 'meegle') && <>
+      {httpMode && <p className="tool-permission-help">下方原生配置仅供系统内置 Meegle 只读调用使用。</p>}
+      <label>启动参数（JSON 字符串数组）<textarea aria-label="启动参数（JSON 字符串数组）" className="tool-json" rows={3} spellCheck={false} value={argsText} onChange={event => setArgsText(event.target.value)} /></label>
       <label>主凭据文件路径<input aria-label="主凭据文件路径" value={draft.credentialPath} required={draft.credentialMode === 'named'} onChange={event => setField('credentialPath', event.target.value)} placeholder="例如 .ssh/config" /></label>
       <ScriptSelector label="权限检查脚本" binding={SCRIPT_BINDINGS[0]} value={draft.permissionScriptId ?? ''} scripts={scripts} required={draft.credentialMode === 'named'}
         onChange={value => setField('permissionScriptId', value)} onPreview={script => setPreview({ id: script.id, binding: SCRIPT_BINDINGS[0], toolName: draft.name })} />
@@ -221,6 +240,7 @@ export default function ToolManager() {
         <p className="tool-permission-help">Save hook 配置后每次保存都会运行，输入 path、编辑后的 content、encoding、original（原文件 Base64）和 files。TypeScript 返回规范文件 Base64；Bash 可将原始字节写到 stdout，或更新临时 HOME 中的暂存文件。</p>
         {editing === 'new' ? <p className="tool-permission-help">保存工具后，可在这里浏览并编辑其凭据文件。</p> : embeddedCredentialOpen && editing && <ToolCredentialBrowser key={`editor-${editing.name}`} tool={editing.name} embedded onClose={() => setEmbeddedCredentialOpen(false)} />}
       </details>
+      </>}
       <div className="secret-actions"><button className="primary-button" disabled={busy || !draft.name.trim()}>{busy ? '保存中…' : '保存工具'}</button><button type="button" className="secondary-button" disabled={busy} onClick={closeEditor}>取消</button></div>
       </form>
     </EditorDialog>}
@@ -230,7 +250,8 @@ export default function ToolManager() {
       return <article className="connection-card" key={name} aria-label={name}>
         <div className="connection-profile-title"><strong>{name}</strong><span>{item ? (item.enabled ? '启用' : '停用') : '未找到工具定义'}</span></div>
         {entry?.kind === 'tool-with-credential' && <p className="tool-credential-summary">连接：{entry.credentials.length ? entry.credentials.join('、') : '暂无已登记连接'}</p>}
-        {item && <section className="tool-script-summary" aria-label={`${name} 脚本`}>
+        {item?.credentialMode === 'http' && <p className="tool-credential-summary">HTTP 中转 · 需要同名 API 服务授权</p>}
+        {item && item.credentialMode !== 'http' && <section className="tool-script-summary" aria-label={`${name} 脚本`}>
           <h3>脚本与用途</h3><ul>{SCRIPT_BINDINGS.map(binding => {
             const id = item[binding.field], script = scripts.find(value => value.id === id);
             const required = item.credentialMode === 'named' && binding.field !== 'credentialSaveScriptId';
@@ -241,7 +262,7 @@ export default function ToolManager() {
           })}</ul>
         </section>}
         <div className="secret-actions"><button className="secondary-button" disabled={busy || !item} onClick={() => item && start(item)}>编辑</button>{item && <button className="secondary-button" disabled={busy} onClick={() => void remove(item)}>删除</button>}
-          <button className="secondary-button" disabled={busy} onClick={() => toggleBrowser(name)}>{browsing === name ? '收起凭据' : '查看凭据'}</button></div>
+          {(item?.credentialMode !== 'http' || name === 'meegle') && <button className="secondary-button" disabled={busy} onClick={() => toggleBrowser(name)}>{browsing === name ? '收起凭据' : '查看凭据'}</button>}</div>
         {browsing === name && <ToolCredentialBrowser key={name} tool={name} onClose={() => setBrowsing(null)} />}
       </article>;
     })}</div>}

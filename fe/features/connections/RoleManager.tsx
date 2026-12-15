@@ -8,9 +8,13 @@ const emptyPermission = (entry: ToolCatalogEntry): ToolPermission => entry.kind 
   ? { tool: entry.name, enabled: false, credentials: [] }
   : { tool: entry.name, enabled: false };
 
-function permissionSummary(permission: ToolPermission) {
+function permissionSummary(permission: ToolPermission, catalog: RoleCatalog) {
   if (!permission.enabled) return null;
-  return <li key={permission.tool}><strong>{permission.tool}</strong>{permission.credentials?.map(name => <code key={name}>{name}</code>)}</li>;
+  const relayed = catalog.httpTools?.some(item => item.name === permission.tool);
+  return <li key={permission.tool}><strong>{permission.tool}</strong>
+    {relayed && <span>{permission.tool === 'meegle' ? '仅系统内置只读调用' : '旧授权，仅恢复原生模式后生效'}</span>}
+    {['git', 'mysql'].includes(permission.tool) && <span>仅限旧版受保护入口</span>}
+    {permission.credentials?.map(name => <code key={name}>{name}</code>)}</li>;
 }
 
 export default function RoleManager() {
@@ -101,7 +105,7 @@ export default function RoleManager() {
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (!catalog || !tools) { setError('工具角色或工具目录尚未加载，不能保存。'); return; }
+    if (!catalog || !tools) { setError('角色权限或工具目录尚未加载，不能保存。'); return; }
     const normalized = normalizePermissions(permissions);
     if (normalized.some(permission => permission.enabled && tools.find(entry => entry.name === permission.tool)?.kind === 'tool-with-credential'
       && !permission.credentials?.length)) {
@@ -131,31 +135,35 @@ export default function RoleManager() {
 
   const ready = !!catalog && !!tools && !loading;
   return <section className="role-manager" aria-labelledby="tool-roles-title">
-    <div className="connections-heading"><div><h2 id="tool-roles-title">工具角色</h2><p>所有 debug 进程共用 HOME 和连接配置。角色控制可调用哪些工具和连接名称；调用时会按角色所选名称校验权限。新项目使用当前默认角色。</p></div><button className="primary-button" disabled={busy || !ready} onClick={() => start()}>新建角色</button></div>
+    <div className="connections-heading"><div><h2 id="tool-roles-title">角色权限</h2><p>勾选 API 服务后，项目还需关联这个角色。受保护工具调用时会按角色所选名称校验权限。</p></div><button className="primary-button" disabled={busy || !ready} onClick={() => start()}>新建角色</button></div>
     {error && !editing && <p className="connections-error" role="alert">{error}</p>}
     {editing && <EditorDialog title={editing === 'new' ? '新建角色' : `编辑角色：${editing.name}`} busy={busy} error={error} onClose={closeEditor}>
       <form className="secret-form role-form" onSubmit={event => void save(event)}>
       <label>角色名称<input required maxLength={100} value={name} onChange={event => setName(event.target.value)} /></label>
       {Boolean(catalog?.availableApiResources?.length) && <fieldset className="role-tool-group" disabled={busy}>
-        <legend>API 资源权限</legend>
+        <legend>API 服务权限</legend><p className="role-tool-hint">允许访问该服务的所有中转路径和方法。原工具的权限脚本不适用于 HTTP 中转。</p>
         {catalog!.availableApiResources!.map(resource => <label key={resource} className="role-credential-check">
           <input type="checkbox" checked={apiResources.includes(resource)} onChange={event => {
             const enabled = event.target.checked;
             setApiResources(current => enabled ? [...current, resource].sort() : current.filter(item => item !== resource));
           }} /><span>{resource}</span></label>)}
       </fieldset>}
-      <div className="role-connections-heading"><strong>工具权限</strong><span>勾选工具或共享 HOME 中的连接名称。未选中的连接不会授权给项目。</span></div>
+      <details open={!catalog?.availableApiResources?.length}><summary>高级 · 受保护工具</summary>
+      <div className="role-connections-heading"><span>旧版入口可选择共享 HOME 中的连接。站点初始化的 Git、MySQL 本地凭据不受角色控制。</span></div>
       {!ready ? <p role="status">正在读取工具目录…</p> : <div className="role-tool-list">{tools!.map(entry => {
         const permission = permissions.find(item => item.tool === entry.name) ?? emptyPermission(entry);
+        if (entry.kind === 'tool' && entry.httpResource && entry.name !== 'meegle' && (editing === 'new' || !editing.permissions.some(item => item.tool === entry.name && item.enabled))) return null;
         if (entry.kind === 'tool') return <fieldset className="role-tool-group" key={entry.name} disabled={busy}>
-          <legend>{entry.name}</legend>
+          <legend>{entry.name}{['git', 'mysql'].includes(entry.name) && ' · 仅限旧版受保护入口'}</legend>
           <label className="role-credential-check"><input type="checkbox" aria-label={`${entry.name} 工具权限`} checked={permission.enabled}
-            onChange={event => setSimplePermission(entry.name, event.target.checked)} /><span>允许调用此工具</span></label>
+            onChange={event => setSimplePermission(entry.name, event.target.checked)} /><span>{entry.httpResource
+              ? entry.name === 'meegle' ? '系统内置 Meegle 只读调用' : '保留旧授权（仅恢复原生工具后生效）'
+              : '允许调用此工具'}</span></label>
         </fieldset>;
         const selected = new Set(permission.credentials ?? []);
         const unavailable = [...selected].filter(credential => !entry.credentials.includes(credential));
         return <fieldset className="role-tool-group" key={entry.name} disabled={busy}>
-          <legend>{entry.name}</legend>
+          <legend>{entry.name}{['git', 'mysql'].includes(entry.name) && ' · 仅限旧版受保护入口'}</legend>
           <p className="role-tool-hint">仅允许使用所选名称。连接配置仍由共享 HOME 管理。</p>
           <div className="role-credential-options">
             {!entry.credentials.length && !unavailable.length && <p>当前没有可用连接名称。</p>}
@@ -178,13 +186,14 @@ export default function RoleManager() {
         <label className="role-credential-check role-credential-unavailable"><input type="checkbox" checked={permission.enabled}
           onChange={event => setSimplePermission(permission.tool, event.target.checked)} /><span>保留原有权限</span></label>
       </fieldset>)}</div>}
+      </details>
       <div className="secret-actions"><button className="primary-button" disabled={busy || !ready || !name.trim()}>{busy ? '保存中…' : '保存角色'}</button><button type="button" className="secondary-button" disabled={busy} onClick={closeEditor}>取消</button></div>
       </form>
     </EditorDialog>}
-    {loading ? <p role="status">正在读取工具角色…</p> : !catalog?.roles.length ? <div className="connections-empty">暂无工具角色。</div> : <div className="secret-list">{catalog.roles.map(role => <article className="connection-card role-card" key={role.id}>
+    {loading ? <p role="status">正在读取角色权限…</p> : !catalog?.roles.length ? <div className="connections-empty">暂无角色权限。</div> : <div className="secret-list">{catalog.roles.map(role => <article className="connection-card role-card" key={role.id}>
       <div className="connection-profile-title"><strong>{role.name}</strong><span>{catalog.defaultRoleId === role.id ? '默认角色' : ''}</span></div>
-      {role.permissions.some(permission => permission.enabled) ? <ul>{role.permissions.map(permissionSummary)}</ul> : <p>无工具权限</p>}
-      {!!role.apiResources?.length && <p>API 资源 · {role.apiResources.join('、')}</p>}
+      <p>API 服务 · {role.apiResources?.join('、') || '未授权'}</p>
+      {role.permissions.some(permission => permission.enabled) && <><p>受保护工具（不影响本地凭据）</p><ul>{role.permissions.map(permission => permissionSummary(permission, catalog))}</ul></>}
       <div className="secret-actions"><button className="secondary-button" disabled={busy || catalog.defaultRoleId === role.id} onClick={() => void setDefault(role.id)}>{catalog.defaultRoleId === role.id ? '当前默认角色' : '设为默认'}</button><button className="secondary-button" aria-label={`编辑角色：${role.name}`} disabled={busy || !ready} onClick={() => start(role)}>编辑</button><button className="secondary-button" disabled={busy} onClick={() => void remove(role)}>删除</button></div>
     </article>)}</div>}
   </section>;

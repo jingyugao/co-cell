@@ -44,7 +44,7 @@ test('CLI round trip matches direct execution for opaque argv, both binary strea
     "process.stdout.write(process.argv.slice(1).join('\\0'));",
     "process.stderr.write(Buffer.from([0, 13, 10, 0xff])); process.exitCode = 19;",
   ].join('\n');
-  const direct = await capture(spawn(process.execPath, ['-e', fixture, '--', ...args]));
+  const direct = await capture(spawn(process.execPath, ['-e', fixture, '--', ...args], { env: {} }));
   for (const tool of ['lark-cli', 'meegle']) {
     let options, executable;
     const send = await relay(t, tool, (file, argv, settings) => {
@@ -60,7 +60,7 @@ test('CLI round trip matches direct execution for opaque argv, both binary strea
     });
     const script = 'import {runCliGateway} from ' + JSON.stringify(new URL('./cli-gateway.mjs', import.meta.url).href) +
       '; await runCliGateway(new URL(process.argv[1]), process.argv[2], process.argv.slice(3));';
-    assert.deepEqual(await capture(spawn(process.execPath, ['--input-type=module', '-e', script, '--', origin.href, tool, ...args])), direct);
+    assert.deepEqual(await capture(spawn(process.execPath, ['--input-type=module', '-e', script, '--', origin.href, tool, ...args], { env: {} })), direct);
     assert.equal(executable, tool === 'lark-cli' ? '/usr/local/lib/node_modules/@larksuite/cli/bin/lark-cli'
       : '/usr/local/lib/node_modules/@lark-project/meegle/bin/meegle-linux-' + process.arch);
     assert.equal(options.env.USER, tool === 'meegle' ? 'fixture' : undefined);

@@ -127,7 +127,8 @@ def pack_tree(root, output, *, include=None):
 
 def tool_assets(root):
     # Keep source-relative imports intact, including the tool dispatcher's policy modules.
-    for name in ("tool-client.mjs", "project-cli.mjs", "api-resource-client.mjs", "protected-tool.mjs", "tool-credential-bootstrap.mjs"):
+    for name in ("tool-client.mjs", "project-cli.mjs", "api-resource-client.mjs", "glab-http.mjs", "lark-http.mjs",
+                 "protected-tool.mjs", "tool-credential-bootstrap.mjs"):
         dest = root / "product/cocell" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PRODUCT / name, dest)

@@ -8,11 +8,12 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { managedCodexPermissions } from '../../packages/agentcore/src/index.mjs';
 import { executionOperation, executionWorkspace, type HostExecutionOperation } from '../../protocol/runtime-connector.js';
+import type { UserInputRequest } from '../../protocol/user-input-types.js';
 import type { Session } from '../../protocol/types.js';
 import { ConnectorExecution, HostOperationError, visibleHostError } from '../../scripts/connector-execution.js';
 import { collectNativeUserInputAnswers, nativeQuestionReply, withNativeUserInput, type NativeUserInputAnswers } from '../../util/user-input.js';
 import { HttpError } from '../../util/errors.js';
-import { ConnectorSessions } from '../host-runtimes/execution.js';
+import { ConnectorSessions, stableHostId } from '../host-runtimes/execution.js';
 import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
 import type { WebStateStore } from '../infra/storage/web-state.js';
 import type { DirectModelProvider } from '../models/direct-provider.js';
@@ -79,6 +80,36 @@ export class CentralRuntime extends ConnectorSessions {
     await this.state.saveSession({ ...session, threadId: nativeId }, session, true);
   }
 
+  override async history(session: Session, cursor?: string, limit?: number, signal?: AbortSignal) {
+    const page = await super.history(session, cursor, limit, signal);
+    if (!session.projectId || !page.nativeId || session.agentKind === 'claude-code') return page;
+    // turn/steer can acknowledge an answer long before Codex materializes the user message.
+    // Native replies take precedence. Probe only unresolved async cards on this page.
+    if (!page.turns.some(turn => turn.userInputRequests?.length)) return page;
+    const answers: NativeUserInputAnswers = new Map();
+    const pending = new Map<string, UserInputRequest>();
+    collectNativeUserInputAnswers(page.turns, answers);
+    for (const [index, turn] of page.turns.entries()) {
+      if (!turn.userInputRequests?.length) continue;
+      const resolved = withNativeUserInput(turn, answers);
+      page.turns[index] = resolved;
+      for (const request of resolved.userInputRequests ?? []) {
+        if (request.status === 'pending' && !request.id.startsWith('request_user_input:')
+            && turn.items.some(item => item.id === request.id && item.type === 'agent_message' && item.delivery === 'async'))
+          pending.set(stableHostId(session.id, turn.id, request.id), request);
+      }
+    }
+    if (pending.size) {
+      const accepted = await this.executor.acceptedAnswerIds(session.projectId, session.id, pending.keys(), signal);
+      for (const id of accepted) {
+        const request = pending.get(id)!;
+        request.status = 'queued';
+        request.deliveryStatus = 'accepted';
+      }
+    }
+    return page;
+  }
+
   // Async cards are durable agent messages, unlike socket-bound requestUserInput callbacks.
   // Only explicit answers walk backwards, collecting accepted replies before looking up the source.
   private async questionReply(session: Session, op: Extract<HostExecutionOperation, { action: 'answer' }>, signal: AbortSignal) {
@@ -87,7 +118,7 @@ export class CentralRuntime extends ConnectorSessions {
     let cursor: string | undefined;
     while (session.threadId) {
       signal.throwIfAborted();
-      const page = await this.history(session, cursor, 20, signal);
+      const page = await super.history(session, cursor, 20, signal);
       collectNativeUserInputAnswers(page.turns, answers);
       const source = page.turns.find(turn => turn.id === op.turnId);
       if (source) {
@@ -176,7 +207,7 @@ export class CentralRuntime extends ConnectorSessions {
     const signal = AbortSignal.timeout(10_000);
     for (const session of await this.state.listProjectSessions(projectId)) {
       if (!await this.executor.hasTarget(projectId, workspace, session.id)) continue;
-      const page = await this.history(session, undefined, 1, signal);
+      const page = await super.history(session, undefined, 1, signal);
       if (page.status === 'active' || page.turns.some(turn => turn.status === 'running')) return true;
       if (session.agentKind !== 'claude-code' && page.nativeId && page.status === 'idle') idle.push(page.nativeId);
     }

@@ -391,6 +391,8 @@ test('central Codex answers only historical async cards and reuses the durable a
   const session = { id: randomUUID(), projectId, threadId: null, agentKind: 'codex', settings: { executionMode: 'sandbox', model: 'selected' } } as Session;
   const client = new AppServer();
   let selected: unknown, active = 'source', priorReply = '', steerRace = false;
+  const steering = Promise.withResolvers<void>(), allowSteer = Promise.withResolvers<void>();
+  let materialized: unknown[] = [];
   const card = (id: string) => ({ type: 'agentMessage', id, delivery: 'async', text: '', questions: [{ title: 'Choice?' }] });
   const request = client.request.bind(client);
   client.request = async (method, params): Promise<any> => {
@@ -401,13 +403,15 @@ test('central Codex answers only historical async cards and reuses the durable a
     }
     if (method === 'turn/steer') {
       if (steerRace) throw new AppServerRpcError({ code: -32600, message: 'no active turn' }, method);
+      steering.resolve();
+      await allowSteer.promise;
       return { turnId: active };
     }
     if (method === 'thread/turns/list' && params.itemsView === 'full') {
       if (!params.cursor) return { data: [{ id: 'later', status: 'completed', startedAt: 2, items: [
         { type: 'userMessage', content: [{ type: 'text', text: priorReply }] }] }], nextCursor: 'older' };
       return { data: [{ id: 'source', status: client.status === 'active' ? 'inProgress' : 'completed', startedAt: 1,
-        items: [card('call_old'), card('call_active'), card('call_lost'), card('call_race'), card('call_answered'), { ...card('call_invalid'), delivery: 'sync' }] }] };
+        items: [card('call_old'), card('call_active'), card('call_lost'), card('call_race'), card('call_answered'), { ...card('call_invalid'), delivery: 'sync' }, ...materialized] }] };
     }
     if (method === 'thread/turns/list') return { data: [{ id: active, status: active ? 'inProgress' : 'completed' }] };
     if (response.thread && (method === 'thread/resume' || client.status !== 'notLoaded'))
@@ -428,6 +432,11 @@ test('central Codex answers only historical async cards and reuses the durable a
   client.requests.length = 0;
   const answer = (id: string, values = ['A']) => central.answer(session, 'source', id, values);
   const writes = () => client.requests.filter(call => ['turn/start', 'turn/steer'].includes(call.method));
+  const status = async (id: string) => {
+    const source = (await central.history(session, 'older')).turns[0];
+    const request = source.userInputRequests!.find(item => item.id === id)!;
+    return [request.status, request.deliveryStatus];
+  };
   central = restart();
   await assert.rejects(central.answer(session, 'later', 'call_old', ['A']), /问题已失效/);
   await assert.rejects(answer('call_invalid'), /问题已失效/);
@@ -439,9 +448,16 @@ test('central Codex answers only historical async cards and reuses the durable a
   await assert.rejects(answer('call_active'), /另一轮任务正在执行/);
   assert.equal(writes().length, 0);
   active = 'source';
-  await answer('call_active');
+  const sending = answer('call_active');
+  await steering.promise;
+  try { assert.deepEqual(await status('call_active'), ['pending', undefined]); }
+  finally { allowSteer.resolve(); }
+  await sending;
   assert.equal(writes()[0].method, 'turn/steer');
   assert.equal(writes()[0].params.expectedTurnId, 'source');
+  // The accepted steer is not yet in thread/turns/list. Only its own card should stop accepting replies.
+  assert.deepEqual(await status('call_active'), ['queued', 'accepted']);
+  assert.deepEqual(await status('call_old'), ['pending', undefined]);
   client.status = 'notLoaded';
   await answer('call_old');
   const start = writes()[1];
@@ -454,6 +470,14 @@ test('central Codex answers only historical async cards and reuses the durable a
     questionItemId: JSON.stringify(['request_user_input_async', 'call_old', 0]) }]);
   priorReply = text.replace('call_old', 'call_answered');
   central = restart();
+  assert.deepEqual(await status('call_active'), ['queued', 'accepted']);
+  assert.deepEqual(await status('call_old'), ['queued', 'accepted']);
+  materialized = [{ type: 'userMessage', content: [{ type: 'text', text: 'original' }] },
+    { type: 'userMessage', content: writes()[0].params.input }];
+  const confirmed = (await central.history(session, 'older')).turns[0].userInputRequests!.find(item => item.id === 'call_active')!;
+  assert.equal(confirmed.status, 'answered');
+  assert.equal(confirmed.answer, 'A');
+  assert.equal(confirmed.answerTurnId, 'source');
   await answer('call_old');
   await assert.rejects(answer('call_old', ['B']), /不同操作/);
   await assert.rejects(answer('call_answered'), /问题已经回答/);
@@ -463,6 +487,7 @@ test('central Codex answers only historical async cards and reuses the durable a
   client.turnError = undefined;
   central = restart();
   await assert.rejects(answer('call_lost'), /结果未知/);
+  assert.deepEqual(await status('call_lost'), ['pending', undefined]);
   assert.equal(writes().length, 3);
 
   client.status = 'active';

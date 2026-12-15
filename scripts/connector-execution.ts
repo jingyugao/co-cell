@@ -135,6 +135,25 @@ export class ConnectorExecution {
     return saved?.projectId === projectId && saved.workspaceId === workspaceId;
   }
 
+  async acceptedAnswerIds(projectId: string, sessionId: string, ids: Iterable<string>, signal?: AbortSignal) {
+    const accepted = new Set<string>();
+    const valid = (id: string) => /^[a-f0-9-]{36}$/i.test(id);
+    if (!this.central || !valid(projectId) || !valid(sessionId)) return accepted;
+    const target = await readRecord<Pick<Workspace, 'projectId' | 'workspaceId'>>(join(this.directory, 'bindings', 'target-' + sessionId + '.json'));
+    if (target?.projectId !== projectId || !/^[a-f0-9]{64}$/.test(target.workspaceId)) return accepted;
+    const directory = join(this.directory, target.workspaceId + '-' + projectId, 'codex', sessionId);
+    for (const id of ids) {
+      signal?.throwIfAborted();
+      if (!valid(id)) continue;
+      const receipt = await readRecord<OperationRecord>(join(directory, id + '.json'));
+      // Only an answer has an empty success object at this key. Exclude reservations, errors and ordinary submits.
+      if (receipt && !receipt.error && /^[a-f0-9]{64}$/.test(receipt.digest)
+          && receipt.value !== null && typeof receipt.value === 'object' && !Array.isArray(receipt.value)
+          && !Object.keys(receipt.value).length) accepted.add(id);
+    }
+    return accepted;
+  }
+
   private async pinTarget(workspace: Workspace, kind: Kind, sessionId: string, endpoint: string, cwd: string, instructions?: string) {
     // Pin before dispatch, including Claude sessions without a native ID and interrupted writes.
     const file = join(this.directory, 'bindings', 'target-' + sessionId + '.json');

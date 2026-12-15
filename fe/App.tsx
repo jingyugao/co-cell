@@ -430,8 +430,8 @@ export default function App() {
     finally { setResumingProject(null); }
   }
   const historyReady = !project || (isProjectSandboxReady(project) && !entry.pending);
-  const centralCodexError = project?.centralRuntime && !modelConfigPending && config?.codexModelError;
-  const codexAvailable = config?.capabilities.codex !== false || Boolean(centralCodexError);
+  const codexError = !modelConfigPending && config?.codexModelError;
+  const codexAvailable = config?.capabilities.codex !== false || Boolean(codexError);
   const claudeAvailable = Boolean(config?.capabilities.claudeCode);
   const agentKind = selected ? selectedSummary?.agentKind ?? 'codex'
     : claudeAvailable && (!codexAvailable || draftAgentKind === 'claude-code') ? 'claude-code' : 'codex';
@@ -498,8 +498,11 @@ export default function App() {
       claudeEffort: claudeDraftEffort,
     }),
   });
-  const modelUnavailable = centralCodex && (modelConfigPending || Boolean(centralCodexError) || !codexOptions?.some(option =>
-    option.id === settings?.modelEntryId && option.model === settings.model));
+  const modelUnavailable = centralCodex
+    ? modelConfigPending || Boolean(codexError) || !codexOptions?.some(option =>
+      option.id === settings?.modelEntryId && option.model === settings.model)
+    : !selected && agentKind === 'codex' && project?.executionMode === 'sandbox' &&
+      (Boolean(codexError) || Boolean(codexOptions?.length && !settings?.model));
   function refreshRejectedModel(err: unknown, id = selected) {
     if (!centralCodex || !selectionCurrent(id) || !(err instanceof ApiError)
       || !['CODEX_MODEL_UNAVAILABLE', 'CODEX_MODELS_UNAVAILABLE'].includes(err.code ?? '')) return false;
@@ -1019,7 +1022,7 @@ export default function App() {
       {error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon-button" onClick={() => setError('')} aria-label="关闭错误"><Icon name="close" size={15} /></button></div>}
       {session?.historyError && <div className="error-banner" role="status">{session.historyError}</div>}
       {(modelUnavailable && !modelConfigPending || project?.centralRuntime && modelConfigPending && error) && <div className="error-banner" role="alert">
-        <span>{modelConfigPending ? '项目模型配置尚未加载' : centralCodexError ? centralCodexError.error : settings?.model ? '当前模型不可用，请重新选择模型' : '请选择 Codex 模型'}</span>
+        <span>{modelConfigPending ? '项目模型配置尚未加载' : codexError ? codexError.error : settings?.model ? '当前模型不可用，请重新选择模型' : '请选择 Codex 模型'}</span>
         <button type="button" onClick={() => { setError(''); setModelRefresh(value => value + 1); }}>刷新模型</button>
       </div>}
       {subagentHistory.error && !sandboxNotReady && <div className="error-banner" role="status">子代理对话暂时无法加载，正在自动重试。</div>}

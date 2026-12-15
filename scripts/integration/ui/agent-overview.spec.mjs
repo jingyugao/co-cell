@@ -212,19 +212,25 @@ test('editing a connection preserves both model catalogs and requires explicit c
     harnesses: { codex: { ...codex, hasCredential: true }, 'claude-code': { ...claude, hasCredential: true } } };
   const release = { ...profile, id, name: '审查助手', release: { digest: 'sha256:' + 'a'.repeat(64), harnessRevision: 'b'.repeat(64) } };
   const writes = [];
-  let unavailable = false;
-  await page.route('**/api/agents', route => unavailable ? route.fulfill({ status: 503, json: { error: 'offline' } })
-    : route.fulfill({ json: [{ ...profile, centralDefaultsEnabled: true }, release] }));
+  let reads = 0;
+  await page.route('**/api/agents', route => {
+    reads++;
+    return route.fulfill({ json: [{ ...profile, centralDefaultsEnabled: true }, release] });
+  });
   await page.route('**/api/agent-builder/**', route => {
     const path = new URL(route.request().url()).pathname;
     return route.fulfill({ json: path.endsWith('/options') ? options : path.endsWith('/builtin') ? { paths: [] } : [] });
   });
-  await page.route('**/api/agents/default', route => {
-    const body = route.request().postDataJSON();
+  await page.route('**/api/agents/default/connections/claude-code', route => {
+    const request = route.request();
+    expect(request.method()).toBe('PATCH');
+    const body = request.postDataJSON();
     writes.push(body);
-    const { credential, ...next } = body.harnesses['claude-code'];
-    profile.harnesses['claude-code'] = { ...next, hasCredential: Boolean(credential) };
-    profile.revision = 'b'.repeat(64);
+    if (body.expectedRevision !== profile.revision)
+      return route.fulfill({ status: 409, json: { error: 'Agent 已修改' } });
+    const { credential, endpoint, authMode } = body;
+    profile.harnesses['claude-code'] = { ...claude, endpoint, authMode, hasCredential: Boolean(credential) };
+    profile.revision = String(writes.length).repeat(64);
     return route.fulfill({ json: profile });
   });
   await page.goto('/#files');
@@ -247,17 +253,13 @@ test('editing a connection preserves both model catalogs and requires explicit c
   await expect(key).toHaveValue('');
   await expect(save).toBeDisabled();
   await dialog.getByLabel('清除已保存的密钥').check();
-  unavailable = true;
-  await save.click();
-  await expect(dialog.getByRole('alert')).toContainText('未提交修改');
-  expect(writes).toEqual([]);
-  unavailable = false;
+  const initialReads = reads;
   profile.name = '改名后的 Agent';
   profile.description = '另一位管理员更新的说明';
   await save.click();
   await expect(dialog).toHaveCount(0);
-  expect(writes).toEqual([{ name: profile.name, description: profile.description, expectedRevision: 'a'.repeat(64),
-    harnesses: { codex, 'claude-code': { ...claude, authMode: 'bearer', endpoint: claude.endpoint + '/other', credential: null } } }]);
+  expect(writes).toEqual([{ expectedRevision: 'a'.repeat(64), authMode: 'bearer', endpoint: claude.endpoint + '/other', credential: null }]);
+  await expect(page.getByRole('heading', { name: profile.name })).toBeVisible();
   await expect(page.getByText('API Key 未配置', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '管理 Codex 模型' })).toBeVisible();
   await expect(page.getByText('fast', { exact: true })).toBeVisible();
@@ -269,16 +271,17 @@ test('editing a connection preserves both model catalogs and requires explicit c
   await key.fill('synthetic-replacement');
   await save.click();
   await expect(dialog).toHaveCount(0);
-  expect(writes[1]).toMatchObject({ expectedRevision: 'b'.repeat(64), harnesses: {
-    'claude-code': { credential: 'synthetic-replacement', endpoint: 'https://another.example.test' },
-  } });
+  expect(writes[1]).toEqual({ expectedRevision: '1'.repeat(64), authMode: 'bearer',
+    credential: 'synthetic-replacement', endpoint: 'https://another.example.test' });
   await expect(page.locator('.agent-detail')).not.toContainText('synthetic-replacement');
   await edit.click();
   await key.fill('synthetic-again');
   profile.revision = 'c'.repeat(64);
   await save.click();
   await expect(dialog.getByRole('alert')).toContainText('配置已变化');
-  expect(writes).toHaveLength(2);
+  await expect(key).toHaveValue('');
+  expect(writes).toHaveLength(3);
+  expect(reads).toBe(initialReads);
   await dialog.getByRole('button', { name: '取消' }).click();
   await page.getByRole('button', { name: /审查助手/ }).click();
   await expect(page.getByText(claude.endpoint, { exact: true })).toBeVisible();

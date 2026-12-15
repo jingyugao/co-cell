@@ -71,6 +71,7 @@ test('dynamic execution metadata and credential paths are validated before spawn
     await assert.rejects(authorize(reply({ ...valid, home: '/home/debug/alternate' })), /Invalid tool authorization/);
     await assert.rejects(authorize(reply({ ...valid, path: '../escape' })), /Invalid tool authorization/);
     await assert.rejects(authorize(reply({ ...valid, execution: execution({ executable: '/tmp/attacker' }) })), /Invalid dynamic tool execution/);
+    await assert.rejects(authorize(reply({ ...valid, execution: execution({ executable: 'bin/kubectl' }) })), /Invalid dynamic tool execution/);
     await assert.rejects(authorize(reply({ ...valid, execution: execution({ env: { HOME: '/attacker' } }) })), /Invalid dynamic tool environment/);
     await assert.rejects(authorize(reply({ ...valid, execution: execution({ env: { TOKEN: '${CREDENTIAL}' } }), path: undefined })), /requires a configured credential/);
     await assert.rejects(authorize(reply({ ...valid, args: ['\0'] })), /Invalid tool authorization/);

@@ -3,7 +3,7 @@ import { installProjectDefectRoutes, type ProjectDefects } from './projects/defe
 import { sandboxClaudeDefault } from './execution/claude-box.js';
 import { registeredHostModel, registeredHostSettings } from './host-runtimes/execution.js';
 import { CodexCatalogError } from './models/central-codex.js';
-import { nativeCodexOptions } from './models/native-codex.js';
+import { boxCodexOptions, nativeCodexOptions } from './models/native-codex.js';
 import type { AgentProfiles } from './shared-files/agent-profiles.js';
 import type { AgentRuntime } from './shared-files/agent-runtime.js';
 import { installAgentRoutes, profileFiles } from './shared-files/agent-routes.js';
@@ -164,24 +164,18 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
       agentModels && (!project || project.executionMode === 'sandbox')
       ? await agentModels.config(projectId, project?.sandbox?.creation ? undefined : project?.sandbox?.id, c.req.raw.signal) : await models.sessionModelConfig();
     const [nativeCodex, nativeClaude] = await Promise.all([
-      project && !project.centralRuntime && catalog.defaults.model ? manager.projectCodexModels(project, signal).catch(() => undefined) : undefined,
+      project && !project.centralRuntime && catalog.defaults.model ? manager.projectCodexModels(project, signal, restrictNativeCodex).catch(() => null) : undefined,
       project && catalog.claudeDefaults ? manager.sandboxClaudeDefaults(project, signal).catch(() => undefined) : undefined,
     ]);
-    const modelOptions = nativeCodex && restrictNativeCodex
-      ? catalog.modelOptions.filter(option => nativeCodex.some(native => native.model === option.model))
-      : nativeCodex?.length ? nativeCodexOptions(nativeCodex).map(option =>
-        catalog.modelOptions.find(existing => existing.channelId === 'agent' && existing.model === option.model) ?? option) : catalog.modelOptions;
+    const codex = boxCodexOptions({ ...catalog, restrictNativeCodex }, nativeCodex);
     const sandboxClaude = (!project || project.executionMode === 'sandbox') && catalog.claudeDefaults;
     const claudeModelOptions = sandboxClaude
       ? [runtimeDefaultOption(sandboxClaudeDefault, nativeClaude?.model ?? sandboxClaude.model), ...catalog.claudeModelOptions] : catalog.claudeModelOptions;
-    const defaults = modelOptions.find(option => option.id === catalog.defaults.modelEntryId)
-      ?? modelOptions.find(option => option.model === (nativeCodex?.find(model => model.isDefault)?.model ?? catalog.defaults.model))
-      ?? (restrictNativeCodex ? { model: '', modelEntryId: undefined } : catalog.defaults);
-    return c.json({ ...config, ...catalog, modelOptions, claudeModelOptions,
+    return c.json({ ...config, ...catalog, ...codex, claudeModelOptions,
       claudeDefaults: sandboxClaude ? sandboxClaudeDefault : catalog.claudeDefaults,
-      models: [...new Set(modelOptions.map(option => option.model))],
-      defaults: { ...config.defaults, model: defaults.model, modelEntryId: 'id' in defaults ? defaults.id : defaults.modelEntryId },
-      capabilities: { ...config.capabilities, ...(project?.centralRuntime && { nativeWebSocket: false }), codex: project?.centralRuntime || restrictNativeCodex ? modelOptions.length > 0 : Boolean(catalog.defaults.model),
+      models: [...new Set(codex.modelOptions.map(option => option.model))],
+      defaults: { ...config.defaults, model: codex.defaults.model, modelEntryId: codex.defaults.modelEntryId },
+      capabilities: { ...config.capabilities, ...(project?.centralRuntime && { nativeWebSocket: false }), codex: project?.centralRuntime || restrictNativeCodex ? codex.modelOptions.length > 0 : Boolean(catalog.defaults.model),
         claudeCode: Boolean(config.capabilities.claudeCode && catalog.claudeModelOptions.length),
         claudePermissionModes: nativeClaude?.supportsPermissionModes } });
   });

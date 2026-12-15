@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentHarnesses, AgentHarnessInput, AgentProfile } from '../../../protocol/agent-profile-types';
+import type { AgentConnectionInput, AgentProfile } from '../../../protocol/agent-profile-types';
 import type { AgentKind } from '../../../protocol/types';
 import { api, ApiError } from '../../lib/api';
 
@@ -42,40 +42,14 @@ export default function AgentConnectionDialog({ agent, kind, label, onClose, onS
     if (!canSave || agent.release) return;
     setSaving(true);
     setError('');
-    // Name and description are required on PATCH but aren't part of the asset revision.
-    let latest: AgentProfile | undefined;
+    const input: AgentConnectionInput = {
+      expectedRevision: agent.revision, endpoint,
+      ...(kind === 'claude-code' && { authMode }),
+      credential: clear ? null : key.trim() || undefined,
+    };
     try {
-      const profiles = await api<AgentProfile[]>('/api/agents', { cache: 'no-store', signal: AbortSignal.timeout(20_000) });
-      latest = profiles.find(item => item.id === agent.id);
-    } catch {
-      setError('无法核对当前 Agent，未提交修改。请稍后重试。');
-      setSaving(false);
-      return;
-    }
-    if (!latest || latest.release || latest.revision !== agent.revision) {
-      setError('Agent 配置已变化，未提交修改。请刷新页面后重试。');
-      resetCredential();
-      setSaving(false);
-      return;
-    }
-    // PATCH replaces all engines. Keep original model lists, not central session preferences.
-    const harnesses: AgentHarnesses<AgentHarnessInput> = {};
-    for (const engine of ['codex', 'claude-code'] as const) {
-      const current = agent.harnesses?.[engine];
-      if (!current) continue;
-      const channel: AgentHarnessInput = { endpoint: current.endpoint, model: current.model, models: current.models };
-      if (engine === 'claude-code') channel.authMode = current.authMode;
-      if (engine === kind) {
-        channel.endpoint = endpoint;
-        if (engine === 'claude-code') channel.authMode = authMode;
-        channel.credential = clear ? null : key.trim() || (changed ? null : undefined);
-      }
-      harnesses[engine] = channel;
-    }
-    try {
-      const result = await api<AgentProfile>('/api/agents/' + encodeURIComponent(agent.id), {
-        method: 'PATCH', signal: AbortSignal.timeout(30_000),
-        body: JSON.stringify({ name: latest.name, description: latest.description, expectedRevision: agent.revision, harnesses }),
+      const result = await api<AgentProfile>('/api/agents/' + encodeURIComponent(agent.id) + '/connections/' + kind, {
+        method: 'PATCH', signal: AbortSignal.timeout(30_000), body: JSON.stringify(input),
       });
       onSaved(result);
     } catch (reason) {

@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { centralChoice, CentralCodexModels, CodexCatalogError } from './central-codex.js';
 import type { NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
-import type { AgentModelCatalog, AgentModelDefaults } from '../../protocol/agent-profile-types.js';
+import type { AgentModelCatalog, AgentModelCatalogInput, AgentModelDefaults, AgentModelDefaultsInput } from '../../protocol/agent-profile-types.js';
 import type { AgentKind, CodexModelError, Session, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { agentCodexProvider, harnessBaseUrl, harnessKinds, harnessModels, type AgentHarnessCredentials } from '../shared-files/agent-harnesses.js';
+import type { AgentProfiles } from '../shared-files/agent-profiles.js';
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import type { ModelSelection } from './service.js';
 import { ModelService } from './service.js';
@@ -46,8 +47,34 @@ export class AgentModels {
       enabled: harnessModels(entry) };
   }
 
-  catalogSaved(source: Source, kind: AgentKind) {
+  async updateModels(profiles: Pick<AgentProfiles, 'projectHarnesses' | 'saveModelSelection'>,
+    id: string, kind: AgentKind, input: AgentModelCatalogInput | AgentModelDefaultsInput) {
+    const source = await profiles.projectHarnesses(id);
+    if (source.frozen) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
+    const { expectedRevision, model } = input;
+    if (source.revision !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+    const entry = source.runtime?.harnesses[kind];
+    if (!entry) throw disabled(kind);
+    const preference = { expectedRevision, model: model === entry.model ? null : model };
+    const unavailable = () => new HttpError(409, '模型当前不可用，请刷新后重新选择');
+    if (!('models' in input)) {
+      if (model !== null) {
+        const { engines } = await this.centralDefaults(source, kind);
+        if (!engines[kind]?.models.includes(model)) throw unavailable();
+      }
+      return profiles.saveModelSelection(id, kind, preference);
+    }
+
+    const selected = new Set(input.models);
+    if (!selected.has(input.model)) throw new HttpError(400, '默认模型必须在已选择的模型中');
+    const catalog = await this.modelCatalog(source, kind);
+    const available = new Set(catalog.compatible ?? catalog.models);
+    if (input.models.some(name => !available.has(name))) throw unavailable();
+    const preferenceOnly = this.central && catalog.explicit && selected.size === catalog.enabled.length &&
+      catalog.enabled.every(name => selected.has(name));
+    const saved = await profiles.saveModelSelection(id, kind, preferenceOnly ? preference : { ...input, models: [...selected] });
     if (this.central && kind === 'codex' && source.runtime) this.catalog?.invalidate(source.runtime);
+    return saved;
   }
 
   async centralDefaults(source: Source & { revision: string }, only?: AgentKind): Promise<AgentModelDefaults> {

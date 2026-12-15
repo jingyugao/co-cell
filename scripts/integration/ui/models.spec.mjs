@@ -149,8 +149,8 @@ test('central Codex refreshes an expired default without replacing or sending th
   await expect.poll(() => attempts).toEqual(['expired', 'current']);
 });
 
-test('central Codex discovery failure allows explicit Claude use and retry without a default', async ({ page, ui }) => {
-  ui.projects.get('other').centralRuntime = true;
+for (const central of [true, false]) test(`${central ? 'central' : 'Box'} Codex discovery failure allows explicit Claude use and retry without a default`, async ({ page, ui }) => {
+  ui.projects.get('other').centralRuntime = central;
   let available = false;
   await page.route('**/api/config?projectId=other', route => route.fulfill({ json: {
     defaults: { ...ui.sessions.get('old-session').settings, model: '' },

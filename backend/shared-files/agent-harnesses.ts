@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
-import type { AgentHarnessConfig, AgentHarnesses, AgentHarnessInput, AgentModelDiscoveryRequest } from '../../protocol/agent-profile-types.js';
+import type { AgentConnectionInput, AgentHarnessConfig, AgentHarnesses, AgentHarnessInput, AgentModelDiscoveryRequest } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
 import type { SecretCrypto } from '../secrets/crypto.js';
 import { anthropicBaseUrl, discoverModelNames, validateEndpoint, type ModelSelection } from '../models/service.js';
@@ -18,7 +18,7 @@ export function harnessBaseUrl(kind: AgentKind, value: string): string {
 }
 
 const modelName = z.string().trim().min(1).max(200).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '模型名称无效');
-const connectionInput = z.object({
+export const connectionInput = z.object({
   endpoint: z.string().trim().min(1).max(2048),
   credential: z.string().trim().max(4096).refine(value => !/[\u0000-\u001f\u007f]/.test(value), '凭据格式无效').nullable().optional(),
 }).strict();
@@ -79,6 +79,20 @@ function checkCredentialOrigin(endpoint: string, credential: string | null | und
 export class AgentHarnessCredentials {
   constructor(private readonly crypto: SecretCrypto, private readonly discover: typeof discoverModelNames = discoverModelNames) {}
 
+  private seal(kind: AgentKind, credential?: string | null, old?: StoredHarness) {
+    return credential === null ? undefined : credential
+      ? this.crypto.seal(kind, context, Buffer.from(credential)) : old?.ciphertext;
+  }
+
+  updateConnection(kind: AgentKind, input: AgentConnectionInput, old: StoredHarness): StoredHarness {
+    const endpoint = harnessBaseUrl(kind, input.endpoint);
+    const authMode = input.authMode ?? old.authMode;
+    const changed = endpoint !== old.endpoint || (authMode ?? 'api-key') !== (old.authMode ?? 'api-key');
+    if (changed && old.ciphertext && input.credential !== null && !input.credential)
+      throw new HttpError(400, 'Endpoint 或认证方式已变更，请输入新凭据或清除已保存的凭据');
+    return { ...old, endpoint, authMode, ciphertext: this.seal(kind, input.credential, old) };
+  }
+
   configure(input: AgentHarnesses<AgentHarnessInput>, previous?: StoredAgentHarnesses): StoredAgentHarnesses {
     const validated = agentHarnessInput.parse(input);
     const harnesses: AgentHarnesses<StoredHarness> = {};
@@ -96,8 +110,7 @@ export class AgentHarnessCredentials {
       }
       const endpoint = harnessBaseUrl(kind, entry.endpoint);
       checkCredentialOrigin(endpoint, credential, old);
-      const ciphertext = credential === null ? undefined : credential
-        ? this.crypto.seal(kind, context, Buffer.from(credential)) : old?.ciphertext;
+      const ciphertext = this.seal(kind, credential, old);
       const claude = kind === 'claude-code' ? validated[kind] : undefined;
       harnesses[kind] = { endpoint, model,
         ...(old?.explicitModels ? { models: harnessModels(old), explicitModels: true }

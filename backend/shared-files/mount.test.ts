@@ -412,6 +412,65 @@ test('Agent model discovery routes validate kind and preserve the Claude request
   assert.deepEqual(await agents.get(agent.id), agent);
 });
 
+test('connection PATCH changes only the chosen engine and never reuses credentials for a different target', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-connection-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = new AgentHarnessCredentials(new SecretCrypto(Buffer.alloc(32, 5).toString('base64')),
+    async () => assert.fail('connection edits must not contact the provider'));
+  const profiles = new AgentProfiles(root, undefined, undefined, credentials);
+  await profiles.init();
+  const endpoint = 'https://models.example';
+  await profiles.migrateModels({ agentMigrationDefaults: async () => ({
+    codex: { endpoint, model: 'codex', modelEntryId: 'id', channelId: 'code', apiKey: 'fixture-codex' },
+    'claude-code': { endpoint, model: 'one', models: ['one', 'two'], modelEntryId: 'two', channelId: 'chat',
+      apiKey: 'fixture-claude', authMode: 'api-key', claudeModelAliases: { sonnet: 'two' } },
+  }) });
+  await profiles.saveModelSelection('default', 'claude-code', {
+    expectedRevision: (await profiles.projectHarnesses('default')).revision, model: 'one', models: ['one', 'two'],
+  });
+  const original = await profiles.saveModelSelection('default', 'claude-code', {
+    expectedRevision: (await profiles.projectHarnesses('default')).revision, model: 'two',
+  });
+  const before = (await profiles.profileRuntime('default'))!.harnesses;
+  await profiles.update('default', { name: 'Renamed', description: 'Concurrent edit' });
+  const app = createApp({ dataDirectory: root } as never, {} as AppConfig, ['localhost'],
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, profiles);
+  const patch = async (kind: string, changes: object, status: number, id = 'default') => {
+    const res = await app.request('/api/agents/' + id + '/connections/' + kind, {
+      method: 'PATCH', headers: { host: 'localhost', 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, expectedRevision: original.revision, ...changes }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, status, text);
+    assert.doesNotMatch(text, /fixture-|ciphertext/);
+    return JSON.parse(text);
+  };
+  const frozen = crypto.randomUUID();
+  await writeFile(join(profiles.root, 'profiles', frozen + '.json'), JSON.stringify({
+    ...original, id: frozen, release: { digest: 'sha256:' + original.revision, harnessRevision: 'b'.repeat(64) },
+  }));
+  await patch('codex', { credential: null }, 409, frozen);
+  await patch('codex', { authMode: 'bearer' }, 400);
+  await patch('codex', { model: 'other' }, 400);
+  await patch('codex', { endpoint: endpoint + '/other' }, 400);
+  await patch('claude-code', { authMode: 'bearer', credential: ' ' }, 400);
+  await patch('claude-code', { endpoint: 'https://other.example' }, 400);
+  const changed = await patch('claude-code', { endpoint: endpoint + '/other/v1/messages', authMode: 'bearer', credential: 'fixture-new' }, 200);
+  assert.equal(changed.name, 'Renamed');
+  assert.equal(changed.description, 'Concurrent edit');
+  assert.equal(changed.centralModelDefaults['claude-code'], 'two');
+  const after = (await profiles.profileRuntime('default'))!.harnesses;
+  assert.deepEqual(after.codex, before.codex);
+  assert.equal(credentials.open('claude-code', after['claude-code']!), 'fixture-new');
+  assert.deepEqual(after['claude-code'], { ...before['claude-code'], endpoint: endpoint + '/other', authMode: 'bearer',
+    ciphertext: after['claude-code']!.ciphertext });
+  await patch('codex', { credential: null }, 409);
+  const cleared = await patch('codex', { expectedRevision: changed.revision, credential: null }, 200);
+  assert.equal(cleared.harnesses.codex.hasCredential, false);
+  assert.equal(cleared.harnesses['claude-code'].hasCredential, true);
+});
+
 test('Agent installation metadata reads only the current Box pin', async t => {
   const root = await mkdtemp(join(tmpdir(), 'cocell-agent-installation-'));
   t.after(() => rm(root, { recursive: true, force: true }));

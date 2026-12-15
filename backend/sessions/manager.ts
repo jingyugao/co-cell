@@ -1,6 +1,6 @@
 import { generateSessionTitle, type ModelService } from '../models/service.js';
 import type { AgentModels } from '../models/agent-models.js';
-import { isNativeCodexModel } from '../models/native-codex.js';
+import { isNativeCodexModel, nativeCodexUnavailable, validateCodexChoice } from '../models/native-codex.js';
 import { traced, traceEvent } from '@co-cell/sandbox';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -297,26 +297,36 @@ export class SessionManager {
     if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
     return this.claude?.modelDefaults(project.sandbox.id, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
   }
-  async projectCodexModels(project: Project, signal: AbortSignal) {
+  async projectCodexModels(project: Project, signal: AbortSignal, restricted = false) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
     if (project.workspaceId) return this.registeredHost?.codexModels(project.id, deadline);
     if (this.central?.includes(project.id)) return;
     if (!project.sandbox || project.sandbox.status === 'paused' || project.sandbox.creation) return;
+    // ProjectService clears transient state. Avoid connecting to a suspended Box during selection.
+    if (restricted && this.sandbox?.codexModels) {
+      const box = project.sandbox.status === 'unknown' && this.sandbox.querySandbox
+        ? await abortable(querySandbox(this.sandbox, project.sandbox), deadline) : project.sandbox;
+      if (box.status === 'paused' || box.status === 'starting') return;
+      if (box.status === 'unavailable') throw new HttpError(503, nativeCodexUnavailable);
+    }
     return this.sandbox?.codexModels?.(project.sandbox.id, deadline);
   }
 
-  private async validateNativeCodexModel(projectId: string | undefined, settings: Settings) {
-    if (!projectId || !isNativeCodexModel(settings)) throw new HttpError(400, '请选择当前 Codex 运行时中的模型');
-    const project = this.projects.get(projectId);
-    if (project.executionMode === 'sandbox' && !project.workspaceId && this.agentModels) {
-      const config = await this.agentModels.config(projectId, project.sandbox?.id);
-      if (!config.defaults.model) throw new HttpError(409, '项目 Agent 未启用 Codex');
-      if (config.restrictNativeCodex && !config.modelOptions.some(option => option.model === settings.model))
-        throw new HttpError(400, '此 Codex 模型未在项目 Agent 中启用');
+  private async validateCodexModel(projectId: string | undefined, settings?: Settings,
+    catalog?: Awaited<ReturnType<AgentModels['config']>>) {
+    const native = settings && isNativeCodexModel(settings);
+    if (!projectId) {
+      if (native) throw new HttpError(400, '请选择当前 Codex 运行时中的模型');
+      return;
     }
-    const models = await this.projectCodexModels(project, AbortSignal.timeout(3000)).catch(() => undefined);
-    if (!models) throw new HttpError(503, '无法读取当前 Codex 运行时的模型，请稍后重试');
-    if (!models.some(option => option.model === settings.model)) throw new HttpError(400, '当前 Codex 运行时未提供此模型');
+    const project = this.projects.get(projectId);
+    if (project.executionMode === 'sandbox' && !project.workspaceId) {
+      catalog ??= await this.agentModels?.config(projectId, project.sandbox?.id);
+    }
+    if (!native && !catalog?.restrictNativeCodex) return;
+    if (catalog && !catalog.defaults.model) throw new HttpError(409, '项目 Agent 未启用 Codex');
+    const models = await this.projectCodexModels(project, AbortSignal.timeout(3000), catalog?.restrictNativeCodex).catch(() => null);
+    return validateCodexChoice(catalog, models, settings);
   }
   private models?: ModelService;
   private agentModels?: AgentModels;
@@ -1362,7 +1372,7 @@ export class SessionManager {
           throw new HttpError(400, '请选择当前 Codex 运行时中的模型');
         return fixed;
       }
-      await this.validateNativeCodexModel(session.projectId, settings);
+      await this.validateCodexModel(session.projectId, settings);
       return { ...fixed, model: settings.model, modelEntryId: settings.modelEntryId };
     }
     const selected = await this.hostClaudeSelection({ ...session, settings }, true);
@@ -2741,7 +2751,11 @@ export class SessionManager {
         && (input.settings?.model === undefined && input.settings?.modelEntryId === undefined || proposed.modelEntryId === sandboxClaudeDefault.modelEntryId);
       const nativeCodex = !claude && executionMode === 'sandbox' && isNativeCodexModel(proposed)
         && !(project && this.central?.includes(project.id));
-      if (nativeCodex) await this.validateNativeCodexModel(project?.id, proposed);
+      if (nativeCodex || !claude && agentConfig?.restrictNativeCodex) {
+        const explicit = input.settings?.model !== undefined || input.settings?.modelEntryId !== undefined;
+        const defaults = await this.validateCodexModel(project?.id, nativeCodex || explicit ? proposed : undefined, agentConfig);
+        if (defaults) Object.assign(proposed, defaults);
+      }
       const selected = runtimeDefault || nativeCodex ? undefined : agentModels ? await agentModels.selection({ projectId: project?.id, sandbox: project?.sandbox,
         agentKind: input.agentKind }, proposed, 'new')
         : claude ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);
@@ -2831,9 +2845,10 @@ export class SessionManager {
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
     const runtimeDefault = session.agentKind === 'claude-code' && !registered && proposed.modelEntryId === sandboxClaudeDefault.modelEntryId;
-    const nativeCodex = session.agentKind !== 'claude-code' && !registered && !this.centralSession(session)
-      && session.settings.executionMode === 'sandbox' && isNativeCodexModel(proposed);
-    if (changedModel && nativeCodex) await this.validateNativeCodexModel(projectId, proposed);
+    const boxCodex = session.agentKind !== 'claude-code' && !registered && !this.centralSession(session)
+      && session.settings.executionMode === 'sandbox';
+    const nativeCodex = boxCodex && isNativeCodexModel(proposed);
+    if (changedModel && boxCodex) await this.validateCodexModel(projectId, proposed);
     if (changedModel && !registered && !runtimeDefault && !nativeCodex) selected = this.agentModels && session.settings.executionMode === 'sandbox'
       ? await this.agentModels.selection(session, proposed, 'update') : session.agentKind === 'claude-code'
       ? await this.claudeModels.claudeSelection(proposed, true) : await this.models?.selection(proposed, true);

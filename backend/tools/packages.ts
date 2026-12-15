@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, parse, resolve } from 'node:path';
 import type { ToolPackage, ToolPackageInput } from '../../protocol/tool-types.js';
+import { validToolPackagePath } from '../../util/dynamic-tool-config.mjs';
 import { HttpError } from '../../util/errors.js';
 
 export const MAX_TOOL_PACKAGE_BYTES = 64 * 1024 * 1024;
@@ -12,8 +13,7 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'E
 export const packageVersionPattern = /^[a-f0-9]{64}$/;
 const packageDigest = (files: ToolPackage['files']) => createHash('sha256').update(JSON.stringify(files)).digest('hex');
 export function toolPackagePath(path: string) {
-  if (path.length > 512 || path === metadataFile ||
-      !/^(?:[A-Za-z0-9_+.-]+\/)*[A-Za-z0-9_+.-]+$/.test(path) || path.split('/').some(part => part === '.' || part === '..'))
+  if (path === metadataFile || !validToolPackagePath(path))
     throw new HttpError(400, '工具包路径只能包含字母、数字、点、下划线、加号或连字符，且不能跳转目录');
   return path;
 }

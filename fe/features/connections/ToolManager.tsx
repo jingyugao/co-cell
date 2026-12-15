@@ -4,7 +4,7 @@ import { HTTP_TOOL_NAMES, type DynamicTool, type DynamicToolCreateInput, type Dy
 import type { ToolScript } from '../../../protocol/tool-script-types';
 import type { ToolCatalogEntry } from '../../../protocol/secret-types';
 import { TOOL_NAME_PATTERN } from '../../../util/tool-secrets';
-import { MAX_TOOL_TIMEOUT_MS, validateDynamicToolExecution } from '../../../util/dynamic-tool-config.mjs';
+import { MAX_TOOL_TIMEOUT_MS, validToolEntry, validateToolOptions } from '../../../util/dynamic-tool-config.mjs';
 import { api, errorMessage } from '../../lib/api';
 import ToolCredentialBrowser from './ToolCredentialBrowser';
 import EditorDialog from './EditorDialog';
@@ -170,15 +170,16 @@ export default function ToolManager() {
       throw new Error('环境变量必须是值为字符串的 JSON 对象');
     if (!credentialPath && Object.values(env).some(value => value.includes('${CREDENTIAL}')))
       throw new Error('使用 ${CREDENTIAL} 时必须填写主凭据文件路径');
+    // The server still validates unchanged absolute paths from older definitions.
+    const retainedPath = !packageVersion && !item?.packageVersion && executable === item?.executable && executable.startsWith('/');
+    if (!retainedPath && !validToolEntry(executable, !!packageVersion))
+      throw new Error('请检查可执行文件路径，工具包内需使用相对路径');
     try {
-      validateDynamicToolExecution({
-        executable: packageVersion ? `/var/lib/cellbox/shared/tools/packages/${packageVersion}/${executable}` : executable,
-        args, env, timeoutMs: item?.timeoutMs ?? MAX_TOOL_TIMEOUT_MS,
-      });
+      validateToolOptions({ args, env, timeoutMs: item?.timeoutMs ?? MAX_TOOL_TIMEOUT_MS });
     } catch (error) {
       throw new Error(errorMessage(error).includes('environment')
         ? '请检查环境变量的名称、大小和占位符，不能覆盖 HOME、PATH 等保留变量'
-        : '请检查可执行文件路径和启动参数，工具包内需使用相对路径');
+        : '请检查启动参数和超时时间');
     }
     const credentialPaths = credentialPathsText.split(/\r?\n/).map(path => path.trim()).filter(Boolean);
     return {

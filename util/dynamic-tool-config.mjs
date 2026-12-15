@@ -7,17 +7,41 @@ const PACKAGE_EXECUTABLE = /^\/var\/lib\/cellbox\/shared\/tools\/packages\/[a-f0
 export const MAX_TOOL_TIMEOUT_MS = 60 * 60 * 1000;
 const utf8 = new TextEncoder();
 
-function validExecutable(path) {
-  if (typeof path !== 'string' || path.length > 4096 || path === 'co-cell' || path.endsWith('/co-cell') || path.includes('\\') ||
-      /[\u0000-\u001f\u007f]/.test(path) || path.split('/').some(part => part === '.' || part === '..')) return false;
-  return COMMAND_EXECUTABLE.test(path) || NATIVE_EXECUTABLE.test(path) || PACKAGE_EXECUTABLE.test(path);
+function safePath(path, maxLength) {
+  return typeof path === 'string' && path.length <= maxLength && !path.includes('\\') &&
+    !/[\u0000-\u001f\u007f]/.test(path) && !path.split('/').some(part => part === '.' || part === '..');
+}
+
+export function validToolPackagePath(path) {
+  return safePath(path, 512) && /^(?:[A-Za-z0-9._+-]+\/)*[A-Za-z0-9._+-]+$/.test(path);
+}
+
+function nativeExecutable(path) {
+  return COMMAND_EXECUTABLE.test(path) || NATIVE_EXECUTABLE.test(path);
+}
+
+function allowedName(path) {
+  return path !== 'co-cell' && !path.endsWith('/co-cell');
+}
+
+/** Package entries in a definition are relative to the selected version. */
+export function validToolEntry(path, packaged) {
+  return (packaged ? validToolPackagePath(path) : safePath(path, 4096) && nativeExecutable(path)) && allowedName(path);
 }
 
 /** Validate broker-selected dynamic execution data before it reaches spawn(). */
 export function validateDynamicToolExecution(value, { credentialAvailable } = {}) {
+  const path = value?.executable;
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Object.keys(value).some(key => !['executable', 'args', 'env', 'timeoutMs'].includes(key)) ||
-      !validExecutable(value.executable) || !Array.isArray(value.args) || value.args.length > 32 ||
+      !safePath(path, 4096) || !allowedName(path) || !(nativeExecutable(path) || PACKAGE_EXECUTABLE.test(path)))
+    throw new Error('Invalid dynamic tool execution');
+  validateToolOptions(value, credentialAvailable);
+  return value;
+}
+
+export function validateToolOptions(value, credentialAvailable) {
+  if (!Array.isArray(value.args) || value.args.length > 32 ||
       value.args.some(arg => typeof arg !== 'string' || arg.includes('\0')) ||
       value.args.reduce((size, arg) => size + utf8.encode(arg).byteLength, 0) > 8192 ||
       !value.env || typeof value.env !== 'object' || Array.isArray(value.env) || Object.keys(value.env).length > 64 ||
@@ -33,5 +57,4 @@ export function validateDynamicToolExecution(value, { credentialAvailable } = {}
     environmentBytes += utf8.encode(key).byteLength + utf8.encode(template).byteLength;
   }
   if (environmentBytes > 64 * 1024) throw new Error('Dynamic tool environment is too large');
-  return value;
 }

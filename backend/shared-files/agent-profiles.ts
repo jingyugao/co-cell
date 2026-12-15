@@ -3,10 +3,9 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeF
 import { dirname, join, relative } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
-import type { AgentHarnesses, AgentHarnessInput, AgentModelCatalogInput, AgentModelDefaultsInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
+import type { AgentConnectionInput, AgentHarnesses, AgentHarnessInput, AgentModelCatalogInput, AgentModelDefaultsInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
 import { AgentHarnessCredentials, agentModelAsset, harnessKinds, harnessModels, publicHarnesses, sameClaudeConnection, type AgentModelDiscoveryInput, type StoredAgentHarnesses } from './agent-harnesses.js';
-import type { AgentModels } from '../models/agent-models.js';
 import type { ModelService } from '../models/service.js';
 import { SharedFiles } from './service.js';
 import { maxBytes, maxFiles, skillName, type AssetFile } from './github-skill.js';
@@ -291,62 +290,28 @@ export class AgentProfiles {
     return { runtime: await this.runtime(profile.revision), frozen: Boolean(profile.release),
       centralModelDefaults: profile.centralModelDefaults, revision: defaultsRevision(profile) };
   }
-  async setModelCatalog(id: string, kind: AgentKind, input: AgentModelCatalogInput,
-    models: Pick<AgentModels, 'modelCatalog' | 'centralDefaultsEnabled' | 'catalogSaved'>) {
-    const source = await this.projectHarnesses(id);
-    if (source.revision !== input.expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
-    // Check live availability outside the Agent lock. Never trust client-side discovery results.
-    const catalog = await models.modelCatalog(source, kind);
-    const available = new Set(catalog.compatible ?? catalog.models);
-    const selected = new Set(input.models);
-    if (!selected.has(input.model)) throw new HttpError(400, '默认模型必须在已选择的模型中');
-    if (input.models.some(name => !available.has(name))) throw new HttpError(409, '模型当前不可用，请刷新后重新选择');
-    const runtime = source.runtime!;
-    const entry = runtime.harnesses[kind]!;
-    const preferenceOnly = models.centralDefaultsEnabled && catalog.explicit && selected.size === catalog.enabled.length &&
-      catalog.enabled.every(name => selected.has(name));
-    const updated = preferenceOnly
-      ? await this.savePreference(id, kind, input.expectedRevision, input.model === entry.model ? null : input.model)
-      : await this.lock(id, async () => {
-        const profile = await this.draft(id);
-        if (defaultsRevision(profile) !== input.expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
-        const next = { ...entry, models: [...selected], model: input.model, explicitModels: true as const };
-        this.applyPreference(profile, kind, null);
-        return this.save(profile, async () => {}, { harnesses: { ...runtime.harnesses, [kind]: next } });
-      });
-    models.catalogSaved(source, kind);
-    return updated;
-  }
-  // Preferences must not republish the assets. Their paths appear in pinned session instructions.
-  async setCentralModelDefault(id: string, kind: AgentKind, { model, expectedRevision }: AgentModelDefaultsInput,
-    models: Pick<AgentModels, 'centralDefaults'>) {
-    // Discovery may contact the channel. Check the revision again under the lock before publishing.
-    const source = await this.projectHarnesses(id);
-    if (source.frozen) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
-    if (source.revision !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
-    const entry = source.runtime?.harnesses[kind];
-    if (!entry) throw new HttpError(409, 'Agent 未启用该引擎');
-    if (model !== null) {
-      const { engines } = await models.centralDefaults(source, kind);
-      if (!engines[kind]?.models.includes(model)) throw new HttpError(409, '模型当前不可用，请刷新后重新选择');
-    }
-    return this.savePreference(id, kind, expectedRevision, model === entry.model ? null : model);
-  }
-  private applyPreference(profile: AgentRecord, kind: AgentKind, model: string | null) {
-    const defaults = { ...profile.centralModelDefaults };
-    if (model === null) delete defaults[kind];
-    else defaults[kind] = model;
-    profile.centralModelDefaults = Object.keys(defaults).length ? defaults : undefined;
-  }
-  private savePreference(id: string, kind: AgentKind, expectedRevision: string, model: string | null) {
+  // Availability was checked outside the lock. Only commit against the same assets and preferences.
+  saveModelSelection(id: string, kind: AgentKind, input: AgentModelCatalogInput | AgentModelDefaultsInput) {
     return this.lock(id, async () => {
-      const profile = await this.readRecord(id);
+      const profile = await this.draft(id);
       if (profile.release) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
-      if (defaultsRevision(profile) !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
-      const result = await this.get(id);
-      this.applyPreference(profile, kind, model);
-      await this.writeRecord(this.record(id), profile, 0o644);
-      return { ...result, centralModelDefaults: profile.centralModelDefaults };
+      if (defaultsRevision(profile) !== input.expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+      const defaults = { ...profile.centralModelDefaults };
+      if ('models' in input || input.model === null) delete defaults[kind];
+      else defaults[kind] = input.model;
+      profile.centralModelDefaults = Object.keys(defaults).length ? defaults : undefined;
+      if ('models' in input) {
+        const runtime = await this.runtime(profile.revision);
+        const entry = runtime?.harnesses[kind];
+        if (!runtime || !entry) throw new HttpError(409, 'Agent 未启用该引擎');
+        runtime.harnesses[kind] = { ...entry, model: input.model, models: input.models, explicitModels: true };
+        return this.save(profile, async () => {}, runtime);
+      }
+      // Preferences must not republish assets. Their paths appear in pinned session instructions.
+      const result = await this.describeProfile(profile);
+      const { coCellSkillEnabled: _, ...record } = profile;
+      await this.writeRecord(this.record(id), record, 0o644);
+      return result;
     });
   }
   async profileRuntime(id: string) {
@@ -499,6 +464,19 @@ export class AgentProfiles {
     return this.lock(id, async () => {
       const profile = await this.draft(id);
       return this.save(profile, action, await this.runtime(profile.revision));
+    });
+  }
+  updateConnection(id: string, kind: AgentKind, input: AgentConnectionInput) {
+    return this.lock(id, async () => {
+      const profile = await this.draft(id);
+      if (profile.release) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
+      checkRevision(profile, input.expectedRevision);
+      const runtime = await this.runtime(profile.revision);
+      const entry = runtime?.harnesses[kind];
+      if (!runtime || !entry) throw new HttpError(409, 'Agent 未启用该引擎');
+      if (!this.credentials) throw new HttpError(503, 'Agent 凭据加密尚未初始化');
+      runtime.harnesses[kind] = this.credentials.updateConnection(kind, input, entry);
+      return this.save(profile, async () => {}, runtime);
     });
   }
   update(id: string, info: { name: string; description: string; expectedRevision?: string; harnesses?: AgentHarnesses<AgentHarnessInput> }) {

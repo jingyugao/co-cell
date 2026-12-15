@@ -393,7 +393,12 @@ export interface SandboxInventory {
   fetchedAt: string;
   sandboxes: SandboxRecord[];
 }
+export interface CodexModelError {
+  code: 'CODEX_MODEL_UNAVAILABLE' | 'CODEX_MODELS_UNAVAILABLE';
+  error: string;
+}
 export interface AppConfig {
+  codexModelError?: CodexModelError;
   claudeModelOptions?: import('./model-types.js').ModelOption[];
   claudeDefaults?: { model: string; modelEntryId: string };
   modelOptions?: import('./model-types.js').ModelOption[];

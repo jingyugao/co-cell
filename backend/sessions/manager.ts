@@ -1379,7 +1379,7 @@ export class SessionManager {
   private async boundClaudeModel(session: Session) {
     if (!this.centralSession(session)) await this.claude?.prepare(session);
     const runtimeDefault = session.settings.modelEntryId === sandboxClaudeDefault.modelEntryId;
-    const settings = runtimeDefault ? (this.agentModels ? (await this.agentModels.config(session.projectId, session.sandbox?.id)).claudeDefaults
+    const settings = runtimeDefault ? (this.agentModels ? (await this.agentModels.config(session.projectId, session.sandbox?.id, undefined, 'claude-code')).claudeDefaults
       : await this.claudeModels.claudeDefaultSelection()) : session.settings;
     if (!settings) throw new HttpError(409, '请先在项目 Agent 中配置 Claude Code');
     const selected = this.agentModels
@@ -2722,8 +2722,9 @@ export class SessionManager {
       if (claude && (!this.claude || executionMode !== 'sandbox'))
         throw new HttpError(409, 'Claude Code 需要支持 ACP 的 Sandbox');
       const agentModels = executionMode === 'sandbox' ? this.agentModels : undefined;
-      const agentConfig = await agentModels?.config(project?.id, project?.sandbox?.id);
-      const modelDefaults = agentConfig ? (claude ? agentConfig.claudeDefaults : agentConfig.defaults)
+      const explicitCentralModel = !claude && project && this.central?.includes(project.id) && input.settings?.model !== undefined;
+      const agentConfig = explicitCentralModel ? undefined : await agentModels?.config(project?.id, project?.sandbox?.id, undefined, input.agentKind ?? 'codex');
+      const modelDefaults = explicitCentralModel ? undefined : agentConfig ? (claude ? agentConfig.claudeDefaults : agentConfig.defaults)
         : claude ? await this.claudeModels.claudeDefaultSelection() : await this.models?.defaultSelection();
       if (claude && !modelDefaults && !input.settings?.model)
         throw new HttpError(409, '请先在项目 Agent 中配置 Claude Code');
@@ -2735,7 +2736,8 @@ export class SessionManager {
       if (input.settings?.model !== undefined && !input.settings.modelEntryId) delete proposed.modelEntryId;
       const runtimeDefault = claude && Boolean(modelDefaults)
         && (input.settings?.model === undefined && input.settings?.modelEntryId === undefined || proposed.modelEntryId === sandboxClaudeDefault.modelEntryId);
-      const nativeCodex = !claude && executionMode === 'sandbox' && isNativeCodexModel(proposed);
+      const nativeCodex = !claude && executionMode === 'sandbox' && isNativeCodexModel(proposed)
+        && !(project && this.central?.includes(project.id));
       if (nativeCodex) await this.validateNativeCodexModel(project?.id, proposed);
       const selected = runtimeDefault || nativeCodex ? undefined : agentModels ? await agentModels.selection({ projectId: project?.id, sandbox: project?.sandbox,
         agentKind: input.agentKind }, proposed, 'new')
@@ -2826,7 +2828,8 @@ export class SessionManager {
       throw new HttpError(400, 'Claude Code 不支持这些执行设置');
     let selected;
     const runtimeDefault = session.agentKind === 'claude-code' && !registered && proposed.modelEntryId === sandboxClaudeDefault.modelEntryId;
-    const nativeCodex = session.agentKind !== 'claude-code' && !registered && session.settings.executionMode === 'sandbox' && isNativeCodexModel(proposed);
+    const nativeCodex = session.agentKind !== 'claude-code' && !registered && !this.centralSession(session)
+      && session.settings.executionMode === 'sandbox' && isNativeCodexModel(proposed);
     if (changedModel && nativeCodex) await this.validateNativeCodexModel(projectId, proposed);
     if (changedModel && !registered && !runtimeDefault && !nativeCodex) selected = this.agentModels && session.settings.executionMode === 'sandbox'
       ? await this.agentModels.selection(session, proposed, 'update') : session.agentKind === 'claude-code'

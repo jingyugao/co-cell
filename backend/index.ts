@@ -224,13 +224,13 @@ async function createCellbox() {
   const appServer = (id: string) => cellboxRuntime.appServer(id);
   const inventory = new CellboxSandboxInventory(cellboxProvider);
   const sandboxImage = process.env.CELLBOX_PROFILE!;
-  const agentModels = new AgentModels(models, agentCredentials, agentRuntime, central?.includes);
+  const agentModels = new AgentModels(models, agentCredentials, agentRuntime, central?.includes, () => centralRuntime!.codexModels());
   const modelProvider = new DirectModelProvider(models, false, (session, boxId) => agentModels.selection(session, session.settings, 'resume', boxId));
   const autoCheckpointAfterMs = Number(process.env.SANDBOX_AUTO_CHECKPOINT_AFTER_MS ?? 60 * 60 * 1000);
   if (!Number.isFinite(autoCheckpointAfterMs) || autoCheckpointAfterMs <= 0) throw new Error('SANDBOX_AUTO_CHECKPOINT_AFTER_MS must be positive');
   // Image changes and defect turn admission also coordinate in single-instance mode.
   const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
-  const centralRuntime = central && await CentralRuntime.start(central, taskCoordinator, webState, modelProvider,
+  const centralRuntime: CentralRuntime | undefined = central && await CentralRuntime.start(central, taskCoordinator, webState, modelProvider,
     id => agents.centralInstructions(id, process.env.COCELL_ENGINE_RELEASE!), cellboxProvider.client);
   const imageCatalog = new ImageCatalog(webState, cellboxProvider.client, process.env.CELLBOX_PROFILE!, undefined,
     () => webState.listProjects(), { defaultTemplateId: process.env.CELLBOX_TEMPLATE_ID,

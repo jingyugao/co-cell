@@ -19,8 +19,8 @@ function SelectArrows() {
   return <svg className="model-config-arrows" width="14" height="18" viewBox="0 0 14 18" fill="none" aria-hidden="true"><path d="m4 6 3-3 3 3M4 12l3 3 3-3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 }
 
-function ModelConfiguration({ current, defaults, choices, managed, isClaude, disabled, anchor, onSave, onClose }: {
-  current: ModelSettings; defaults?: ModelSettings; choices: readonly ModelOption[]; managed: boolean; isClaude: boolean; disabled: boolean;
+function ModelConfiguration({ current, defaults, choices, managed, strict, isClaude, disabled, anchor, onSave, onClose }: {
+  current: ModelSettings; defaults?: ModelSettings; choices: readonly ModelOption[]; managed: boolean; strict: boolean; isClaude: boolean; disabled: boolean;
   anchor: RefObject<HTMLButtonElement | null>;
   onSave: (patch: Partial<ModelSettings>) => Promise<void>; onClose: () => void;
 }) {
@@ -90,9 +90,9 @@ function ModelConfiguration({ current, defaults, choices, managed, isClaude, dis
   }
 
   const currentId = managed ? draft.modelEntryId || '' : draft.model;
-  const selected = choices.find(option => option.id === currentId)
-    ?? choices.find(option => option.channelId === 'agent' && option.model === draft.model);
-  const value = selected?.id ?? currentId;
+  const selected = strict ? choices.find(option => option.id === currentId && option.model === draft.model)
+    : choices.find(option => option.id === currentId) ?? choices.find(option => option.channelId === 'agent' && option.model === draft.model);
+  const value = selected?.id ?? (strict ? '' : currentId);
   const locked = disabled || pending;
   return createPortal(<dialog ref={ref} className="model-config" aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); if (!pending) onClose(); }}
@@ -134,24 +134,24 @@ function ModelConfiguration({ current, defaults, choices, managed, isClaude, dis
       {error && <p className="model-config-error" role="alert">{error}</p>}
       <div className="model-config-actions">
         <button className="model-config-reset" type="button" disabled={locked || !defaults} onClick={() => { if (defaults) setDraft({ ...defaults }); }}>恢复默认</button>
-        <button className="model-config-done" type="submit" disabled={locked}>{pending ? '保存中…' : '完成'}</button>
+        <button className="model-config-done" type="submit" disabled={locked || strict && !selected}>{pending ? '保存中…' : '完成'}</button>
       </div>
     </form>
   </dialog>, document.body);
 }
 
-export default function ModelPicker({ model, modelEntryId, effort, claudeEffort = 'default', disabled, fastMode = false, defaults, onSettingsChange, models, modelOptions, isClaude = false }: {
+export default function ModelPicker({ model, modelEntryId, effort, claudeEffort = 'default', disabled, fastMode = false, defaults, onSettingsChange, models, modelOptions, strict = false, isClaude = false }: {
   model: string; modelEntryId?: string; effort: Settings['modelReasoningEffort']; disabled: boolean; fastMode?: boolean;
   claudeEffort?: ClaudeEffort;
   defaults?: ModelSettings; onSettingsChange: (patch: Partial<ModelSettings>) => Promise<void>;
-  models?: readonly string[]; modelOptions?: readonly ModelOption[]; isClaude?: boolean;
+  models?: readonly string[]; modelOptions?: readonly ModelOption[]; strict?: boolean; isClaude?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const managed = modelOptions !== undefined;
   const choices = modelOptions ?? (models?.length ? models : MODEL_OPTIONS).map(value => ({ id: value, model: value, label: value, channelId: '', channelName: '' }));
-  const selected = choices.find(option => option.id === (managed ? modelEntryId : model))
-    ?? choices.find(option => option.channelId === 'agent' && option.model === model);
+  const selected = strict ? choices.find(option => option.id === modelEntryId && option.model === model)
+    : choices.find(option => option.id === (managed ? modelEntryId : model)) ?? choices.find(option => option.channelId === 'agent' && option.model === model);
   const displayModel = selected?.model ?? model;
   return <div className="model-picker">
     <button ref={trigger} type="button" className="model-picker-trigger" aria-label={`配置模型，当前 ${displayModel}${selected?.channelName ? `，${selected.channelName}` : ''}，${isClaude ? claudeEfforts[claudeEffort] : `${efforts[effort]}${fastMode ? '，Fast' : ''}`}`}
@@ -162,7 +162,7 @@ export default function ModelPicker({ model, modelEntryId, effort, claudeEffort 
       }}>
       <span className="model-picker-name">{displayModel || '选择模型'}</span><span className="model-picker-effort">{isClaude ? claudeEfforts[claudeEffort] : efforts[effort]}</span>
     </button>
-    {open && <ModelConfiguration current={{ model, modelEntryId, modelReasoningEffort: effort, fastMode, claudeEffort }} defaults={defaults} choices={choices} managed={managed} isClaude={isClaude}
+    {open && <ModelConfiguration current={{ model, modelEntryId, modelReasoningEffort: effort, fastMode, claudeEffort }} defaults={defaults} choices={choices} managed={managed} strict={strict} isClaude={isClaude}
       disabled={disabled} anchor={trigger} onSave={onSettingsChange} onClose={() => setOpen(false)} />}
   </div>;
 }

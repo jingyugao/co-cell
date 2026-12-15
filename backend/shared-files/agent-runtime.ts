@@ -87,6 +87,7 @@ export class AgentRuntime {
 
   async projectRuntime(projectId?: string, boxId?: string, readSandbox?: AbortSignal): Promise<{
     runtime?: StoredAgentHarnesses;
+    frozen?: boolean;
     modelRuntime?: boolean;
     installed?: true;
     installedClaudeModel?: string;
@@ -119,7 +120,7 @@ export class AgentRuntime {
         'claude-code': { ...pinned, models: current.models, model: current.model } } } };
     }
     const agentId = projectId ? await this.projectAgent(projectId) : 'default';
-    return { runtime: await this.profiles.profileRuntime(agentId) };
+    return this.profiles.projectHarnesses(agentId);
   }
 
   async requireInstalled(boxId: string, projectId?: string) {

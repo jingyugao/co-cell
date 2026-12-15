@@ -110,3 +110,94 @@ test('existing conversations can change model and inference settings', async ({ 
   await ui.openConversationSettings();
   await expect(permission).toHaveValue('read-only');
 });
+
+test('central Codex refreshes an expired default without replacing or sending the draft', async ({ page, ui }) => {
+  ui.projects.get('other').centralRuntime = true;
+  const attempts = [];
+  await page.route('**/api/config?projectId=other', route => {
+    const model = attempts.length ? 'current' : 'expired';
+    const id = 'agent-codex-' + model;
+    return route.fulfill({ json: {
+      defaults: { ...ui.sessions.get('old-session').settings, model, modelEntryId: id },
+      sandbox: { enabled: true }, capabilities: { codex: true, claudeCode: true },
+      modelOptions: [{ id, model, channelId: 'agent', channelName: '项目 Agent', label: model }],
+    } });
+  });
+  await page.route('**/api/sessions', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    attempts.push(route.request().postDataJSON().settings.model);
+    return route.fulfill({ status: 409, json: { code: 'CODEX_MODEL_UNAVAILABLE', error: '当前模型已失效，请重新选择模型' } });
+  });
+  await page.goto('/projects/other');
+  const picker = page.getByRole('button', { name: /^配置模型/ });
+  await expect(picker).toContainText('expired');
+  await ui.editor.fill('保留这条尚未提交的消息');
+  const send = page.getByRole('button', { name: '发送任务' });
+  await send.click();
+  await expect(page.getByText(/请重新选择模型/).first()).toBeVisible();
+  await expect(send).toBeDisabled();
+  await expect(ui.editor).toHaveValue('保留这条尚未提交的消息');
+  await picker.click();
+  const dialog = page.getByRole('dialog', { name: '配置', exact: true });
+  const choices = dialog.getByRole('combobox', { name: '模型', exact: true });
+  await expect(choices.locator('option:enabled')).toHaveText(['current']);
+  await choices.selectOption('agent-codex-current');
+  await dialog.getByRole('button', { name: '完成', exact: true }).click();
+  await expect(send).toBeEnabled();
+  expect(attempts).toEqual(['expired']);
+  await send.click();
+  await expect.poll(() => attempts).toEqual(['expired', 'current']);
+});
+
+test('central Codex discovery failure allows explicit Claude use and retry without a default', async ({ page, ui }) => {
+  ui.projects.get('other').centralRuntime = true;
+  let available = false;
+  await page.route('**/api/config?projectId=other', route => route.fulfill({ json: {
+    defaults: { ...ui.sessions.get('old-session').settings, model: '' },
+    sandbox: { enabled: true }, capabilities: { codex: available, claudeCode: true },
+    claudeDefaults: { model: 'claude', modelEntryId: 'claude-default' },
+    modelOptions: available ? [{ id: 'current', model: 'current', channelId: 'agent', channelName: '项目 Agent', label: 'current' }] : [],
+    codexModelError: available ? undefined : { code: 'CODEX_MODELS_UNAVAILABLE', error: '暂时无法读取渠道模型列表' },
+  } }));
+  await page.goto('/projects/other');
+  await expect(page.getByText('暂时无法读取渠道模型列表')).toBeVisible();
+  const engine = page.getByRole('combobox', { name: '执行引擎' });
+  await expect(engine).toHaveValue('codex');
+  await ui.editor.fill('保持草稿');
+  const send = page.getByRole('button', { name: '发送任务' });
+  await expect(send).toBeDisabled();
+  await engine.selectOption('claude-code');
+  await expect(send).toBeEnabled();
+  await engine.selectOption('codex');
+  available = true;
+  await page.getByRole('button', { name: '刷新模型' }).click();
+  await expect(page.getByText('请选择 Codex 模型')).toBeVisible();
+  await expect(ui.editor).toHaveValue('保持草稿');
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', { name: /^配置模型/ }).click();
+  await expect(page.getByRole('combobox', { name: '模型', exact: true }).locator('option:enabled')).toHaveText(['current']);
+});
+
+test('central Codex does not treat an unrelated channel with the same model name as selected', async ({ page, ui }) => {
+  ui.projects.get('paused').centralRuntime = true;
+  await ui.complete('paused');
+  const session = ui.sessions.get('old-session');
+  session.settings = { ...session.settings, modelEntryId: 'removed-channel-entry' };
+  const model = session.settings.model;
+  await page.route('**/api/config?projectId=paused', route => route.fulfill({ json: {
+    defaults: { ...session.settings, modelEntryId: 'current-entry' },
+    sandbox: { enabled: true }, capabilities: { codex: true },
+    modelOptions: [{ id: 'current-entry', model, channelId: 'agent', channelName: '项目 Agent', label: model }],
+  } }));
+  await page.goto('/sessions/old-session');
+  await expect(page.getByText('当前模型不可用，请重新选择模型')).toBeVisible();
+  await ui.editor.fill('不要自动切换渠道');
+  await expect(page.getByRole('button', { name: '发送任务' })).toBeDisabled();
+  await page.getByRole('button', { name: /^配置模型/ }).click();
+  const dialog = page.getByRole('dialog', { name: '配置', exact: true });
+  const choices = dialog.getByRole('combobox', { name: '模型', exact: true });
+  await expect(choices).toHaveValue('');
+  await expect(dialog.getByRole('button', { name: '完成', exact: true })).toBeDisabled();
+  await choices.selectOption('current-entry');
+  await expect(dialog.getByRole('button', { name: '完成', exact: true })).toBeEnabled();
+});

@@ -156,6 +156,8 @@ export class ConnectorExecution {
     await Promise.all(ids.map(id => client.unsubscribe(id)));
   }
 
+  async codexModels() { return (await this.codexClient()).models(); }
+
   private codexClient() {
     if (!this.codexCommand || this.closing) throw unavailable();
     if (this.codex) return this.codex;
@@ -299,7 +301,7 @@ export class ConnectorExecution {
       return target ? client.forBox({ ...target, transport: managed?.codexTransport }) : client;
     };
     if (operation.action === 'claude-defaults') return this.claudeCall(workspace, '/model-defaults', signal);
-    if (operation.action === 'codex-models') return (await this.codexClient()).models();
+    if (operation.action === 'codex-models') return this.codexModels();
     if (operation.action === 'discover') {
       if (kind === 'codex') return (await this.codexClient()).discover(workspace.path, operation.cursor);
       return this.claudeCall(workspace, '/conversations/list', signal, { cursor: operation.cursor });
@@ -388,7 +390,7 @@ export class ConnectorExecution {
               return id;
             });
             signal.throwIfAborted();
-            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, operation.codexModel, beforeDispatch, !binding?.requestId, managed?.provider) };
+            return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, managed?.provider ? undefined : operation.codexModel, beforeDispatch, !binding?.requestId, managed?.provider) };
           }
           if (!binding) return {};
           if (operation.action === 'stop') await codex.stop(workspace.path, binding.nativeId, beforeDispatch);

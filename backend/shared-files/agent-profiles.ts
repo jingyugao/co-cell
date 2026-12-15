@@ -284,6 +284,10 @@ export class AgentProfiles {
     return { harnesses: { ...runtime.harnesses,
       'claude-code': { ...claude, models: [...new Set([claude.model, ...migrated.models])] } } };
   }
+  async projectHarnesses(id: string) {
+    const profile = await this.readRecord(id);
+    return { runtime: await this.runtime(profile.revision), frozen: Boolean(profile.release) };
+  }
   async profileRuntime(id: string) {
     return this.runtime((await this.readRecord(id)).revision);
   }

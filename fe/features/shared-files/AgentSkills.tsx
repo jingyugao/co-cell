@@ -11,8 +11,8 @@ function sourceLabel(source: SkillSource) {
   return source.kind === 'builtin' ? 'CoCell 内置' : '本地';
 }
 
-export default function AgentSkills({ agent, projectCount, onSaved, busy, run }: {
-  agent: AgentProfile; projectCount: number; onSaved: (profile: AgentProfile) => void;
+export default function AgentSkills({ agent, onSaved, busy, run }: {
+  agent: AgentProfile; onSaved: (profile: AgentProfile) => void;
   busy: boolean; run: (action: () => Promise<void>) => Promise<void>;
 }) {
   const [library, setLibrary] = useState<SkillSummary[]>();
@@ -37,7 +37,7 @@ export default function AgentSkills({ agent, projectCount, onSaved, busy, run }:
     <p className="agent-note">固定版本的自定义 Skill 随构建发布。请查看 Release 清单，修改需构建新版本。</p>
   </>;
 
-  const sessionNotice = `此 Agent 关联 ${projectCount} 个项目。集中运行项目请新建会话，旧会话可能因技能版本变化而无法继续发送消息。`;
+  const sessionNotice = '修改后请新建会话，旧会话可能无法继续发送消息。';
   const bound = new Set(agent.skills.map(skill => skill.skillId));
   const available = library?.filter(item => !bound.has(item.id));
   const base = '/api/agents/' + encodeURIComponent(agent.id);

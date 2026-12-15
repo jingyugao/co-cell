@@ -200,7 +200,7 @@ try {
   assert.deepEqual(await profiles.get(release.id), original);
   assert.equal(await (await app.request(`/api/agents/${release.id}/release`)).text(), manifest);
   assert.equal(await readFile(join(versionRoot, 'assets/draft/agent.yaml'), 'utf8'), agentYaml('Offline Agent Release'));
-  const releaseView = page.getByRole('region', { name: '项目可用 Agent' });
+  const releaseView = page.getByRole('region', { name: '可用 Agent', exact: true });
   await expect(releaseView.getByText('Offline Agent Release')).toBeVisible();
   await releaseView.getByText('Offline Agent Release').click();
   await expect(page.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${release.id}/release`);

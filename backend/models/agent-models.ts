@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { centralChoice, CentralCodexModels, CodexCatalogError } from './central-codex.js';
 import type { NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
-import type { AgentModelDefaults } from '../../protocol/agent-profile-types.js';
+import type { AgentModelCatalog, AgentModelDefaults } from '../../protocol/agent-profile-types.js';
 import type { AgentKind, CodexModelError, Session, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
 import { agentCodexProvider, harnessBaseUrl, harnessKinds, harnessModels, type AgentHarnessCredentials } from '../shared-files/agent-harnesses.js';
@@ -29,6 +29,27 @@ export class AgentModels {
 
   get centralDefaultsEnabled() { return Boolean(this.central); }
 
+  async modelCatalog(source: Source & { revision: string }, kind: AgentKind): Promise<AgentModelCatalog> {
+    if (source.frozen) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
+    const { runtime, revision } = source;
+    const entry = runtime?.harnesses[kind];
+    if (!runtime || !entry) throw disabled(kind);
+    const model = this.central ? preference(source, kind, entry.model) : entry.model;
+    if (kind === 'codex' && this.central) {
+      if (!this.catalog) throw new CodexCatalogError('CODEX_MODELS_UNAVAILABLE');
+      const { models, compatible } = await this.catalog.discover(runtime, true);
+      return { revision, endpoint: entry.endpoint, models, compatible, model, explicit: !!entry.explicitModels,
+        enabled: entry.explicitModels ? harnessModels(entry) : compatible };
+    }
+    const models = await this.credentials.discoverModels(kind, { endpoint: entry.endpoint }, runtime);
+    return { revision, endpoint: entry.endpoint, models, model, explicit: kind !== 'codex' || !!entry.explicitModels,
+      enabled: harnessModels(entry) };
+  }
+
+  catalogSaved(source: Source, kind: AgentKind) {
+    if (this.central && kind === 'codex' && source.runtime) this.catalog?.invalidate(source.runtime);
+  }
+
   async centralDefaults(source: Source & { revision: string }, only?: AgentKind): Promise<AgentModelDefaults> {
     if (!this.central) throw new HttpError(409, '尚未启用集中运行时');
     if (source.frozen) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
@@ -51,7 +72,7 @@ export class AgentModels {
   private async codexOptions(source: Source) {
     const entry = source.runtime?.harnesses.codex;
     if (!entry || !source.runtime) throw new CodexCatalogError();
-    // Published releases pin the selected model in their frozen runtime. Mutable profiles only set a preference.
+    // Releases pin a model. Mutable profiles follow live availability within their enabled set.
     const names = source.frozen ? harnessModels(entry) : await this.catalog?.available(source.runtime);
     if (!names) throw new CodexCatalogError('CODEX_MODELS_UNAVAILABLE');
     const modelOptions = names.map(model => ({ id: entryId('codex', model), model, channelId: 'agent', channelName: '项目 Agent', label: model }));
@@ -61,7 +82,7 @@ export class AgentModels {
   }
 
   async config(projectId?: string, sandboxId?: string, readSandbox?: AbortSignal, kind?: AgentKind):
-    Promise<Awaited<ReturnType<ModelService['sessionModelConfig']>> & { codexModelError?: CodexModelError }> {
+    Promise<Awaited<ReturnType<ModelService['sessionModelConfig']>> & { codexModelError?: CodexModelError; restrictNativeCodex?: boolean }> {
     const central = projectId && this.central?.(projectId);
     const source = await this.runtime.projectRuntime(projectId, central ? undefined : sandboxId, readSandbox);
     const { runtime } = source;
@@ -87,6 +108,7 @@ export class AgentModels {
     }
     const codex = options('codex');
     return {
+      ...(runtime.harnesses.codex?.explicitModels && { restrictNativeCodex: true }),
       modelOptions: codex.choices,
       defaults: codex.defaults ?? { model: '' },
       claudeModelOptions: claude.choices,

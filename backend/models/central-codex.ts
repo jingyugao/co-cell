@@ -3,7 +3,7 @@ import type { ModelOption } from '../../protocol/model-types.js';
 import type { CodexModelError, Settings } from '../../protocol/types.js';
 import { abortable } from '../../util/abortable.js';
 import { HttpError } from '../../util/errors.js';
-import { agentCodexProvider, type AgentHarnessCredentials, type StoredAgentHarnesses } from '../shared-files/agent-harnesses.js';
+import { agentCodexProvider, harnessModels, type AgentHarnessCredentials, type StoredAgentHarnesses } from '../shared-files/agent-harnesses.js';
 import { isNativeCodexModel } from './native-codex.js';
 
 export class CodexCatalogError extends HttpError {
@@ -28,27 +28,39 @@ export class CentralCodexModels {
   private channels = new Map<string, { expires: number; models: Promise<Set<string>> }>();
   constructor(private credentials: AgentHarnessCredentials, private native: () => Promise<NativeCodexModel[]>) {}
 
-  private channel(runtime: StoredAgentHarnesses) {
+  private channel(runtime: StoredAgentHarnesses, refresh: boolean) {
     const entry = runtime.harnesses.codex!;
     const key = agentCodexProvider(entry);
     const cached = this.channels.get(key);
-    if (cached && cached.expires > Date.now()) return cached.models;
-    const models = this.credentials.discoverModels('codex', { endpoint: entry.endpoint }, runtime)
-      .then(names => new Set(names)).catch(error => {
-        if (this.channels.get(key)?.models === models) this.channels.delete(key);
-        throw error;
-      });
+    if (!refresh && cached && cached.expires > Date.now()) return cached.models;
+    const pending = this.credentials.discoverModels('codex', { endpoint: entry.endpoint }, runtime).then(names => new Set(names));
+    if (refresh) return pending;
+    const models = pending.catch(error => {
+      if (this.channels.get(key)?.models === models) this.channels.delete(key);
+      throw error;
+    });
     if (this.channels.size >= 64) this.channels.delete(this.channels.keys().next().value!);
     this.channels.set(key, { expires: Date.now() + 30_000, models });
     return models;
   }
 
-  async available(runtime: StoredAgentHarnesses) {
-    let names: string[];
+  invalidate(runtime: StoredAgentHarnesses) {
+    this.channels.delete(agentCodexProvider(runtime.harnesses.codex!));
+  }
+
+  async discover(runtime: StoredAgentHarnesses, refresh = false) {
     try {
-      const [native, allowed] = await Promise.all([abortable(this.native(), AbortSignal.timeout(5000)), this.channel(runtime)]);
-      names = native.map(option => option.model).filter(name => allowed.has(name));
+      const [native, allowed] = await Promise.all([abortable(this.native(), AbortSignal.timeout(5000)), this.channel(runtime, refresh)]);
+      const compatible = native.map(option => option.model).filter(name => allowed.has(name));
+      return { models: [...allowed], compatible };
     } catch { throw new CodexCatalogError('CODEX_MODELS_UNAVAILABLE'); }
+  }
+
+  async available(runtime: StoredAgentHarnesses) {
+    const { compatible } = await this.discover(runtime);
+    const entry = runtime.harnesses.codex!;
+    const enabled = entry.explicitModels && new Set(harnessModels(entry));
+    const names = enabled ? compatible.filter(name => enabled.has(name)) : compatible;
     if (!names.length) throw new CodexCatalogError();
     return names;
   }

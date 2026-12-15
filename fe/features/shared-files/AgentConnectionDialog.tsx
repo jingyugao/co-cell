@@ -10,8 +10,8 @@ function validEndpoint(value: string) {
     !url.href.includes('?') && !url.href.includes('#');
 }
 
-export default function AgentConnectionDialog({ agent, kind, label, projectCount, onClose, onSaved }: {
-  agent: AgentProfile; kind: AgentKind; label: string; projectCount: number;
+export default function AgentConnectionDialog({ agent, kind, label, onClose, onSaved }: {
+  agent: AgentProfile; kind: AgentKind; label: string;
   onClose: () => void; onSaved: (agent: AgentProfile) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -112,7 +112,7 @@ export default function AgentConnectionDialog({ agent, kind, label, projectCount
       清除已保存的密钥
     </label>}
     {needsKey && <p role="status">地址或认证方式已更改，请输入新密钥或明确清除原密钥。</p>}
-    <p>保留原模型列表，不自动测试连接。当前有 {projectCount} 个项目选用此 Agent。保存后，已有集中运行会话可能需要新建会话才能继续。</p>
+    <p>保留原模型列表，不自动测试连接。保存后请到「管理模型」刷新列表，必要时新建会话。</p>
     {error && <p className="agent-error" role="alert">{error}</p>}
     <footer className="agent-actions">
       <button className="secondary-button" disabled={saving} onClick={onClose}>取消</button>

@@ -6,7 +6,7 @@ const options = { configured: true, fileDrafts: true, draftStorageConfigured: tr
 const draftId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
 const buildId = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
 
-test('a dual-engine file draft can be saved offline and built with retry-safe submission', async ({ page }) => {
+test('a dual-engine file draft can be saved offline and built with retry-safe submission', async ({ page, ui }) => {
   let configured = false;
   let draft;
   const requestIds = [];
@@ -56,7 +56,7 @@ test('a dual-engine file draft can be saved offline and built with retry-safe su
   expect(requestIds[2]).not.toBe(requestIds[1]);
 });
 
-test('published releases remain available to projects without file mutation actions', async ({ page }) => {
+test('published releases remain available to projects without file mutation actions', async ({ page, ui }) => {
   const release = { id: draftId, name: 'Published', release: { digest: 'sha256:' + 'a'.repeat(64), harnessRevision: 'b'.repeat(64) } };
   await page.route('**/api/agents', route => route.fulfill({ json: [release] }));
   await page.route('**/api/agent-builder/**', route => {
@@ -64,8 +64,8 @@ test('published releases remain available to projects without file mutation acti
     return route.fulfill({ json: path.endsWith('/options') ? options : path.endsWith('/builtin') ? { paths: [] } : [] });
   });
   await page.goto('/#files');
-  const list = page.getByRole('region', { name: '项目可用 Agent' });
+  const list = page.getByRole('region', { name: '可用 Agent', exact: true });
   await expect(list.getByText('Published')).toBeVisible();
   await expect(page.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${draftId}/release`);
-  await expect(page.getByRole('button', { name: /更改.*默认模型|复制到草稿|保存文件/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /管理.*模型|复制到草稿|保存文件/ })).toHaveCount(0);
 });

@@ -33,14 +33,19 @@ test('Agent Skills pin selected versions and keep builtins, legacy metadata and 
   await page.goto('/#files');
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = async name => {
-    page.once('dialog', dialog => dialog.accept());
-    await button(name).click();
+    const [message] = await Promise.all([
+      page.waitForEvent('dialog').then(async dialog => { await dialog.accept(); return dialog.message(); }),
+      button(name).click(),
+    ]);
+    expect(message).toContain('新建会话');
+    expect(message).not.toMatch(/关联|个项目|影响范围/);
   };
   await button('Skill').click();
   await expect(page.getByText(/GitHub · example\/tools/)).toBeVisible();
   await expect(page.getByText(/本地 ·/)).toBeVisible();
   await expect(button('启用 co-cell')).toHaveCount(0);
-  await expect(page.getByText(/旧会话可能/)).toBeVisible();
+  await expect(page.locator('.agent-detail')).toContainText('新建会话');
+  await expect(page.locator('.agent-detail')).not.toContainText(/使用项目|个项目|影响范围/);
   await confirm('更新 review');
   await expect(button('更新 review')).toHaveCount(0);
   await confirm('停用 review');

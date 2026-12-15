@@ -33,6 +33,22 @@ export interface AgentProfile {
   /** Built releases are immutable project choices. */
   release?: { digest: string; harnessRevision: string };
 }
+/** Fresh upstream catalog. When present, compatible limits choices to native Codex models. */
+export interface AgentModelCatalog {
+  revision: string;
+  endpoint: string;
+  models: string[];
+  compatible?: string[];
+  enabled: string[];
+  model: string;
+  /** Legacy Codex has not opted into a restricted native model set. */
+  explicit: boolean;
+}
+export interface AgentModelCatalogInput {
+  expectedRevision: string;
+  models: string[];
+  model: string;
+}
 export interface AgentModelDefaults {
   /** Covers both the Agent assets and the preferences. Independent of the asset revision. */
   revision: string;

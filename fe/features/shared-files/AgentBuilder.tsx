@@ -6,7 +6,6 @@ import { parseAgentfile } from '../../../util/agentfile';
 import solProfile from '../../../deploy/box-wrap/codex/sol.config.toml?raw';
 import terraProfile from '../../../deploy/box-wrap/codex/terra.config.toml?raw';
 import { api, ApiError, errorMessage } from '../../lib/api';
-import type { ProjectSummary } from '../../../protocol/types';
 import { Icon } from '../../components/Icon';
 import AgentDetails from './AgentDetails';
 import './AgentBuilder.css';
@@ -66,16 +65,16 @@ function requestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export default function AgentBuilder({ onDirtyChange, onReleased, projects, agents, onSaved }: {
+export default function AgentBuilder({ onDirtyChange, onReleased, agents, onSaved }: {
   onDirtyChange: (dirty: boolean) => void;
   onReleased: () => void;
   agents: AgentProfile[];
-  projects: ProjectSummary[];
   onSaved: (agent: AgentProfile) => void;
 }) {
   const [selected, setSelected] = useState<string | null>('default');
   const agent = selected !== null ? agents.find(item => item.id === selected) ?? agents[0] : undefined;
-  const [options, setOptions] = useState<AgentBuilderOptions>();
+  const [builder, setOptions] = useState<AgentBuilderOptions | Pick<AgentBuilderOptions, 'models'>>();
+  const options = builder && 'bases' in builder ? builder : undefined;
   const [drafts, setDrafts] = useState<AgentDraftSummary[]>([]);
   const [draft, setDraft] = useState<AgentBuildDraft>();
   const [builtin, setBuiltin] = useState<string[]>([]);
@@ -97,7 +96,8 @@ export default function AgentBuilder({ onDirtyChange, onReleased, projects, agen
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
     const fail = (reason: unknown) => { if (!controller.signal.aborted) setError(errorMessage(reason)); };
-    void api<AgentBuilderOptions>(root + '/options', { signal }).then(setOptions, fail);
+    // A save can finish before this initial request. Keep its newer model selection.
+    void api<AgentBuilderOptions>(root + '/options', { signal }).then(data => setOptions(current => ({ ...data, ...current })), fail);
     void api<AgentDraftSummary[]>(root + '/drafts', { signal }).then(setDrafts, fail);
     void api<{ paths: string[] }>(root + '/builtin', { signal }).then(result => setBuiltin(result.paths), fail);
     return () => controller.abort();
@@ -244,8 +244,8 @@ export default function AgentBuilder({ onDirtyChange, onReleased, projects, agen
 
   return <div className="agent-workspace">
     <aside className="agent-list">
-      <section aria-label="项目可用 Agent">
-        <h2>项目可用</h2>
+      <section aria-label="可用 Agent">
+        <h2>可用 Agent</h2>
         {agents.map(item => <button key={item.id} aria-current={item.id === agent?.id} disabled={busy} onClick={() => {
           if (!discard()) return;
           setSelection(undefined); setSelected(item.id); setError(''); setNotice('');
@@ -267,15 +267,22 @@ export default function AgentBuilder({ onDirtyChange, onReleased, projects, agen
       <button className="secondary-button" type="button" disabled={busy} onClick={() => openDraft(draft.id)}>重新加载草稿</button>}</p>}
     {notice && <p className="agent-notice" role="status">{notice}</p>}
     {options && !options.draftStorageConfigured && <p className="agent-note" role="status">草稿 OSS 尚未配置，复制和文件保存暂不可用。</p>}
-    {agent ? <AgentDetails key={agent.id} agent={agent} projects={projects} busy={busy} run={run}
+    {agent ? <AgentDetails key={agent.id} agent={agent} busy={busy} run={run}
       canCopy={canSave} onCopy={() => importProfile(agent.id)}
-      onSaved={updated => { onSaved(updated); setNotice(`「${updated.name}」的配置已保存`); }} /> :
+      onSaved={updated => {
+        onSaved(updated);
+        if (updated.id === 'default' && updated.harnesses) {
+          const models = Object.fromEntries(Object.entries(updated.harnesses).map(([kind, entry]) => [kind, entry.models ?? [entry.model]]));
+          setOptions(current => ({ ...current, models }));
+        }
+        setNotice(`「${updated.name}」的配置已保存`);
+      }} /> :
     selected !== null ? <p className="agent-note">请选择 Agent 或新建草稿。</p> : <>
     <div className="agent-section-heading">
       <h1>{draft?.name ?? '新建草稿'}</h1>
       {!draft && !dirty && <button className="secondary-button" disabled={!canSave} onClick={() => void run(() => saveFiles(files))}>保存草稿</button>}
     </div>
-    <p className="agent-note">通过 agent.yaml 为每个引擎固定一个模型。构建发布后，项目需要手动选择新版本。</p>
+    <p className="agent-note">通过 agent.yaml 为每个引擎固定一个模型。</p>
     <div className="agent-files-layout">
       <aside className="agent-panel agent-file-trees">
         <section className="agent-tree" aria-label="CoCell 内置">

@@ -8,7 +8,7 @@ import { HttpError } from '../../util/errors.js';
 import { AgentProfiles } from '../shared-files/agent-profiles.js';
 import { AgentRuntime } from '../shared-files/agent-runtime.js';
 import { installAgentRoutes } from '../shared-files/agent-routes.js';
-import type { AgentModelDefaults } from '../../protocol/agent-profile-types.js';
+import type { AgentModelCatalog, AgentModelDefaults, AgentProfile } from '../../protocol/agent-profile-types.js';
 import type { AppConfig, Session, Settings } from '../../protocol/types.js';
 import { createApp } from '../app.js';
 import type { CentralRuntime } from '../execution/central.js';
@@ -200,4 +200,137 @@ test('central preferences use the live Agent catalog without changing builds or 
   duringRead = () => put('claude-code', revision, null);
   await put('codex', revision, 'gpt-6.3-astra', 409);
   assert.equal((await profiles.get(profile.id)).centralModelDefaults, undefined);
+});
+
+test('Agent model catalog verifies the saved channel, limits central sessions and rejects stale selections', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-catalog-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let upstream = ['a', 'b', 'c', 'channel-only'];
+  let duringRead: (() => Promise<void>) | undefined;
+  const credentials = new AgentHarnessCredentials(secrets, async (_url, protocol, key, mode) => {
+    if (protocol === 'anthropic-messages') {
+      assert.equal(key, 'fixture-claude');
+      assert.equal(mode, 'bearer');
+      return ['one', 'two'];
+    }
+    assert.equal(key, 'fixture-codex');
+    await duringRead?.();
+    if (upstream.includes('offline')) throw new Error('private failure');
+    return upstream;
+  });
+  const profiles = new AgentProfiles(root, undefined, undefined, credentials);
+  await profiles.init();
+  const claude = { endpoint, model: 'one', authMode: 'bearer' as const };
+  const original = await profiles.update('default', { name: 'Agent', description: '', harnesses: {
+    codex: { endpoint, credential: 'fixture-codex', model: 'retired', models: ['retired'] },
+    'claude-code': { ...claude, credential: 'fixture-claude' },
+  } });
+  const runtime = new AgentRuntime(profiles, async () => 'default', 'node', credentials);
+  const agents = new AgentModels({} as ModelService, credentials, runtime, id => id === 'central',
+    async () => ['a', 'b', 'c', 'native-only'].map(model => ({ model, isDefault: false })));
+  const app = new Hono();
+  app.onError((error, c) => c.json({}, error instanceof HttpError ? error.status as 400 : 500));
+  installAgentRoutes(app, profiles, agents);
+  const base = '/api/agents/default/models/';
+  async function get(kind = 'codex'): Promise<AgentModelCatalog> {
+    const response = await app.request(base + kind);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  async function put(expectedRevision: string, models: string[], model: string, status = 200, kind = 'codex'): Promise<AgentProfile> {
+    const response = await app.request(base + kind, { method: 'PUT', body: JSON.stringify({ expectedRevision, models, model }) });
+    assert.equal(response.status, status);
+    const text = await response.text();
+    assert.doesNotMatch(text, /fixture-(codex|claude)|ciphertext/);
+    return JSON.parse(text);
+  }
+  const live = await get();
+  assert.deepEqual(live, { revision: live.revision, endpoint, models: upstream, compatible: ['a', 'b', 'c'],
+    enabled: ['a', 'b', 'c'], explicit: false, model: 'retired' });
+  await put(live.revision, ['a'], 'b', 400);
+  await put(live.revision, ['channel-only'], 'channel-only', 409);
+  const cached = await agents.config('central');
+  upstream = [];
+  assert.deepEqual((await get()).models, []);
+  assert.deepEqual(await agents.config('central'), cached);
+  upstream = ['offline'];
+  await put(live.revision, ['a'], 'a', 503);
+  assert.deepEqual(await agents.config('central'), cached);
+  assert.deepEqual(await profiles.get('default'), original);
+  upstream = ['a', 'b', 'c'];
+  const first = await put(live.revision, ['a', 'b'], 'a');
+  assert.deepEqual(first.harnesses?.['claude-code'], original.harnesses?.['claude-code']);
+  assert.deepEqual((await agents.config('central')).modelOptions.map(option => option.model), ['a', 'b']);
+  await assert.rejects(agents.selection({ projectId: 'central' }, native('c'), 'new'), { code: 'CODEX_MODEL_UNAVAILABLE' });
+  const selected = await get();
+  assert.equal(selected.explicit, true);
+  const preferred = await put(selected.revision, ['b', 'a'], 'b');
+  assert.equal(preferred.revision, first.revision);
+  assert.equal(preferred.centralModelDefaults?.codex, 'b');
+  assert.equal((await agents.config('other')).defaults.model, 'a');
+  const beforeRace = await get();
+  duringRead = async () => { await put(beforeRace.revision, ['two'], 'two', 200, 'claude-code'); };
+  await put(beforeRace.revision, ['a'], 'a', 409);
+  duringRead = undefined;
+  assert.equal((await agents.config('central')).defaults.model, 'b');
+  assert.equal((await agents.config('central')).claudeDefaults?.model, 'two');
+  upstream = ['a', 'c'];
+  const expired = await get();
+  assert.deepEqual(expired.enabled, ['a', 'b']);
+  await put(expired.revision, expired.enabled, 'a', 409);
+  const narrowed = await put(expired.revision, ['a'], 'a');
+  assert.equal(narrowed.centralModelDefaults, undefined);
+  const patch = (models?: string[]) => profiles.update('default', { name: 'Agent', description: '',
+    harnesses: { codex: { endpoint: endpoint + '/other', models, model: 'a' }, 'claude-code': { ...claude, model: 'two' } } });
+  await assert.rejects(patch(['a', 'c']), /管理模型/);
+  await patch();
+  assert.deepEqual((await get()).enabled, ['a']);
+  assert.deepEqual((await agents.config('central')).modelOptions.map(option => option.model), ['a']);
+  assert.deepEqual((await get('claude-code')).enabled, ['two']);
+});
+
+test('installed Box native model IDs respect explicit Agent selections without restricting legacy sessions', async t => {
+  const projectId = crypto.randomUUID();
+  const defaults: Settings = { executionMode: 'sandbox', workingDirectory: '/home/agent/workspace', model: 'a',
+    modelReasoningEffort: 'low', sandboxMode: 'danger-full-access', webSearchMode: 'disabled', networkAccessEnabled: true };
+  const directory = await mkdtemp(join(tmpdir(), 'box-catalog-'));
+  const store = new MemoryWebStateStore();
+  const at = new Date().toISOString();
+  const sandbox = { id: 'box', template: 'base', status: 'ready' as const, workingDirectory: defaults.workingDirectory };
+  await store.saveProject({ id: projectId, name: 'Project', type: 1, requirementUrl: null,
+    executionMode: 'sandbox', workingDirectory: defaults.workingDirectory, status: 'active', sandbox, createdAt: at, updatedAt: at });
+  let names = ['b', 'a'];
+  const manager = new SessionManager(directory, defaults, store, {
+    async close() {}, async querySandbox() { return sandbox; },
+    async codexModels() { return names.map(model => ({ model, isDefault: model === 'b' })); },
+  } as unknown as SandboxRuntime);
+  t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
+  const legacy = {} as ModelService;
+  const credentials = new AgentHarnessCredentials(secrets, async () => names);
+  const runtime = credentials.configure({ codex: { model: 'a', models: ['a'], endpoint } });
+  const agents = new AgentModels(legacy, credentials, { projectRuntime: async () => ({ runtime, installed: true }) });
+  manager.setAgentModels(agents);
+  const app = createApp(manager, { defaults, capabilities: {} } as AppConfig, ['localhost'], undefined,
+    undefined, undefined, undefined, undefined, undefined, legacy, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, agents);
+  await manager.init();
+  const get = async () => (await app.request('/api/config?projectId=' + projectId, { headers: { host: 'localhost' } })).json();
+  const submit = async (model: string, id?: string) => app.request('/api/sessions' + (id ? '/' + id : ''), {
+    headers: { host: 'localhost', 'Content-Type': 'application/json' }, method: id ? 'PATCH' : 'POST',
+    body: JSON.stringify({ ...(!id && { projectId }), settings: native(model) }),
+  });
+  assert.deepEqual((await get()).models, names);
+  const old = await submit('b');
+  assert.equal(old.status, 201, await old.text());
+  runtime.harnesses.codex!.explicitModels = true;
+  assert.deepEqual((await get()).models, ['a']);
+  assert.equal((await submit('b')).status, 400);
+  const allowed = await submit('a');
+  assert.equal(allowed.status, 201);
+  assert.equal((await submit('b', (await allowed.json()).id)).status, 400);
+  names = ['b'];
+  const empty = await get();
+  assert.deepEqual(empty.models, []);
+  assert.equal(empty.defaults.model, '');
+  assert.equal(empty.capabilities.codex, false);
 });

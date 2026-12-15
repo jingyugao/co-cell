@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { AgentProfile } from '../../../protocol/agent-profile-types';
-import type { ProjectSummary } from '../../../protocol/types';
 import { api, errorMessage } from '../../lib/api';
 import AgentBuilder from './AgentBuilder';
 
-export default function AgentManagement({ onMenu, onDirtyChange, projects, onDefaultsSaved }: {
+export default function AgentManagement({ onMenu, onDirtyChange, onSaved }: {
   onMenu: () => void;
-  onDefaultsSaved?: () => void;
+  onSaved?: () => void;
   onDirtyChange: (dirty: boolean) => void;
-  projects: ProjectSummary[];
 }) {
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [error, setError] = useState('');
@@ -36,12 +34,12 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects, onDef
     <div className="agent-management-scroll">
       <div className="agent-management">
         {error && <p className="agent-error" role="alert">{error}</p>}
-        <AgentBuilder onDirtyChange={onDirtyChange} onReleased={onReleased} projects={projects} agents={agents}
+        <AgentBuilder onDirtyChange={onDirtyChange} onReleased={onReleased} agents={agents}
           onSaved={updated => {
             // Channel and Skill mutations return the profile without the list's runtime capability.
             setAgents(current => current.map(agent => agent.id === updated.id
               ? { ...updated, centralDefaultsEnabled: updated.centralDefaultsEnabled ?? agent.centralDefaultsEnabled } : agent));
-            onDefaultsSaved?.();
+            onSaved?.();
           }} />
       </div>
     </div>

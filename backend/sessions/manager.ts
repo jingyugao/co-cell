@@ -308,9 +308,12 @@ export class SessionManager {
   private async validateNativeCodexModel(projectId: string | undefined, settings: Settings) {
     if (!projectId || !isNativeCodexModel(settings)) throw new HttpError(400, '请选择当前 Codex 运行时中的模型');
     const project = this.projects.get(projectId);
-    if (project.executionMode === 'sandbox' && this.agentModels
-      && !(await this.agentModels.config(projectId, project.sandbox?.id)).defaults.model)
-      throw new HttpError(409, '项目 Agent 未启用 Codex');
+    if (project.executionMode === 'sandbox' && !project.workspaceId && this.agentModels) {
+      const config = await this.agentModels.config(projectId, project.sandbox?.id);
+      if (!config.defaults.model) throw new HttpError(409, '项目 Agent 未启用 Codex');
+      if (config.restrictNativeCodex && !config.modelOptions.some(option => option.model === settings.model))
+        throw new HttpError(400, '此 Codex 模型未在项目 Agent 中启用');
+    }
     const models = await this.projectCodexModels(project, AbortSignal.timeout(3000)).catch(() => undefined);
     if (!models) throw new HttpError(503, '无法读取当前 Codex 运行时的模型，请稍后重试');
     if (!models.some(option => option.model === settings.model)) throw new HttpError(400, '当前 Codex 运行时未提供此模型');

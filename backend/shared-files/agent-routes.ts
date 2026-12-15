@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import type { AgentModelDiscoveryRequest, AgentModelDiscoveryResponse } from '../../protocol/agent-profile-types.js';
+import type { AgentModels } from '../models/agent-models.js';
 import type { AgentProfiles } from './agent-profiles.js';
 import { SharedFiles } from './service.js';
 import { installSharedFilesRoutes } from './routes.js';
@@ -36,12 +37,25 @@ export function profileFiles(catalog: AgentProfiles, id: string) {
     },
   };
 }
-export function installAgentRoutes(app: Hono, catalog: AgentProfiles) {
+export function installAgentRoutes(app: Hono, catalog: AgentProfiles, models?: AgentModels) {
   const label = z.string().trim().min(1).max(100),
     revision = z.string().regex(/^[a-f0-9]{64}$/);
   const skillId = z.string().min(1).max(128);
   const bindingChange = z.object({ expectedRevision: revision }).strict();
-  app.get('/api/agents', async (c) => c.json(await catalog.list()));
+  app.get('/api/agents', async (c) => c.json((await catalog.list()).map(profile =>
+    models?.centralDefaultsEnabled && !profile.release ? { ...profile, centralDefaultsEnabled: true } : profile)));
+  app.get('/api/agents/:id/model-defaults', async c => {
+    if (!models?.centralDefaultsEnabled) throw new HttpError(409, '尚未启用集中运行时');
+    return c.json(await models.centralDefaults(await catalog.projectHarnesses(c.req.param('id'))));
+  });
+  app.put('/api/agents/:id/model-defaults/:kind', async c => {
+    if (!models?.centralDefaultsEnabled) throw new HttpError(409, '尚未启用集中运行时');
+    const { id, kind } = z.object({ id: z.string(), kind: z.enum(harnessKinds) }).parse(c.req.param());
+    const input = z.object({ expectedRevision: revision,
+      model: z.string().trim().min(1).max(200).nullable() }).strict().parse(await c.req.json());
+    const profile = await catalog.setCentralModelDefault(id, kind, input, models);
+    return c.json({ ...profile, centralDefaultsEnabled: true });
+  });
   app.get('/api/agents/:id/release', async c => c.body(await catalog.releaseManifest(c.req.param('id')), 200, { 'Content-Type': 'application/json' }));
   app.post('/api/agents/discover-models', async (c) => {
     const { kind, agentId, ...connection }: AgentModelDiscoveryRequest = modelDiscoveryInput.parse(await c.req.json());

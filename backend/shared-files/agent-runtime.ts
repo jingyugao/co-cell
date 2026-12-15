@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, posix } from 'node:path';
 import type { SandboxHandle } from '@co-cell/sandbox';
 import type { AgentInstallationSummary, Project } from '../../protocol/types.js';
+import type { AgentProfile } from '../../protocol/agent-profile-types.js';
 import type { AgentImageRef } from '../../protocol/agent-builder.js';
 import { AgentProfiles, assetFiles } from './agent-profiles.js';
 import { agentCodexProvider, agentModelAsset, agentModelFile, harnessBaseUrl, harnessKinds, sameClaudeConnection,
@@ -88,6 +89,7 @@ export class AgentRuntime {
   async projectRuntime(projectId?: string, boxId?: string, readSandbox?: AbortSignal): Promise<{
     runtime?: StoredAgentHarnesses;
     frozen?: boolean;
+    centralModelDefaults?: AgentProfile['centralModelDefaults'];
     modelRuntime?: boolean;
     installed?: true;
     installedClaudeModel?: string;

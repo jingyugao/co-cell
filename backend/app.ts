@@ -211,7 +211,7 @@ export function createApp(manager: SessionManager, config: AppConfig, allowedHos
   if (secrets?.tools) installToolRoutes(app, secrets.tools, secrets);
   if (images) installImageRoutes(app, images);
   installSharedFilesRoutes(app, agents ? profileFiles(agents,'default') : sharedFiles);
-  if (agents) installAgentRoutes(app,agents);
+  if (agents) installAgentRoutes(app, agents, agentModels);
   if (agentBuilder) installAgentBuilderRoutes(app, agentBuilder);
   if (skills) {
     // Keep the Agent usage scan and Skill deletion in the same lock as binding publication.

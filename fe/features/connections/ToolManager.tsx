@@ -42,6 +42,18 @@ function ScriptSelector({ label, binding, value, scripts, required, onChange, on
   </div>;
 }
 
+function HttpToolHelp({ name }: { name: string }) {
+  const adapter = name.replace(/-http$/, '');
+  return <div className="tool-permission-help">
+    <p>需要新版 Harness 和同名 API 服务授权。HTTP 请求使用服务端配置的身份，返回原始响应。原生参数、凭据和脚本保留，普通中转请求不使用这些配置。</p>
+    {adapter === 'glab' && <p>上游地址需包含 <code>/api/v4</code>。支持合并请求和议题的 list、view，可用 <code>-R group/project</code> 指定仓库。</p>}
+    {adapter === 'lark-cli' && <p>上游地址不含 <code>/open-apis</code>。支持 wiki spaces get、get_node、list，wiki nodes list，sheets spreadsheets get 和 drive files list。单次读取一页，不支持 --as 和 docs +fetch。</p>}
+    {adapter === 'meegle' && <p>上游地址不含 <code>/open_api</code>。支持 workitem meta-create-fields 读取创建字段。原生 MCP 查询和登录仍需原有入口。</p>}
+    <code>co-cell {name} api {adapter === 'glab' ? '<path>' : 'GET <path>'}</code>
+    <br /><code>co-cell help {name}</code>
+  </div>;
+}
+
 export default function ToolManager() {
   const [items, setItems] = useState<DynamicTool[]>([]);
   const [catalog, setCatalog] = useState<ToolCatalogEntry[]>([]);
@@ -219,8 +231,7 @@ export default function ToolManager() {
         {supportsHttp && <option value="http" disabled={editing !== 'new' && editing.credentialMode === 'named'}>HTTP 中转</option>}
       </select></label>
       {supportsHttp && editing !== 'new' && editing.credentialMode === 'named' && <p className="tool-permission-help">命名凭据不能直接切换到 HTTP 中转，请先核对并移除命名授权。</p>}
-      {httpMode && <p className="tool-permission-help">只支持部分 CLI 命令，需新版 Harness 及同名 API 服务授权。原生参数、凭据和脚本保留，普通中转请求不使用这些配置。
-        <br /><code>co-cell {draft.name} api {draft.name.replace(/-http$/, '') === 'glab' ? '<path>' : 'GET <path>'}</code></p>}
+      {httpMode && <HttpToolHelp name={draft.name.trim()} />}
       {(!httpMode || draft.name === 'meegle') && <>
       {httpMode && <p className="tool-permission-help">下方原生配置仅供系统内置 Meegle 只读调用使用。</p>}
       <label>启动参数（JSON 字符串数组）<textarea aria-label="启动参数（JSON 字符串数组）" className="tool-json" rows={3} spellCheck={false} value={argsText} onChange={event => setArgsText(event.target.value)} /></label>

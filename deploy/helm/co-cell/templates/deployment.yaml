@@ -71,6 +71,12 @@ spec:
     spec:
       serviceAccountName: {{ include "co-cell.serviceAccountName" . }}
       automountServiceAccountToken: false
+      {{- if and $oauth.enabled $oauth.meegleAuthHostname }}
+      {{- if has $oauth.meegleAuthHostname (list "localhost" "kubernetes" (include "co-cell.fullname" .) (include "co-cell.hostGatewayName" .)) }}
+      {{- fail "oauthRelay.meegleAuthHostname conflicts with a local or service name" }}
+      {{- end }}
+      hostname: {{ $oauth.meegleAuthHostname | quote }}
+      {{- end }}
       terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true

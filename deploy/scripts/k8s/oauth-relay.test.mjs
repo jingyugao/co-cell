@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
 const chart = fileURLToPath(new URL('../../helm/co-cell/', import.meta.url));
+const versions = ['oauthRelay.larkPackageVersion=' + 'a'.repeat(64), 'oauthRelay.meeglePackageVersion=' + 'b'.repeat(64)];
 function render(...overrides) {
   const values = ['cellbox.runtimeNamespace=boxes', 'sharedDirectory.enabled=true',
     'sharedDirectory.nodeName=node', 'sharedDirectory.hostPath=/shared', ...overrides];
@@ -19,7 +20,6 @@ test('OAuth relay stays off by default and gets only its private mounts when ena
   assert.ok(!JSON.stringify(off).includes('COCELL_OAUTH_'));
 
   const id = '4b147a56-3701-46e7-8f91-301a7fe5da1c';
-  const versions = ['oauthRelay.larkPackageVersion=' + 'a'.repeat(64), 'oauthRelay.meeglePackageVersion=' + 'b'.repeat(64)];
   const pod = render('oauthRelay.enabled=true', 'oauthRelay.projectIds[0]=' + id, ...versions);
   const [api, relay] = pod.containers;
   assert.equal(pod.automountServiceAccountToken, false);
@@ -42,4 +42,17 @@ test('OAuth relay stays off by default and gets only its private mounts when ena
   assert.throws(() => render('oauthRelay.enabled=true', 'cellbox.runtimeNamespace='), /requires managed Cellbox/);
   assert.throws(() => render('oauthRelay.enabled=true', 'oauthRelay.allProjects=true', 'oauthRelay.projectIds[0]=' + id),
     /Choose oauthRelay/);
+});
+
+test('Meegle uses the exact source hostname only when the OAuth relay is enabled', () => {
+  const key = 'oauthRelay.meegleAuthHostname=';
+  const enabled = ['oauthRelay.enabled=true', ...versions];
+  const hostname = 'cli-' + 'a'.repeat(59);
+  assert.deepEqual(render(key + hostname), render());
+  const pod = render(...enabled);
+  assert.equal(pod.hostname, undefined);
+  assert.deepEqual(render(...enabled, key + hostname), { ...pod, hostname });
+  for (const invalid of [hostname + 'x', 'MixedCase', 'a.b', '-bad', 'bad-', 'localhost', 'test-co-cell']) {
+    assert.throws(() => render(...enabled, key + invalid), /meegleAuthHostname/);
+  }
 });

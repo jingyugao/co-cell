@@ -35,7 +35,10 @@ function workitem(args) {
     return v.select === undefined && Array.isArray(fields) && fields.length > 0 &&
       fields.every(field => typeof field === 'string' && /^\w+$/.test(field));
   }
-  return v.select === undefined || v.select.split(',').every(field => /^\w+(?:\.\w+)*$/.test(field));
+  if (v.select === undefined) return true;
+  const select = v.select.split(',');
+  return select.includes('work_item_attribute.work_item_id') && select.every(field =>
+    /^work_item_attribute\.(?:work_item_id|work_item_name|owned_project\.key|status)$/.test(field));
 }
 
 export function managedOAuthArgs(tool, args) {

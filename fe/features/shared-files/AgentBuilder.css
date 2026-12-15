@@ -58,7 +58,7 @@
 .agent-title { gap: 17px; }
 .agent-title > span, .agent-engine > span { display: grid; place-items: center; width: 56px; height: 56px; background: #526641; color: #fafbf7; border-radius: 15px; flex: none; }
 .agent-title p { margin-top: 5px; }
-.agent-tabs { display: flex; gap: 28px; margin: 24px 0 30px; border-bottom: 1px solid #dee2d6; }
+.agent-tabs { display: flex; gap: 28px; flex-wrap: wrap; margin: 24px 0 30px; border-bottom: 1px solid #dee2d6; }
 .agent-tabs button { color: #656d5c; padding: 12px 0; margin-bottom: -1px; border-bottom: 2px solid transparent; }
 .agent-tabs button:hover, .agent-tabs button[aria-current=true] { color: #4e6539; border-color: #536e43; font-weight: 600; }
 .agent-detail h2, .agent-model-dialog h2 { font-size: 17px; margin: 0; font-weight: 600; }
@@ -70,6 +70,10 @@
 .agent-engine > span { width: 38px; height: 38px; border-radius: 10px; color: #41513a; background: #f0f3eb; }
 .agent-engine:nth-child(2) > span { color: #a85d40; background: #fbefe8; }
 .agent-engine code { font-size: 15px; }
+.agent-connection { grid-column: 2 / -1; display: flex; justify-content: space-between; align-items: center; gap: 12px; color: #646e59; font-size: 13px; }
+.agent-connection code { font-size: 13px; color: #3d4934; }
+.agent-connection p { margin: 5px 0 0; }
+.agent-connection button { flex: none; }
 .agent-engine, .agent-instructions, .agent-skills { width: 100%; padding: 21px; font-size: 15px; }
 .agent-models > * + *, .agent-use + .agent-use { border-top: 1px solid #eaede4; }
 .agent-instructions svg:last-child, .agent-skills span, .agent-use span { margin-left: auto; }
@@ -82,7 +86,9 @@
 .agent-model-dialog { width: min(93vw, 480px); padding: 24px; border: 1px solid #dee2d8; border-radius: 16px; color: inherit; background: #fcfcf9; box-shadow: 0 15px 70px #252d181f; }
 .agent-model-dialog::backdrop { background: #202b1c55; }
 .agent-model-dialog label { display: block; margin-top: 20px; }
-.agent-model-dialog select { display: block; background: white; color: inherit; margin: 7px 0; width: 100%; padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #cbd3c1; }
+.agent-model-dialog select, .agent-connection-dialog input:not([type=checkbox]) { display: block; background: white; color: inherit; margin: 7px 0; width: 100%; padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #cbd3c1; }
+.agent-connection-dialog .agent-clear-key { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-top: 10px; }
+.agent-clear-key input { accent-color: #526641; }
 .agent-model-dialog p { font-size: 14px; line-height: 1.7; color: #58654e; }
 .agent-model-dialog footer { justify-content: end; margin-top: 24px; }
 .agent-diff { border-radius: 8px; overflow: hidden; margin-top: 12px; }
@@ -106,12 +112,14 @@
   .agent-management h1 { font-size: 21px; }
   .agent-title > span { width: 44px; height: 44px; border-radius: 11px; }
   .agent-title { gap: 11px; }
-  .agent-tabs { margin: 14px 0 20px; }
+  .agent-tabs { margin: 14px 0 20px; gap: 0 16px; }
   .agent-detail > h2 { margin-top: 23px; }
   .agent-engine, .agent-instructions, .agent-skills { padding: 14px; }
   .agent-engine { grid-template-columns: 34px minmax(0, 1fr) auto; gap: 3px 11px; }
   .agent-engine > span { width: 34px; height: 34px; grid-row: 1 / 3; }
   .agent-engine code { grid-column: 2; font-size: 14px; }
-  .agent-engine button { grid-area: 1 / 3 / 3 / 4; }
+  .agent-engine > button { grid-area: 1 / 3 / 3 / 4; }
+  .agent-connection { grid-column: 1 / -1; margin-top: 10px; flex-wrap: wrap; }
+  .agent-connection button { margin-left: auto; }
   .agent-foot { margin-top: 18px; }
 }

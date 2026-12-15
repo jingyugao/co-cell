@@ -38,7 +38,9 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects, onDef
         {error && <p className="agent-error" role="alert">{error}</p>}
         <AgentBuilder onDirtyChange={onDirtyChange} onReleased={onReleased} projects={projects} agents={agents}
           onSaved={updated => {
-            setAgents(current => current.map(agent => agent.id === updated.id ? updated : agent));
+            // Channel and Skill mutations return the profile without the list's runtime capability.
+            setAgents(current => current.map(agent => agent.id === updated.id
+              ? { ...updated, centralDefaultsEnabled: updated.centralDefaultsEnabled ?? agent.centralDefaultsEnabled } : agent));
             onDefaultsSaved?.();
           }} />
       </div>

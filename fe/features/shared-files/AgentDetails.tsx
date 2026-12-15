@@ -4,6 +4,8 @@ import type { AgentKind, ProjectSummary } from '../../../protocol/types';
 import { projectDisplayName } from '../../../util/project-types';
 import { Icon } from '../../components/Icon';
 import { api, errorMessage } from '../../lib/api';
+import AgentConnectionDialog from './AgentConnectionDialog';
+import AgentSkills from './AgentSkills';
 
 const engines = ['codex', 'claude-code'] as const;
 const labels = { codex: 'Codex', 'claude-code': 'Claude Code' };
@@ -124,11 +126,13 @@ function ProfileFiles({ agent }: { agent: AgentProfile }) {
   </>;
 }
 
-export default function AgentDetails({ agent, projects, onSaved, onCopy, canCopy }: {
+export default function AgentDetails({ agent, projects, onSaved, onCopy, canCopy, busy, run }: {
   agent: AgentProfile; projects: ProjectSummary[]; onSaved: (profile: AgentProfile) => void; onCopy: () => void; canCopy: boolean;
+  busy: boolean; run: (action: () => Promise<void>) => Promise<void>;
 }) {
   const [tab, setTab] = useState('概览');
   const [editing, setEditing] = useState<AgentKind>();
+  const [connection, setConnection] = useState<{ agent: AgentProfile; kind: AgentKind }>();
   const used = projects.filter(project => project.executionMode === 'sandbox' && !project.workspaceId && (project.agentProfileId ?? 'default') === agent.id);
   const affected = used.filter(project => project.centralRuntime);
   const enabled = !agent.release && agent.centralDefaultsEnabled;
@@ -137,7 +141,7 @@ export default function AgentDetails({ agent, projects, onSaved, onCopy, canCopy
       <span><Icon name={agent.release ? 'pin' : 'code'} size={28} /></span>
       <div><h1>{agent.name}</h1>{agent.description && <p className="agent-note">{agent.description}</p>}</div>
     </div>
-    <nav className="agent-tabs">{['概览', '文件', '使用项目'].map(item => <button key={item} aria-current={item === tab}
+    <nav className="agent-tabs">{['概览', 'Skill', '文件', '使用项目'].map(item => <button key={item} disabled={busy} aria-current={item === tab}
       onClick={() => setTab(item)}>{item}{item === '使用项目' && ' · ' + used.length}</button>)}</nav>
     {tab === '概览' && <>
       <div className="agent-section-heading">
@@ -146,25 +150,37 @@ export default function AgentDetails({ agent, projects, onSaved, onCopy, canCopy
       </div>
       <section className="agent-models">
         {engines.map(kind => {
-          const model = agent.harnesses?.[kind]?.model;
+          const channel = agent.harnesses?.[kind];
+          const model = channel?.model;
           return <div className="agent-engine" key={kind}>
             <span><Icon name={kind === 'codex' ? 'terminal' : 'chat'} size={21} /></span>
             <strong>{labels[kind]}</strong>
             <code>{(enabled && agent.centralModelDefaults?.[kind]) || model || '未启用'}</code>
             {enabled && model && <button className="secondary-button" aria-label={'更改 ' + labels[kind] + ' 默认模型'}
-              onClick={() => setEditing(kind)}>更改</button>}
+              onClick={() => setEditing(kind)}>更改模型</button>}
+            {channel?.endpoint && <div className="agent-connection">
+              <div><span>Endpoint</span> <code>{channel.endpoint}</code>
+                <p>{channel.hasCredential
+                  ? `${kind === 'codex' || channel.authMode === 'bearer' ? 'Bearer' : 'x-api-key'} · API Key 已配置`
+                  : 'API Key 未配置'}</p>
+              </div>
+              {!agent.release && <button className="secondary-button" aria-label={`编辑 ${labels[kind]} 连接`}
+                onClick={() => setConnection({ agent, kind })}>编辑连接</button>}
+            </div>}
           </div>;
         })}
       </section>
-      {enabled && <p className="agent-note">仅适用于集中运行项目。已明确选择模型的会话和固定版本不变。{claudeNotice}</p>}
+      {!engines.some(kind => agent.harnesses?.[kind]?.endpoint) && <p className="agent-note">此 Agent 没有可编辑的模型通道。未配置通道时可能沿用站点旧配置，请联系管理员核对。</p>}
+      {enabled && <p className="agent-note">默认模型仅适用于集中运行项目。已明确选择模型的会话和固定版本不变。{claudeNotice}</p>}
       <h2>指令与技能</h2>
       <section className="agent-models">
         <button className="agent-instructions" onClick={() => setTab('文件')}><Icon name="form" />工作指令与文档 <Icon name="chevron" size={15} /></button>
-        <div className="agent-skills"><Icon name="bookmark" />Skill
-          <span>{[...(agent.coCellSkillEnabled ? ['CoCell 内置'] : []), ...(agent.skills ?? []).map(skill => skill.name),
-            ...(agent.remoteSkills ?? []).map(skill => skill.name)].join('、') || '无绑定记录'}</span></div>
+        <button className="agent-skills" onClick={() => setTab('Skill')}><Icon name="bookmark" />Skill
+          <span>{[...(agent.coCellSkillEnabled ? ['CoCell 内置'] : []), ...(agent.skills ?? []).map(skill => skill.name)].join('、') || '无绑定记录'}</span>
+          <Icon name="chevron" size={15} /></button>
       </section>
     </>}
+    {tab === 'Skill' && <AgentSkills agent={agent} projectCount={used.length} onSaved={onSaved} busy={busy} run={run} />}
     {tab === '文件' && <ProfileFiles agent={agent} />}
     {tab === '使用项目' && <>
       <p className="agent-note">按项目配置列出。发布新版本后，需要在项目管理中手动选择。</p>
@@ -180,6 +196,8 @@ export default function AgentDetails({ agent, projects, onSaved, onCopy, canCopy
       <span>复制文件并沿用原模型通道，集中运行偏好不参与构建。</span>
       <button className="secondary-button" onClick={onCopy} disabled={!canCopy}>复制到草稿</button>
     </div>}
+    {connection && <AgentConnectionDialog {...connection} label={labels[connection.kind]} projectCount={used.length}
+      onClose={() => setConnection(undefined)} onSaved={updated => { setConnection(undefined); onSaved(updated); }} />}
     {editing && <ModelDialog agent={agent} kind={editing} affected={affected} onClose={() => setEditing(undefined)}
       onSaved={updated => { setEditing(undefined); onSaved(updated); }} />}
   </div>;

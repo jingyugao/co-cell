@@ -267,9 +267,9 @@ export default function AgentBuilder({ onDirtyChange, onReleased, projects, agen
       <button className="secondary-button" type="button" disabled={busy} onClick={() => openDraft(draft.id)}>重新加载草稿</button>}</p>}
     {notice && <p className="agent-notice" role="status">{notice}</p>}
     {options && !options.draftStorageConfigured && <p className="agent-note" role="status">草稿 OSS 尚未配置，复制和文件保存暂不可用。</p>}
-    {agent ? <AgentDetails key={agent.id} agent={agent} projects={projects}
+    {agent ? <AgentDetails key={agent.id} agent={agent} projects={projects} busy={busy} run={run}
       canCopy={canSave} onCopy={() => importProfile(agent.id)}
-      onSaved={updated => { onSaved(updated); setNotice('默认模型已保存'); }} /> :
+      onSaved={updated => { onSaved(updated); setNotice(`「${updated.name}」的配置已保存`); }} /> :
     selected !== null ? <p className="agent-note">请选择 Agent 或新建草稿。</p> : <>
     <div className="agent-section-heading">
       <h1>{draft?.name ?? '新建草稿'}</h1>

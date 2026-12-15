@@ -159,3 +159,84 @@ test('central defaults require fresh confirmation and leave pinned releases and 
   await expect(page.getByRole('region', { name: '构建草稿' })).toContainText('默认 Agent 副本');
   expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
 });
+
+test('editing a connection preserves both model catalogs and requires explicit credentials for a new destination', async ({ page, ui }) => {
+  const codex = { endpoint: 'https://models.example.test/' + 'path'.repeat(36) + '/v1', model: 'code', models: ['code', 'fast'] };
+  const claude = { endpoint: 'https://messages.example.test', model: 'think', models: ['think', 'review'], authMode: 'api-key' };
+  const profile = { id: 'default', name: '默认 Agent', description: '保留说明', revision: 'a'.repeat(64),
+    centralModelDefaults: { codex: 'fast' }, remoteSkills: [], skills: [], coCellSkillEnabled: true,
+    harnesses: { codex: { ...codex, hasCredential: true }, 'claude-code': { ...claude, hasCredential: true } } };
+  const release = { ...profile, id, name: '审查助手', release: { digest: 'sha256:' + 'a'.repeat(64), harnessRevision: 'b'.repeat(64) } };
+  const writes = [];
+  let unavailable = false;
+  await page.route('**/api/agents', route => unavailable ? route.fulfill({ status: 503, json: { error: 'offline' } })
+    : route.fulfill({ json: [{ ...profile, centralDefaultsEnabled: true }, release] }));
+  await page.route('**/api/agent-builder/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    return route.fulfill({ json: path.endsWith('/options') ? options : path.endsWith('/builtin') ? { paths: [] } : [] });
+  });
+  await page.route('**/api/agents/default', route => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    const { credential, ...next } = body.harnesses['claude-code'];
+    profile.harnesses['claude-code'] = { ...next, hasCredential: Boolean(credential) };
+    profile.revision = 'b'.repeat(64);
+    return route.fulfill({ json: profile });
+  });
+  await page.goto('/#files');
+  await expect(page.getByText(codex.endpoint, { exact: true })).toBeVisible();
+  expect(await page.locator('.agent-models').first().evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const edit = page.getByRole('button', { name: '编辑 Claude Code 连接' });
+  await edit.click();
+  const dialog = page.getByRole('dialog', { name: '编辑 Claude Code 连接' });
+  const save = dialog.getByRole('button', { name: '保存连接' });
+  const key = dialog.locator('input[type=password]');
+  await expect(dialog).toContainText('新建会话');
+  await expect(key).toHaveValue('');
+  await key.fill('synthetic-replacement');
+  await dialog.getByLabel('API Endpoint').fill(claude.endpoint + '/other');
+  await expect(key).toHaveValue('');
+  await expect(save).toBeDisabled();
+  await key.fill('synthetic-replacement');
+  await dialog.getByLabel('认证方式').selectOption('bearer');
+  await expect(key).toHaveValue('');
+  await expect(save).toBeDisabled();
+  await dialog.getByLabel('清除已保存的密钥').check();
+  unavailable = true;
+  await save.click();
+  await expect(dialog.getByRole('alert')).toContainText('未提交修改');
+  expect(writes).toEqual([]);
+  unavailable = false;
+  profile.name = '改名后的 Agent';
+  profile.description = '另一位管理员更新的说明';
+  await save.click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes).toEqual([{ name: profile.name, description: profile.description, expectedRevision: 'a'.repeat(64),
+    harnesses: { codex, 'claude-code': { ...claude, authMode: 'bearer', endpoint: claude.endpoint + '/other', credential: null } } }]);
+  await expect(page.getByText('API Key 未配置', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '更改 Codex 默认模型' })).toBeVisible();
+  await expect(page.getByText('fast', { exact: true })).toBeVisible();
+  await edit.click();
+  await dialog.getByLabel('API Endpoint').fill('https://example.test/v1?secret=invalid');
+  await key.fill('synthetic-replacement');
+  await expect(save).toBeDisabled();
+  await dialog.getByLabel('API Endpoint').fill('https://another.example.test');
+  await key.fill('synthetic-replacement');
+  await save.click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes[1]).toMatchObject({ expectedRevision: 'b'.repeat(64), harnesses: {
+    'claude-code': { credential: 'synthetic-replacement', endpoint: 'https://another.example.test' },
+  } });
+  await expect(page.locator('.agent-detail')).not.toContainText('synthetic-replacement');
+  await edit.click();
+  await key.fill('synthetic-again');
+  profile.revision = 'c'.repeat(64);
+  await save.click();
+  await expect(dialog.getByRole('alert')).toContainText('配置已变化');
+  expect(writes).toHaveLength(2);
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await page.getByRole('button', { name: /审查助手/ }).click();
+  await expect(page.getByText(claude.endpoint, { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /编辑.*连接/ })).toHaveCount(0);
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
+});

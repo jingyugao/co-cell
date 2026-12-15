@@ -1,4 +1,4 @@
-import { selectExecution, usesCentralRuntime, verifyExecution } from './central-runtime.js';
+import { usesCentralRuntime, verifyExecution } from './central-runtime.js';
 import { guestNode } from '../shared-files/agent-runtime.js';
 import { requireHarnessRelease, selectHarness } from '../shared-files/harness.js';
 import { traced } from '@co-cell/sandbox';
@@ -35,9 +35,11 @@ export interface CellboxRuntimeIntegrationOptions extends SandboxRuntimeConfigOp
 export class CellboxRuntimeIntegration {
     readonly lifecycle: SandboxLifecycle;
     readonly remoteArchives: RemoteArchives;
+    private readonly runtimeConfig: SandboxRuntimeConfig;
     private readonly prepared = new Map<string, { generation: number; workspace: string }>();
     constructor(private readonly options: CellboxRuntimeIntegrationOptions) {
         const runtimeConfig = new SandboxRuntimeConfig(options);
+        this.runtimeConfig = runtimeConfig;
         this.lifecycle = options.lifecycle ?? new SandboxLifecycle([...(options.extensions ?? []), runtimeConfig.extension, {
             name: 'product-resource-cache', post: async context => {
                 if (context.action !== 'destroy' || !context.sandboxId) return;
@@ -210,9 +212,9 @@ export class CellboxRuntimeIntegration {
         if (!sharedDataRoot || !box.capabilities.workloadReleases) throw new HttpError(422, '此 Box 未配置挂载的 Harness');
         if (box.phase !== 'running') throw new HttpError(409, 'Sandbox 未运行');
         if (usesCentralRuntime(this.options, boxId, box.ownerKey)) {
-            const revision = await selectExecution(provider, sharedDataRoot, box, requested);
-            await verifyExecution(provider, boxId);
-            return revision;
+            const projectId = /^project:([^:]+)/.exec(box.ownerKey ?? '')?.[1];
+            if (!projectId) throw new HttpError(409, '无法确认执行环境所属项目');
+            return this.runtimeConfig.refreshExecution(boxId, projectId, requested);
         }
         const selection = await agentRuntime?.upgradeSelection(boxId, requested);
         requested = selection?.revision ?? requested ?? box.harnessRevision;

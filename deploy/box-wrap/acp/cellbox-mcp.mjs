@@ -36,6 +36,19 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
   if (!/^[a-zA-Z0-9_-]+$/.test(boxId) || !posix.isAbsolute(cwd)) throw new Error('Invalid Cellbox target');
   const base = cellboxUrl.replace(/\/$/, '') + '/v1';
   const box = '/boxes/' + boxId;
+  // Cellbox foreground exec starts with a minimal PATH, outside the executor's
+  // environment. Read only the bound Box's selector, never a user shell profile.
+  const shell = [
+    'shared=/var/lib/cellbox/shared',
+    'if read -r rev 2>/dev/null < "$shared/harness/boxes/' + boxId + '"; then',
+    '  case "$rev" in *[!0-9a-f]*) rev=;; esac',
+    '  root="$shared/harness/versions/$rev"',
+    '  if [ "${#rev}" = 64 ] && [ -f "$root/exec-only.mjs" ] && [ -x "$root/bin/co-cell" ]; then',
+    '    export COCELL_HARNESS_BIN="$root/bin" PATH="$root/commands:$shared/tools/current/bin:$root/bin:/usr/local/bin:$PATH"',
+    '  fi',
+    'fi',
+    'exec /bin/sh -c "$1"',
+  ].join('\n');
   // A Box's workspace is immutable. Cache its verified root per MCP process;
   // commands still need a fresh generation for execution.
   let root;
@@ -76,7 +89,7 @@ export function cellboxTools({ boxId, cellboxUrl, cwd }) {
     if (name !== 'file_read' || owner === undefined || !cwd.startsWith(owner + '/')) workspacePath(cwd, absolute);
     if (name === 'command_run') {
       let op = await (await request(box + '/execs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ argv: ['/bin/sh', '-c', args.command], expectedGeneration: current.generation, cwd: relative || undefined }) })).json();
+        body: JSON.stringify({ argv: ['/bin/sh', '-c', shell, 'sh', args.command], expectedGeneration: current.generation, cwd: relative || undefined }) })).json();
       const operation = op.id;
       while (!op.result?.execId && ['queued', 'running'].includes(op.status)) {
         op = await (await request('/operations/' + encodeURIComponent(operation) + '?waitMs=1000')).json();

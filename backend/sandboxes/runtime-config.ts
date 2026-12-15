@@ -5,10 +5,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SandboxExtension, SandboxLifecycleContext } from '@co-cell/sandbox';
-import type { CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
+import type { CellboxBox, CellboxSandboxProvider } from '../../packages/sandbox/src/providers/cellbox/index.js';
 import type { SecretService } from '../secrets/service.js';
 import type { ToolHomeRuntimeConfig } from '../../protocol/secret-types.js';
 import type { RuntimeLog } from '../infra/diagnostics/runtime-log.js';
+import { HttpError } from '../../util/errors.js';
 import type { BoxConnectorRuntime } from '../host-runtimes/box-runtime.js';
 import type { SharedCoordinator } from '../infra/storage/coordination.js';
 
@@ -41,6 +42,8 @@ function awaitActive<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
     if (signal.aborted) abort();
   });
 }
+
+type SyncMode = 'normal' | 'archive' | 'refresh';
 
 /** Distributes protected configuration only at lifecycle boundaries. */
 export class SandboxRuntimeConfig {
@@ -115,7 +118,17 @@ export class SandboxRuntimeConfig {
 
   /** OSS credentials are only needed at archive boundaries, never at startup. */
   ensureArchiveCredentials(boxId: string) {
-    return this.sync({ action: 'connect', resourceKey: `sandbox:${boxId}`, sandboxId: boxId }, true);
+    return this.sync({ action: 'connect', resourceKey: `sandbox:${boxId}`, sandboxId: boxId }, 'archive');
+  }
+
+  async refreshExecution(boxId: string, projectId: string, requested?: string) {
+    const revision = process.env.COCELL_EXEC_RELEASE;
+    if (!revision || requested && requested !== revision)
+      throw new HttpError(409, '集中模式只允许使用指定的执行服务版本');
+    const context = { action: 'reconcile', resourceKey: 'project:' + projectId, sandboxId: boxId } as const;
+    if (!this.central(context)) throw new HttpError(409, '项目未启用集中运行时');
+    await this.sync(context, 'refresh');
+    return revision;
   }
 
   private central(context: Readonly<SandboxLifecycleContext>) {
@@ -123,14 +136,14 @@ export class SandboxRuntimeConfig {
       context.metadata?.projectId ? 'project:' + context.metadata.projectId : context.resourceKey);
   }
 
-  private async sync(context: Readonly<SandboxLifecycleContext>, archive = false) {
+  private async sync(context: Readonly<SandboxLifecycleContext>, mode: SyncMode = 'normal') {
     const boxId = context.sandboxId;
     if (!boxId) throw new Error('Sandbox identity is required for runtime configuration');
     assertActive(context.signal);
     const previous = this.pending.get(boxId) ?? Promise.resolve();
     const startedAt = new Date().toISOString(), started = performance.now();
     const current = previous.catch(() => {}).then(() =>
-      this.withConnectorLock(boxId, () => this.apply(boxId, context, archive)));
+      this.withConnectorLock(boxId, () => this.apply(boxId, context, mode)));
     this.pending.set(boxId, current);
     // Keep the serialized queue attached to current even if this caller stops
     // waiting. A later lifecycle action must not overtake an in-flight write.
@@ -138,7 +151,7 @@ export class SandboxRuntimeConfig {
     let status = 'succeeded';
     try { await awaitActive(current, context.signal); } catch (error) { status = 'failed'; throw error; }
     finally {
-      void this.options.logger?.write({ event: 'sandbox.runtime_stage', phase: archive ? 'archive.credentials' : 'runtime.credentials', sandboxId: boxId,
+      void this.options.logger?.write({ event: 'sandbox.runtime_stage', phase: mode === 'archive' ? 'archive.credentials' : 'runtime.credentials', sandboxId: boxId,
         status, startedAt, finishedAt: new Date().toISOString(), durationMs: Math.round(performance.now() - started) });
     }
   }
@@ -149,13 +162,16 @@ export class SandboxRuntimeConfig {
     return this.options.connectorCoordinator?.run(`cellbox-connector:${boxId}`, action) ?? action();
   }
 
-  private async apply(boxId: string, context: Readonly<SandboxLifecycleContext>, archive: boolean) {
+  private async apply(boxId: string, context: Readonly<SandboxLifecycleContext>, mode: SyncMode) {
+    const archive = mode === 'archive';
     const signal = context.signal;
     assertActive(signal);
     const box = await this.options.provider.client.getBox(boxId, signal);
     assertActive(signal);
     const { connector, sharedDataRoot } = this.options;
+    const projectId = context.metadata?.projectId ?? /^project:([^:]+)/.exec(context.resourceKey)?.[1];
     if (!archive && this.central(context)) {
+      if (mode === 'refresh' && box.phase !== 'running') throw new HttpError(409, 'Sandbox 未运行');
       // OSS import uses the protected restore helper before the outer restore
       // selects exec-server. The staged helper release is never activated.
       if (context.action === 'create' && context.metadata?.deferAgentInstall === 'true') {
@@ -165,12 +181,18 @@ export class SandboxRuntimeConfig {
           revision => access(join(sharedDataRoot, 'harness', 'versions', revision, 'protected/cocell-archive-restore')));
         return;
       }
-      await selectExecution(this.options.provider, sharedDataRoot, box, undefined, signal);
+      const preserve = mode !== 'refresh' && ['connect', 'resume', 'reconcile'].includes(context.action);
+      await selectExecution(this.options.provider, sharedDataRoot, box, async () => {
+        if (!box.capabilities.protectedTools || !this.options.secrets)
+          throw new Error('Central tools require protected tool credentials');
+        const owner = /^project:([^:]+)/.exec(box.ownerKey ?? '')?.[1];
+        if (owner && projectId && owner !== projectId) throw new HttpError(409, '执行环境所属项目不匹配');
+        await this.credentials(box, context, false, projectId ?? owner);
+      }, preserve, signal);
       if (box.phase === 'running' && context.action !== 'resume') await verifyExecution(this.options.provider, boxId);
       return;
     }
     const binding = archive ? undefined : await connector?.binding(boxId);
-    const projectId = context.metadata?.projectId ?? (context.resourceKey.startsWith('project:') ? context.resourceKey.slice(8) : undefined);
     const enableConnector = !archive && connector?.enablesNewBox(projectId) && !binding
       && box.phase === 'staged' && ['create', 'restore'].includes(context.action);
     let selectedRevision: string | undefined;
@@ -190,6 +212,14 @@ export class SandboxRuntimeConfig {
       await access(join(sharedDataRoot!, 'harness', 'versions', selectedRevision, 'product/cocell/cellbox-connector.mjs'));
     }
     if (!box.capabilities.protectedTools) return;
+    await this.credentials(box, context, archive, projectId ?? binding?.projectId, Boolean(enableConnector || binding));
+  }
+
+  private async credentials(box: CellboxBox, context: Readonly<SandboxLifecycleContext>, archive: boolean,
+    projectId?: string, provisionConnector = false) {
+    const { sharedDataRoot, connector } = this.options;
+    const boxId = context.sandboxId!;
+    const signal = context.signal;
     if (box.phase !== 'running' && box.phase !== 'staged') throw new Error(`Cannot configure Cellbox in phase ${box.phase}`);
     const generation = box.generation;
     // Cold rebuild loses guest credential slots even though HOME and the stable
@@ -215,7 +245,7 @@ export class SandboxRuntimeConfig {
           cocell_oss_secret_key: Buffer.from(process.env.OSS_SECRET_KEY || '\n'),
         };
       } else {
-        const credentialProjectId = projectId ?? binding?.projectId ?? previous?.projectId;
+        const credentialProjectId = projectId ?? previous?.projectId;
         if (!credentialProjectId) throw new Error('Project identity is required for tool credentials');
         if (!this.options.toolBrokerUrl) throw new Error('COCELL_TOOL_BROKER_URL is required');
         if (!previous || previous.projectId !== credentialProjectId) {
@@ -225,7 +255,8 @@ export class SandboxRuntimeConfig {
         }
         const catalogToken = this.options.secrets.runtimeCatalogToken(boxId);
         const config: ToolHomeRuntimeConfig = { mode: 'home', boxId, url: this.options.toolBrokerUrl, catalogToken };
-        if (sharedDataRoot) {
+        // Central shells use only the broker. They never install native credentials into the agent HOME.
+        if (sharedDataRoot && !this.central(context)) {
           // Older Boxes never opt in during a reconcile. Retain eligibility for
           // an enrolled Box across retries and cold recovery.
           const creating = box.phase === 'staged' && ['create', 'restore'].includes(context.action);
@@ -233,7 +264,7 @@ export class SandboxRuntimeConfig {
           if (enrolled) config.bootstrapToken = this.options.secrets.runtimeBootstrapToken(boxId,
             { projectId: credentialProjectId, generation: revision });
         }
-        if (enableConnector || binding) config.connector = await connector!.provision({ boxId, projectId: credentialProjectId, boxGeneration: generation });
+        if (provisionConnector) config.connector = await connector!.provision({ boxId, projectId: credentialProjectId, boxGeneration: generation });
         slots = { cocell_tool_runtime: Buffer.from(JSON.stringify(config)) };
         // Publish durable source state even when the historical delivery digest
         // matches. The guest reloads this file after execution replacement.

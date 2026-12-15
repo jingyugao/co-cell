@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-from harness_release import PRODUCT, file_hash, pack_tree
+from harness_release import PRODUCT, file_hash, pack_tree, tool_assets
 
 
 def pack(node, server, profile, output):
@@ -19,6 +19,8 @@ def pack(node, server, profile, output):
             (root / subdir).mkdir(parents=True)
         shutil.copy(node, root / "bin/node")
         shutil.copy(server, root / "bin/codex-exec-server")
+        tool_assets(root)
+        shutil.copy(PRODUCT / "release-shell.mjs", root)
         shutil.copy(PRODUCT / "exec-only.mjs", root)
         # Only site bootstrap assets, never its old launch, agent.yaml or a user's HOME.
         for name in ("initialize.mjs", "gitlab-connect.mjs", "box-init.url"):

@@ -60,7 +60,19 @@ if (builtin === 'serve') {
     console.error(error.message);
     process.exitCode = 1;
   }
-} else runDynamicTool(name, input);
+} else {
+  const tool = name === 'help' ? input[0] : name;
+  const relay = tool && readCatalog().find(item => item?.name === tool && item.httpResource === tool);
+  if (relay) {
+    try {
+      const { runHttpTool } = await import('./api-resource-client.mjs');
+      await runHttpTool(tool, name === 'help' ? ['--help'] : input, input[0] === 'mr' ? nativeExecutable('git') : undefined);
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+  } else runDynamicTool(name, input);
+}
 
 function runDynamicTool(name, input) {
   if (!name || ['--help', '-h', 'help'].includes(name)) {

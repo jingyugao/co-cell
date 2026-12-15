@@ -1,3 +1,4 @@
+import { getConnInfo } from '@hono/node-server/conninfo';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import type { SecretService } from './service.js';
@@ -15,7 +16,12 @@ export function installSecretRoutes(app: Hono, secrets: SecretService, projectEx
   const roleInput = z.object({ name: z.string().trim().min(1).max(100), permissions: z.array(permission).max(256),
     apiResources: z.array(z.string().regex(RESOURCE_NAME)).max(2048).optional() }).strict();
   const roleUpdate = roleInput.extend({ expectedUpdatedAt: z.string().max(30).optional() });
-  const withResources = async (roles: RoleCatalog) => resourceNames ? { ...roles, availableApiResources: await resourceNames() } : roles;
+  const withResources = async (roles: RoleCatalog) => {
+    if (!resourceNames) return roles;
+    const [availableApiResources, tools] = await Promise.all([resourceNames(), secrets.tools.list()]);
+    const httpTools = tools.filter(tool => tool.credentialMode === 'http').map(({ name, enabled }) => ({ name, enabled }));
+    return { ...roles, availableApiResources, httpTools };
+  };
   const assignment = z.object({ roleId: id.nullable() }).strict();
   app.get('/api/tool-roles', async c => c.json(await withResources(await secrets.roles.catalog())));
   app.get('/api/tools', async c => c.json(await secrets.toolCatalog()));
@@ -41,6 +47,6 @@ export function installSecretRoutes(app: Hono, secrets: SecretService, projectEx
   });
   app.post('/api/tool-runtime/authorize', async c => {
     const input = z.object({ boxId, tool, args: z.array(z.string().max(8192)).max(32) }).strict().parse(await c.req.json());
-    return c.json(await secrets.authorize(input.boxId, input.tool, input.args));
+    return c.json(await secrets.authorize(input.boxId, input.tool, input.args, c.env ? getConnInfo(c).remote.address : undefined));
   });
 }

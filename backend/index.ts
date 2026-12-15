@@ -9,7 +9,7 @@ import { agentDraftObjects } from './agent-builder/drafts.js';
 import { ClaudeBoxClient } from './execution/claude-box.js';
 import { createPreviewProxy } from './projects/preview-proxy.js';
 import { readSystemRequirementInfo } from './projects/requirements.js';
-import { SystemTools } from './execution/system-tools.js';
+import { activeSystemProject, SystemTools } from './execution/system-tools.js';
 import { createBoxSource } from './resource-proxy/box-source.js';
 import { createResourceProxy } from './resource-proxy/proxy.js';
 import { sandboxProjectHandler } from './projects/coordination-routes.js';
@@ -106,6 +106,7 @@ const skills = new SkillCatalog(sharedDataRoot, { coordinator, builtin: managed 
 const skillImports = new SkillImports(sharedDataRoot, skills, { coordinator, oss: managed ? skillImportOssConfig() : undefined });
 const webState = createWebStateStore(mysqlUrl);
 const apiResources = webState.apiResources(secretCrypto);
+const boxForPeer = createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE);
 let closeNativeSandboxConnections = async (_id: string): Promise<void> => {};
 const hostGateway = new HostGateway(webState.hostRuntimes, cocellPublicUrl, (event, metadata) => { void runtimeLog.write({ event, ...metadata }); },
   process.env.COCELL_HOST_GATEWAY_URL ? createGatewayPeer(process.env.COCELL_HOST_GATEWAY_URL, process.env.COCELL_ACCESS_TOKEN!) : undefined, managed);
@@ -202,7 +203,12 @@ async function createCellbox() {
     }
   });
   const tools = new DynamicTools(webState.toolRepository, sharedDataRoot, coordinator);
-  const secrets = new SecretService(webState.secretRepository, tools, process.env.COCELL_ACCESS_TOKEN);
+  const secrets = new SecretService(webState.secretRepository, tools, process.env.COCELL_ACCESS_TOKEN,
+    async (projectId, boxId, peer) => {
+      if (await boxForPeer(peer) !== boxId) return false;
+      const system = activeSystemProject(await webState.listProjects());
+      return system?.id === projectId && system.sandbox?.id === boxId;
+    });
   await secrets.mountHomes(sharedDataRoot);
   const boxConnector = new BoxConnectorRuntime(hostGateway, cocellPublicUrl, process.env.COCELL_ACCESS_TOKEN!,
     process.env.COCELL_CELLBOX_CONNECTOR === '1', process.env.COCELL_CELLBOX_CONNECTOR_PROJECT_IDS?.split(',').map(id => id.trim()));
@@ -400,7 +406,7 @@ const nativeRelay = managed ? createNativeRelay({ publicUrl, token: process.env.
 }) : undefined;
 if (nativeRelay) closeNativeSandboxConnections = nativeRelay.closeSandbox;
 const resourceProxy = managed ? createResourceProxy(apiResources,
-  createBoxSource(process.env.COCELL_KUBECONFIG, process.env.COCELL_CELLBOX_NAMESPACE),
+  boxForPeer,
   sandboxProjectHandler(manager)) : undefined;
 const server = createServer((request, response) => {
   void (async () => {

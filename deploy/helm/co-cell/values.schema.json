@@ -117,6 +117,17 @@
       }
     },
     "cellboxConnector": { "type": "object" },
+    "oauthRelay": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allProjects": { "type": "boolean" },
+        "larkPackageVersion": { "type": "string", "pattern": "^([a-f0-9]{64})?$" },
+        "meeglePackageVersion": { "type": "string", "pattern": "^([a-f0-9]{64})?$" },
+        "projectIds": { "type": "array", "items": { "type": "string", "format": "uuid" }, "uniqueItems": true }
+      }
+    },
     "centralRuntime": {
       "type": "object",
       "additionalProperties": false,

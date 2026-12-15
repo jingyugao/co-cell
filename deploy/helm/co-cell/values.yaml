@@ -61,6 +61,16 @@ multiApi:
   enabled: false
   replicas: 2
 
+# Requires the pre-existing shared CLI identity directories. An empty project
+# selection enables coordination only, with no commands sent to the sidecar.
+oauthRelay:
+  enabled: false
+  allProjects: false
+  projectIds: []
+  # Pin the reviewed native package versions before enabling the relay.
+  larkPackageVersion: ""
+  meeglePackageVersion: ""
+
 # Opt in for newly staged Boxes using a Connector-capable Harness.
 cellboxConnector:
   enabled: false

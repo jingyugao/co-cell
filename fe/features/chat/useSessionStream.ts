@@ -56,6 +56,11 @@ export function mergeOrder(existing: string[], incoming: string[], older: boolea
   return older ? result.concat(pending, rest) : result.concat(rest, pending);
 }
 
+function hasAsyncQuestion(turn: Turn, id: string) {
+  return !id.startsWith('request_user_input:') && turn.items.some(item =>
+    item.id === id && item.type === 'agent_message' && item.delivery === 'async' && item.questions?.length);
+}
+
 export function mergeSession(current: Session | null, incoming: Session, hostHistory = false, older = false,
   source: 'live' | 'catchup' | 'manual' = older ? 'manual' : 'live'): Session {
   const claude = incoming.agentKind === 'claude-code';
@@ -78,6 +83,15 @@ export function mergeSession(current: Session | null, incoming: Session, hostHis
       ? reconcileHistoryTurn(turn, previous, claude, source === 'live')
       : turn;
     const next = !claude && previous ? mergeSdkTurn(previous, merged) : merged;
+    if (!claude && hostHistory && incoming.settings.executionMode === 'sandbox' && previous?.id === turn.id && next.userInputRequests) {
+      // An older SSE frame can arrive after the HTTP receipt or native history.
+      next.userInputRequests = next.userInputRequests.map(request => {
+        if (request.status === 'answered' || request.blocking || !hasAsyncQuestion(next, request.id)) return request;
+        const old = previous.userInputRequests?.find(item => item.id === request.id);
+        if (old?.status === 'answered') return old;
+        return old?.deliveryStatus === 'accepted' && request.status === 'pending' ? old : request;
+      });
+    }
     turns.set(slot, next);
     aliases.set(next.id, slot);
     aliases.set(key(next), slot);
@@ -649,5 +663,23 @@ export function useSessionStream({ selected, enabled, historyReady = true, nativ
     });
   }, [pagedHistory]);
 
-  return { session, setSession: updateSession, connected, loadOlder, loadingOlder, loadingHistory };
+  const onUserInputAnswered = useCallback((updated: Session, turnId: string, requestId: string) => {
+    setSession(current => {
+      if (!current || current.id !== updated.id) return current;
+      const centralCodex = pagedHistory && current.settings.executionMode === 'sandbox' && current.agentKind !== 'claude-code';
+      if (centralCodex && current.threadId !== updated.threadId) return current;
+      const merged = mergeSession(current, updated, pagedHistory);
+      // Central Codex can acknowledge a steer before it appears in history. The
+      // returned tail may even omit the original question on an older page.
+      if (!centralCodex) return merged;
+      return { ...merged, turns: merged.turns.map(turn => {
+        if (turn.id !== turnId || !hasAsyncQuestion(turn, requestId)) return turn;
+        return { ...turn, userInputRequests: turn.userInputRequests?.map(request =>
+          request.id === requestId && request.status === 'pending' && !request.blocking
+            ? { ...request, status: 'queued', deliveryStatus: 'accepted' } : request) };
+      }) };
+    });
+  }, [pagedHistory]);
+
+  return { session, onUserInputAnswered, setSession: updateSession, connected, loadOlder, loadingOlder, loadingHistory };
 }

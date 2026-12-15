@@ -439,7 +439,7 @@ export default function App() {
   const nativeEnabled = Boolean(nativeTransport && agentKind === 'codex' && selectedSummary?.settings.executionMode === 'sandbox');
   const nativeConnectEnabled = nativeEnabled && page === 'chat' && !sessions.find(item => item.id === selected)?.archivedAt && !projectReadOnly;
   const nativeHistoryManaged = nativeConnectEnabled && historyReady;
-  const { session, setSession, connected: streamConnected, loadOlder, loadingOlder, loadingHistory } = useSessionStream({
+  const { session, setSession, onUserInputAnswered, connected: streamConnected, loadOlder, loadingOlder, loadingHistory } = useSessionStream({
     selected, enabled: !loading, historyReady, native: nativeEnabled, nativeHistoryManaged,
     pagedHistory: connectorSession || (agentKind === 'claude-code' && selectedSummary?.settings.executionMode === 'sandbox'),
     onState: async () => { await refreshWorkspace(); }, onError: setError,
@@ -471,9 +471,6 @@ export default function App() {
   useEffect(() => {
     if (session?.id && session.updatedAt) updateActivity([{ sessionId: session.id, updatedAt: session.updatedAt }]);
   }, [session?.id, session?.updatedAt, updateActivity]);
-  const onUserInputAnswered = useCallback((updated: Session) => {
-    setSession(current => current?.id === updated.id ? updated : current);
-  }, [setSession]);
   const { prompt, setPrompt, setSessionDraft, moveToSession } = usePromptDraft(
     selected ? `session:${selected}` : `project:${selectedProject ?? ''}:new`,
   );

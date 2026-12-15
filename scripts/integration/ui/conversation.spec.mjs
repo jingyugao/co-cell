@@ -627,3 +627,51 @@ test('central Codex async answer keeps the original question and draft across a 
   expect(attempts).toEqual([expected, expected]);
   expect(ui.submissions).toEqual([]);
 });
+
+test('central Codex async receipt survives stale snapshots until same-turn history catches up', async ({ page, ui }) => {
+  await ui.complete('paused');
+  ui.projects.get('paused').centralRuntime = true;
+  const session = ui.sessions.get('old-session');
+  const questions = [{ title: '选择颜色', options: ['蓝色', '绿色'] }];
+  const turn = id => ({ id, prompt: id, images: [], status: 'completed', codexAccepted: true,
+    startedAt: session.createdAt, items: [{ type: 'agent_message', id: 'call_' + id, delivery: 'async', text: '', questions }],
+    userInputRequests: [{ id: 'call_' + id, questions, status: 'pending', createdAt: session.createdAt }] });
+  const old = turn('old'), current = { ...turn('current'), status: 'running' };
+  Object.assign(session, { agentKind: 'codex', status: 'running', turns: [old, current], hasMore: false, historyNextCursor: null });
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor() { window.pushStateFrame = session => this.onmessage({ data: JSON.stringify({ type: 'state', session }) }); }
+      close() {}
+    };
+  });
+  const posts = [];
+  await page.route('**/api/sessions/old-session/turns/*/user-input/*', route => {
+    posts.push([new URL(route.request().url()).pathname, route.request().postDataJSON()]);
+    // The server has acknowledged the answer but native history is still behind.
+    return route.fulfill({ json: session });
+  });
+  await page.goto('/sessions/old-session');
+  const card = page.locator('#turn-current .user-input-card');
+  const older = page.locator('#turn-old .user-input-card');
+  await card.getByRole('radio', { name: '绿色' }).check();
+  await card.getByRole('button', { name: '发送回答' }).click();
+  await expect(card).toContainText('已发送，等待同步');
+  await expect(card.getByRole('button')).toHaveCount(0);
+  await expect(older).toContainText('等待回答');
+  current.items.push({ type: 'agent_message', id: 'progress', text: '继续生成报告' });
+  await page.evaluate(value => window.pushStateFrame(value), session);
+  await expect(page.getByText('继续生成报告', { exact: true })).toBeVisible();
+  await expect(card).toContainText('已发送，等待同步');
+  Object.assign(current.userInputRequests[0], { status: 'queued', deliveryStatus: 'accepted' });
+  await page.reload();
+  await expect(card).toContainText('已发送，等待同步');
+  await expect(card.getByRole('button')).toHaveCount(0);
+  await expect(older).toContainText('等待回答');
+  const reply = { question: questions[0].title, answer: '绿色', questionItemId: JSON.stringify(['request_user_input_async', 'call_current', 0]) };
+  current.additionalUserInputs = ['<send_user_message_question_reply>\n' + JSON.stringify([reply]) + '\n</send_user_message_question_reply>'];
+  await page.evaluate(value => window.pushStateFrame(value), session);
+  await expect(card).toContainText('已回答');
+  await expect(older).toContainText('等待回答');
+  expect(posts).toEqual([['/api/sessions/old-session/turns/current/user-input/call_current', { answer: '绿色', answers: ['绿色'] }]]);
+  expect(ui.submissions).toEqual([]);
+});

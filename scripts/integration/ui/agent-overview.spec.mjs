@@ -32,6 +32,7 @@ test('Agent management opens real read-only text and saves, renames and deletes 
   });
   await page.setViewportSize({ width: 320, height: 750 });
   await page.goto('/#files');
+  await page.getByRole('button', { name: '新建草稿', exact: true }).click();
   const builtin = page.getByRole('region', { name: 'CoCell 内置', exact: true });
   const mine = page.getByRole('region', { name: '我的文件', exact: true });
   const editor = page.getByRole('region', { name: '文件编辑器' });
@@ -40,10 +41,13 @@ test('Agent management opens real read-only text and saves, renames and deletes 
   await expect(content).toHaveValue(builtinText);
   await expect(content).toHaveAttribute('readonly', '');
   await expect(editor.getByRole('button')).toHaveCount(0);
-  await page.getByRole('combobox', { name: '草稿', exact: true }).selectOption(id);
+  await page.getByRole('button', { name: draft.name }).click();
   await file(mine, 'AGENTS.md').click();
   await expect(content).toHaveValue('# Original');
   await content.fill('# Updated');
+  page.once('dialog', dialog => dialog.dismiss());
+  await page.getByRole('button', { name: /默认 Agent/ }).click();
+  await expect(content).toHaveValue('# Updated');
   page.once('dialog', dialog => dialog.dismiss());
   await file(builtin, builtinPath).click();
   await expect(content).toHaveValue('# Updated');
@@ -79,4 +83,79 @@ test('Agent management opens real read-only text and saves, renames and deletes 
   expect(draft.files).toEqual({ Agentfile: 'FROM base\n', 'AGENTS.md': '# Saved' });
   expect(ui.calls.filter(call => call.method !== 'GET' && call.path.startsWith('/api/projects'))).toEqual([]);
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+});
+
+test('central defaults require fresh confirmation and leave pinned releases and other projects alone', async ({ page, ui }) => {
+  const profile = { id: 'default', name: '默认 Agent', description: '为跟随此 Agent 的项目提供默认模型和工作约定。',
+    revision: 'a'.repeat(64), remoteSkills: [], skills: [], coCellSkillEnabled: true, centralDefaultsEnabled: true,
+    harnesses: { codex: { model: 'gpt-6.2-sol' }, 'claude-code': { model: 'glm-5.4' } } };
+  const release = { ...profile, id, name: '审查助手', centralDefaultsEnabled: false,
+    release: { digest: 'sha256:' + 'a'.repeat(64), harnessRevision: 'b'.repeat(64) } };
+  Object.assign(ui.projects.get('other'), { name: '产品研发', centralRuntime: true });
+  ui.projects.set('review', { ...ui.projects.get('other'), name: '发布检查', id: 'review', agentProfileId: id });
+  const writes = [];
+  await page.route('**/api/agents', route => route.fulfill({ json: [release, profile] }));
+  await page.route('**/api/agents/*/files', route => route.fulfill({ json: { files: [{ path: 'AGENTS.md', editable: true }] } }));
+  await page.route('**/api/agents/*/files/content?*', route => route.fulfill({ json: { path: 'AGENTS.md', content: '# 工作约定' } }));
+  await page.route('**/api/agent-builder/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    return route.fulfill({ json: path.endsWith('/options') ? options : path.endsWith('/builtin') ? { paths: [] } : [] });
+  });
+  await page.route('**/api/agent-builder/drafts/import-profile/default', route =>
+    route.fulfill({ json: { id, name: '默认 Agent 副本', version: 'v1', files: { 'agent.yaml': 'name: 默认 Agent 副本' } } }));
+  await page.route('**/api/agents/default/model-defaults', route => route.fulfill({ json: {
+    revision: 'r' + writes.length, engines: {
+      codex: { originalModel: 'gpt-6.2-sol', model: profile.centralModelDefaults?.codex ?? 'gpt-6.2-sol', models: ['gpt-6.2-sol', 'gpt-6.3-astra'] },
+      'claude-code': { originalModel: 'glm-5.4', model: 'glm-5.4', models: [], error: '渠道暂不可用' },
+    },
+  } }));
+  await page.route('**/api/agents/default/model-defaults/codex', route => {
+    const input = route.request().postDataJSON();
+    writes.push(input);
+    if (writes.length === 1) return route.fulfill({ status: 409, json: { error: '默认偏好已更新' } });
+    profile.centralModelDefaults = input.model ? { codex: input.model } : {};
+    return route.fulfill({ json: profile });
+  });
+  await page.goto('/#files');
+  const edit = page.getByRole('button', { name: '更改 Codex 默认模型' });
+  const dialog = page.getByRole('dialog');
+  const submit = dialog.getByRole('button', { name: '确认保存' });
+  await edit.click();
+  await dialog.getByRole('combobox').selectOption('gpt-6.3-astra');
+  await expect(dialog).toContainText('产品研发');
+  await expect(dialog).not.toContainText(/暂停项目|发布检查/);
+  await expect(dialog).toContainText('gpt-6.2-sol');
+  expect(writes).toEqual([]);
+  await submit.click();
+  await expect(dialog.getByRole('alert')).toContainText('默认偏好已更新');
+  await dialog.getByRole('button', { name: '重新加载' }).click();
+  await expect(submit).toBeDisabled();
+  await dialog.getByRole('combobox').selectOption('gpt-6.3-astra');
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText('gpt-6.3-astra', { exact: true })).toBeVisible();
+  await edit.click();
+  await dialog.getByRole('button', { name: '恢复原始偏好' }).click();
+  await submit.click();
+  await expect(page.getByText('gpt-6.2-sol', { exact: true })).toBeVisible();
+  expect(writes).toEqual([{ expectedRevision: 'r0', model: 'gpt-6.3-astra' },
+    { expectedRevision: 'r1', model: 'gpt-6.3-astra' }, { expectedRevision: 'r2', model: null }]);
+  await page.getByRole('button', { name: '更改 Claude Code 默认模型' }).click();
+  await expect(dialog).toContainText('渠道暂不可用');
+  await expect(dialog).toContainText('使用运行时默认值');
+  await expect(submit).toBeDisabled();
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await page.getByRole('button', { name: /审查助手/ }).click();
+  await expect(edit).toHaveCount(0);
+  await page.getByRole('button', { name: /使用项目/ }).click();
+  await expect(page.getByText('发布检查')).toBeVisible();
+  await page.getByRole('button', { name: '文件', exact: true }).click();
+  await page.getByRole('button', { name: 'AGENTS.md' }).click();
+  await expect(page.getByText('# 工作约定')).toBeVisible();
+  await expect(page.getByRole('textbox')).toHaveCount(0);
+  await page.getByRole('button', { name: /默认 Agent/ }).click();
+  await page.getByRole('button', { name: '复制到草稿' }).click();
+  await expect(page.getByLabel('文件内容')).toHaveValue('name: 默认 Agent 副本');
+  await expect(page.getByRole('region', { name: '构建草稿' })).toContainText('默认 Agent 副本');
+  expect(ui.calls.filter(call => call.method !== 'GET')).toEqual([]);
 });

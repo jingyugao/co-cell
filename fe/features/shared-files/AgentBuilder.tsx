@@ -6,6 +6,9 @@ import { parseAgentfile } from '../../../util/agentfile';
 import solProfile from '../../../deploy/box-wrap/codex/sol.config.toml?raw';
 import terraProfile from '../../../deploy/box-wrap/codex/terra.config.toml?raw';
 import { api, ApiError, errorMessage } from '../../lib/api';
+import type { ProjectSummary } from '../../../protocol/types';
+import { Icon } from '../../components/Icon';
+import AgentDetails from './AgentDetails';
 import './AgentBuilder.css';
 
 const root = '/api/agent-builder';
@@ -63,11 +66,15 @@ function requestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles = [] }: {
+export default function AgentBuilder({ onDirtyChange, onReleased, projects, agents, onSaved }: {
   onDirtyChange: (dirty: boolean) => void;
   onReleased: () => void;
-  legacyProfiles?: AgentProfile[];
+  agents: AgentProfile[];
+  projects: ProjectSummary[];
+  onSaved: (agent: AgentProfile) => void;
 }) {
+  const [selected, setSelected] = useState<string | null>('default');
+  const agent = selected !== null ? agents.find(item => item.id === selected) ?? agents[0] : undefined;
   const [options, setOptions] = useState<AgentBuilderOptions>();
   const [drafts, setDrafts] = useState<AgentDraftSummary[]>([]);
   const [draft, setDraft] = useState<AgentBuildDraft>();
@@ -143,6 +150,7 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
     if (!discard()) return;
     void run(async () => {
       const next = id ? await api<AgentBuildDraft>(`${root}/drafts/${id}`, { signal: AbortSignal.timeout(25_000) }) : undefined;
+      setSelected(null);
       setDraft(next);
       if (id !== draft?.id) setBuilds([]);
       setSelection(undefined);
@@ -197,7 +205,8 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
       storeDraft(next);
       setBuilds([]);
       selectDraftFile('agent.yaml', next.files);
-      setNotice('旧 Agent 已复制到草稿');
+      setSelected(null);
+      setNotice('已复制到草稿，请核对 agent.yaml 和构建文件');
     });
   }
   function build() {
@@ -233,23 +242,40 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
   const canSave = !busy && options?.draftStorageConfigured === true;
   const current = selection?.tree === 'draft' ? selection : undefined;
 
-  return <div className="agent-builder">
-    {error && <p className="agent-error" role="alert">{error} {conflict && draft &&
+  return <div className="agent-workspace">
+    <aside className="agent-list">
+      <section aria-label="项目可用 Agent">
+        <h2>项目可用</h2>
+        {agents.map(item => <button key={item.id} aria-current={item.id === agent?.id} disabled={busy} onClick={() => {
+          if (!discard()) return;
+          setSelection(undefined); setSelected(item.id); setError(''); setNotice('');
+        }}>
+          <Icon name={item.release ? 'pin' : 'code'} />
+          <span>{item.name}<small>{item.release ? '固定版 · ' + item.release.digest.slice(7, 15) :
+            item.centralDefaultsEnabled ? '可改偏好' : '运行配置'}</small></span>
+        </button>)}
+      </section>
+      <section aria-label="构建草稿">
+        <h2>构建草稿</h2>
+        <button disabled={busy} aria-current={selected === null && !draft} onClick={() => openDraft()}><Icon name="plus" />新建草稿</button>
+        {drafts.map(item => <button key={item.id} disabled={busy} aria-current={selected === null && draft?.id === item.id}
+          onClick={() => openDraft(item.id)}><Icon name="form" />{item.name}</button>)}
+      </section>
+    </aside>
+    <div className="agent-builder">
+    {error && <p className="agent-error" role="alert">{error} {conflict && draft && !agent &&
       <button className="secondary-button" type="button" disabled={busy} onClick={() => openDraft(draft.id)}>重新加载草稿</button>}</p>}
     {notice && <p className="agent-notice" role="status">{notice}</p>}
-    <div className="agent-actions">
-      <label>草稿 <select value={draft?.id ?? ''} onChange={event => openDraft(event.target.value || undefined)} disabled={busy}>
-        <option value="">新建草稿</option>
-        {drafts.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-      </select></label>
+    {options && !options.draftStorageConfigured && <p className="agent-note" role="status">草稿 OSS 尚未配置，复制和文件保存暂不可用。</p>}
+    {agent ? <AgentDetails key={agent.id} agent={agent} projects={projects}
+      canCopy={canSave} onCopy={() => importProfile(agent.id)}
+      onSaved={updated => { onSaved(updated); setNotice('默认模型已保存'); }} /> :
+    selected !== null ? <p className="agent-note">请选择 Agent 或新建草稿。</p> : <>
+    <div className="agent-section-heading">
+      <h1>{draft?.name ?? '新建草稿'}</h1>
       {!draft && !dirty && <button className="secondary-button" disabled={!canSave} onClick={() => void run(() => saveFiles(files))}>保存草稿</button>}
-      {legacyProfiles.length > 0 && <details className="agent-import"><summary>从旧 Agent 复制</summary>
-        <p className="agent-note">复制规则、文档和 Skill，沿用原模型通道。旧项目继续使用已绑定的 Agent。</p>
-        <div className="agent-actions">{legacyProfiles.map(profile => <button type="button" key={profile.id}
-          className="secondary-button" disabled={!canSave} onClick={() => importProfile(profile.id)}>{profile.name}</button>)}</div>
-      </details>}
     </div>
-    {options && !options.draftStorageConfigured && <p className="agent-note" role="status">草稿 OSS 尚未配置，文件保存暂不可用。</p>}
+    <p className="agent-note">通过 agent.yaml 为每个引擎固定一个模型。构建发布后，项目需要手动选择新版本。</p>
     <div className="agent-files-layout">
       <aside className="agent-panel agent-file-trees">
         <section className="agent-tree" aria-label="CoCell 内置">
@@ -326,5 +352,7 @@ export default function AgentBuilder({ onDirtyChange, onReleased, legacyProfiles
         {item.release && <a href={`/api/agents/${item.release.id}/release`} target="_blank" rel="noreferrer">Release {item.release.digest}</a>}
       </article>)}
     </section>
+    </>}
+    </div>
   </div>;
 }

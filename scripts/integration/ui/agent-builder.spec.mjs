@@ -34,6 +34,7 @@ test('a dual-engine file draft can be saved offline and built with retry-safe su
     return route.fulfill({ status: 404 });
   });
   await page.goto('/#files');
+  await page.getByRole('button', { name: '新建草稿', exact: true }).click();
   const config = 'name: Build agent\nmodels:\n  codex: test-model\n  claude-code: test-claude\nmultiAgent: false\n';
   await page.getByRole('button', { name: 'agent.yaml', exact: true }).click();
   await page.getByLabel('文件内容').fill(config);
@@ -65,6 +66,6 @@ test('published releases remain available to projects without file mutation acti
   await page.goto('/#files');
   const list = page.getByRole('region', { name: '项目可用 Agent' });
   await expect(list.getByText('Published')).toBeVisible();
-  await expect(list.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${draftId}/release`);
-  await expect(list.getByRole('button')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${draftId}/release`);
+  await expect(page.getByRole('button', { name: /更改.*默认模型|复制到草稿|保存文件/ })).toHaveCount(0);
 });

@@ -13,7 +13,7 @@ import { remoteTarget, type RemoteBoxes } from './connector-remote.ts';
 type Workspace = z.infer<typeof executionWorkspace> & { remoteBox?: RemoteBoxes['projects'][string] };
 // In-process only, never accepted over the Host Connector wire.
 type ManagedExecution = { codexTransport?: string; box: RemoteBoxes['projects'][string]; nativeId?: string | null; provider?: CodexProvider;
-  instructions?: string; profileInstructions?: string; workspaceContext?: string; claudeEffort?: string };
+  questionReply?: () => Promise<string>; instructions?: string; profileInstructions?: string; workspaceContext?: string; claudeEffort?: string };
 type Kind = HostExecutionOperation['agentKind'];
 type LocalClaude = Awaited<ReturnType<typeof startClaudeAcpHost>> & { token: string };
 type ErrorData = { status: number; code: string; message: string };
@@ -39,6 +39,10 @@ export function visibleHostError(error: unknown): ErrorData {
     case 'ENGINE_UNAVAILABLE': return { status: 503, code: details.code, message: '远端执行环境暂不可用' };
     case 'WORKSPACE_DENIED': return { status: 403, code: details.code, message: '原生会话不属于已登记工作目录' };
     case 'SESSION_ACTIVE': return { status: 409, code: details.code, message: '原生会话仍被占用，请结束原 CLI 写入后重试' };
+    case 'QUESTION_STATUS_PENDING': return { status: 409, code: details.code, message: '会话仍在处理上一轮，请稍后再发送回答' };
+    case 'QUESTION_TURN_CHANGED': return { status: 409, code: details.code, message: '任务状态已变化，请刷新后再发送回答' };
+    case 'QUESTION_BUSY': return { status: 409, code: details.code, message: '另一轮任务正在执行，请等待结束后再发送回答' };
+    case 'QUESTION_EXPIRED': return { status: 409, code: details.code, message: '实时问题已失效，请刷新会话' };
     case 'ACTIVITY_UNKNOWN': return { status: 409, code: details.code, message: '无法确认原生会话已空闲' };
     case 'NATIVE_NOT_FOUND': return { status: 404, code: details.code, message: '原生会话不存在或无法读取' };
     case 'MODEL_UNAVAILABLE': return { status: 409, code: details.code, message: '当前 Codex 运行时不再提供所选模型，请重新选择' };
@@ -251,7 +255,8 @@ export class ConnectorExecution {
     catch (error) {
       const visible = visibleHostError(error);
       // Keep ambiguous writes reserved, including an unknown nested thread creation.
-      if (!(error instanceof ClaudeWriteRejected) && (dispatched || error instanceof HostOperationError && error.code === 'RESULT_UNKNOWN')) {
+      const rejected = error instanceof ClaudeWriteRejected || visible.code === 'QUESTION_TURN_CHANGED';
+      if (!rejected && (dispatched || error instanceof HostOperationError && error.code === 'RESULT_UNKNOWN')) {
         await publish(file, { digest, error: visible });
       } else {
         await unlink(file);
@@ -391,6 +396,13 @@ export class ConnectorExecution {
             });
             signal.throwIfAborted();
             return { nativeId, turnId: await codex.submit(workspace.path, nativeId, operation.prompt, managed?.provider ? undefined : operation.codexModel, beforeDispatch, !binding?.requestId, managed?.provider) };
+          }
+          if (operation.action === 'answer' && managed?.questionReply) {
+            if (!binding || !managed.provider || managed.nativeId !== binding.nativeId) throw conflict();
+            const prompt = await managed.questionReply();
+            signal.throwIfAborted();
+            await codex.submit(workspace.path, binding.nativeId, prompt, undefined, beforeDispatch, false, managed.provider, operation.turnId);
+            return {};
           }
           if (!binding) return {};
           if (operation.action === 'stop') await codex.stop(workspace.path, binding.nativeId, beforeDispatch);

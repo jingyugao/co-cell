@@ -1,5 +1,12 @@
 import type { Turn } from '../protocol/types.js';
 
+/** Keep asynchronous replies identical across native and connector transports. */
+export function nativeQuestionReply(request: { id: string; questions: { title: string }[] }, values: string[]): string {
+  return '<send_user_message_question_reply>\n' + JSON.stringify(request.questions.map((question, index) => ({
+    answer: values[index], question: question.title, questionItemId: JSON.stringify(['request_user_input_async', request.id, index]),
+  }))) + '\n</send_user_message_question_reply>';
+}
+
 type QuestionReply = { questionItemId: string; question: string; answer: string };
 type NativeAnswer = QuestionReply & { answeredAt: string; answerTurnId: string };
 export type NativeUserInputAnswers = Map<string, NativeAnswer>;

@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { managedCodexPermissions } from '../../packages/agentcore/src/index.mjs';
 import { executionOperation, executionWorkspace, type HostExecutionOperation } from '../../protocol/runtime-connector.js';
 import type { Session } from '../../protocol/types.js';
-import { ConnectorExecution, visibleHostError } from '../../scripts/connector-execution.js';
+import { ConnectorExecution, HostOperationError, visibleHostError } from '../../scripts/connector-execution.js';
+import { collectNativeUserInputAnswers, nativeQuestionReply, withNativeUserInput, type NativeUserInputAnswers } from '../../util/user-input.js';
 import { HttpError } from '../../util/errors.js';
 import { ConnectorSessions } from '../host-runtimes/execution.js';
 import type { SharedCoordinator, SharedLease } from '../infra/storage/coordination.js';
@@ -78,6 +79,35 @@ export class CentralRuntime extends ConnectorSessions {
     await this.state.saveSession({ ...session, threadId: nativeId }, session, true);
   }
 
+  // Async cards are durable agent messages, unlike socket-bound requestUserInput callbacks.
+  // Only explicit answers walk backwards, collecting accepted replies before looking up the source.
+  private async questionReply(session: Session, op: Extract<HostExecutionOperation, { action: 'answer' }>, signal: AbortSignal) {
+    const answers: NativeUserInputAnswers = new Map();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    while (session.threadId) {
+      signal.throwIfAborted();
+      const page = await this.history(session, cursor, 20, signal);
+      collectNativeUserInputAnswers(page.turns, answers);
+      const source = page.turns.find(turn => turn.id === op.turnId);
+      if (source) {
+        const item = source.items.find(item => item.id === op.inputId);
+        if (item?.type !== 'agent_message' || item.delivery !== 'async' || !item.questions?.length) break;
+        const request = withNativeUserInput(source, answers).userInputRequests?.find(value => value.id === op.inputId);
+        if (!request) break;
+        if (request.status !== 'pending') throw new HostOperationError(409, 'QUESTION_ANSWERED', '问题已经回答，请刷新会话');
+        if (op.answers.length !== item.questions.length || op.answers.some(answer => !answer.trim()))
+          throw new HostOperationError(400, 'INVALID_ANSWER', '请回答所有问题');
+        return nativeQuestionReply({ id: item.id, questions: item.questions }, op.answers);
+      }
+      if (!page.nextCursor) break;
+      if (seen.has(page.nextCursor)) throw new HostOperationError(502, 'INVALID_HISTORY', 'Codex 返回重复的历史游标');
+      seen.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+    throw new HostOperationError(409, 'QUESTION_EXPIRED', '问题已失效或不属于此任务，请刷新会话');
+  }
+
   protected async request(session: Session, operation: HostExecutionOperation, signal?: AbortSignal) {
     this.lease.assertHeld();
     const id = session.projectId;
@@ -98,10 +128,14 @@ export class CentralRuntime extends ConnectorSessions {
     const workspace = executionWorkspace.parse({ projectId: id, workspaceId, path: cwd });
     const op = executionOperation.parse(operation);
     const deadline = AbortSignal.any([this.lease.signal, AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]);
-    const profile = op.action === 'submit' || op.action === 'answer' && op.agentKind === 'claude-code'
+    // Validate inside the existing answer receipt so an accepted retry never starts a second turn.
+    const questionReply = op.action === 'answer' && op.agentKind === 'codex' && !op.inputId.startsWith('request_user_input:')
+      ? () => this.questionReply(session, op, deadline) : undefined;
+    const submitsInput = op.action === 'submit' || Boolean(questionReply);
+    const profile = submitsInput || op.action === 'answer' && op.agentKind === 'claude-code'
       ? await this.instructions(project.agentProfileId ?? 'default') : undefined;
     const instructions = profile && profile + '\n\n' + environmentInstructions(cwd);
-    const context = op.action === 'submit'
+    const context = submitsInput
       ? await workspaceContext(this.files, boxId, cwd, owner => validOwner(project.id, owner), deadline)
         .catch(error => {
           deadline.throwIfAborted();
@@ -109,7 +143,7 @@ export class CentralRuntime extends ConnectorSessions {
           throw new HttpError(503, '远程项目规则读取失败，请检查 Sandbox 状态');
         }) : undefined;
     let provider;
-    if (op.action === 'submit' && op.agentKind === 'codex') {
+    if (submitsInput && op.agentKind === 'codex') {
       provider = await this.provider.channelOptions(session, boxId, async (name, value) => {
         const path = join(this.credentials, name);
         await writeFile(path, value, { mode: 0o600, flag: 'wx' }).catch(error => {
@@ -122,11 +156,11 @@ export class CentralRuntime extends ConnectorSessions {
       const { permissionMode, modelReasoningEffort, collaborationMode, fastMode } = session.settings;
       provider = { ...provider, developerInstructions: instructions, workspaceContext: context, ...managedCodexPermissions(permissionMode), modelReasoningEffort, collaborationMode, fastMode };
     }
-    const transport = op.action === 'submit' && op.agentKind === 'codex' ? this.tunnels.enter(project.id, boxId) : undefined;
+    const transport = submitsInput && op.agentKind === 'codex' ? this.tunnels.enter(project.id, boxId) : undefined;
     try {
       return await this.executor.execute(workspace, op, deadline, {
         codexTransport: transport?.url, box: { boxId, cwd, execServerPort: EXEC_SERVER_PORT }, nativeId: session.threadId,
-        instructions, profileInstructions: profile, workspaceContext: context, provider, claudeEffort: session.settings.claudeEffort,
+        questionReply, instructions, profileInstructions: profile, workspaceContext: context, provider, claudeEffort: session.settings.claudeEffort,
       });
     } catch (error) {
       deadline.throwIfAborted();

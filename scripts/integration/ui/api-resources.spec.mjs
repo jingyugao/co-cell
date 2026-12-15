@@ -111,4 +111,12 @@ test('changing a shared CLI to HTTP requires confirmation and preserves native s
   const trial = page.getByRole('dialog', { name: '添加工具' });
   await trial.getByLabel('工具名').fill('glab-http');
   await expect(trial.getByLabel('凭据模式')).toHaveValue('http');
+  await expect(trial).toContainText('/api/v4');
+  await trial.getByLabel('工具名').fill('lark-cli-http');
+  await expect(trial).toContainText('不含 /open-apis');
+  await expect(trial).toContainText('co-cell help lark-cli-http');
+  await trial.getByLabel('工具名').fill('meegle-http');
+  await expect(trial).toContainText('不含 /open_api');
+  await expect(trial).toContainText('workitem meta-create-fields');
+  await expect(trial.getByLabel('主凭据文件路径')).toHaveCount(0);
 });

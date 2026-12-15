@@ -64,15 +64,15 @@ export function createResourceProxy(store: Pick<ApiResourceStore, 'projectForBox
       const box = await boxForPeer(request.socket.remoteAddress ?? '');
       const projectId = await store.projectForBox(box);
       const target = request.url ?? '';
-      const oauth = /^\/proxy\/_cocell\/tools\/(lark-cli|meegle)(\/lease)?$/.exec(target);
+      const oauth = /^\/proxy\/_cocell\/tools\/(lark-cli|meegle)(?:\/(lease|run))?$/.exec(target);
       if (oauth && secrets?.tools.oauth) {
-        const native = !!oauth[2];
-        if (native && (request.method !== 'POST' || request.headers.origin ||
+        const action = oauth[2] === 'lease' || oauth[2] === 'run' ? oauth[2] : 'legacy';
+        if (action === 'lease' && (request.method !== 'POST' || request.headers.origin ||
             request.headers['content-type'] !== 'application/octet-stream' || request.headers['content-length'] !== '1'))
           throw new HttpError(400, '无效的原生协调请求');
-        const { args, originHost } = native ? { args: [], originHost: undefined } : await readCommand(request);
+        const { args, originHost } = action === 'lease' ? { args: [], originHost: undefined } : await readCommand(request);
         if (originHost !== undefined) throw new HttpError(400, '不支持此参数');
-        await secrets.tools.oauth.handle(secrets, box, projectId, oauth[1], args, native, response, controller.signal);
+        await secrets.tools.oauth.handle(secrets, box, projectId, oauth[1], args, action, response, controller.signal);
         return;
       }
       const command = /^\/proxy\/_cocell\/tools\/(glab|hindsight)$/.exec(target);

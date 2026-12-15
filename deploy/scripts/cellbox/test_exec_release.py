@@ -41,7 +41,7 @@ exec /release/bin/node /fixture.mjs
                 self.assertFalse(any(name.startswith(('codex/', 'claude/', 'assets/draft/')) for name in names))
                 required = {'bin/co-cell', 'commands/co-cell', 'protected/cocell-proxy',
                             'product/cocell/api-resource-client.mjs', 'product/cocell/glab-http.mjs',
-                            'product/cocell/lark-http.mjs', 'product/cocell/hindsight-http.mjs', 'product/cocell/oauth-http.mjs',
+                            'product/cocell/lark-http.mjs', 'product/cocell/hindsight-http.mjs', 'product/cocell/cli-gateway.mjs',
                             'product/cocell/protected-tool.mjs', 'product/cocell/tool-client.mjs'}
                 self.assertFalse(required - names, required - names)
                 archive.extractall(release, filter='data')
@@ -109,9 +109,10 @@ const server = createServer(async (request, response) => {
     if (args[1] === 'user') return response.end('{"id":42}');
     return response.writeHead(403).end();
   }
-  if (request.url === '/proxy/_cocell/tools/meegle') {
+  if (request.url === '/proxy/_cocell/tools/meegle/run') {
     const {args} = JSON.parse(data);
-    if (args.at(-1) === '12') return response.end('{"id":12}');
+    if (args.at(-1) === '12') return response.writeHead(200, { 'content-type': 'application/json' })
+      .end(JSON.stringify({ stdout: Buffer.from('native output').toString('base64'), stderr: '', exitCode: 23 }));
     if (args.at(-1) === '13') return response.writeHead(204, { 'X-CoCell-Tool': 'native' }).end();
     return response.writeHead(403).end();
   }
@@ -156,8 +157,8 @@ try {
   assert.notEqual(rejected.code, 0);
   assert.match(rejected.output, /HTTP 403/);
   assert.deepEqual(await run('-c', 'glab', 'mr', 'list'), { code: 0, output: 'mrlist' });
-  const query = ['meegle', 'workitem', 'get', '--project-key', 'demo', '--work-item-id'];
-  assert.deepEqual(await run('-lc', ...query, '12'), { code: 0, output: '{"id":12}' });
+  const query = ['meegle', 'arbitrary', 'argv with spaces', '--value'];
+  assert.deepEqual(await run('-lc', ...query, '12'), { code: 23, output: 'native output' });
   assert.equal((await run('-c', ...query, '13')).code, 0);
   assert.match((await run('-c', ...query, '14')).output, /HTTP 403/);
   writeFileSync('/home/agent/result', calls.join(','));

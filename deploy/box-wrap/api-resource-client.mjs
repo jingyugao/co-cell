@@ -4,7 +4,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { parseArgs } from 'node:util';
 import { pipeline } from 'node:stream/promises';
-import { managedOAuthArgs } from './oauth-http.mjs';
+import { runCliGateway } from './cli-gateway.mjs';
 import { formatHindsight, hindsightManagedArgs } from './hindsight-http.mjs';
 import { glabReadPath, glabReadUsage, glabOriginHost, managedGlabPath } from './glab-http.mjs';
 import { larkReadPath, larkReadUsage, meegleReadPath, meegleReadUsage } from './lark-http.mjs';
@@ -124,14 +124,14 @@ async function request(name, method, path, { input, data } = {}) {
 // Return false only before claiming a command. Authorization, transport and
 // formatting failures must never retry through the protected native command.
 export async function runManagedTool(name, args, git) {
+  if (name === 'lark-cli' || name === 'meegle') return runCliGateway(await readProxyOrigin(), name, args);
   const glab = name === 'glab' && managedGlabPath(args);
-  const oauth = managedOAuthArgs(name, args);
-  if (!oauth && !glab && !(name === 'hindsight' && hindsightManagedArgs(args))) return false;
+  if (!glab && !(name === 'hindsight' && hindsightManagedArgs(args))) return false;
   const body = Buffer.from(JSON.stringify({ args, originHost: glab ? glabOriginHost(git) : undefined }));
-  return send('POST', '/proxy/_cocell/tools/' + name, body, name === 'hindsight' ? formatHindsight : undefined, !!oauth);
+  return send('POST', '/proxy/_cocell/tools/' + name, body, name === 'hindsight' ? formatHindsight : undefined);
 }
 
-async function send(method, path, body, format, oauth = false) {
+async function send(method, path, body, format) {
   const origin = await readProxyOrigin();
   const dispatch = origin.protocol === 'https:' ? httpsRequest : httpRequest;
   const signal = AbortSignal.timeout(65_000);
@@ -140,25 +140,18 @@ async function send(method, path, body, format, oauth = false) {
     dispatch(origin, { method, path, agent: false, signal, headers }, resolve).once('error', reject).end(body);
   });
   const status = response.statusCode ?? 0;
-  // The broker may decline a rollout before execution. No error permits fallback.
-  if (oauth && status === 204 && response.headers['x-cocell-tool'] === 'native') {
-    response.resume();
-    return false;
-  }
-  if (status < 200 || status >= 300 || (oauth && status !== 200)) {
+  if (status < 200 || status >= 300) {
     response.destroy();
     throw new Error(`CoCell API resource request failed (HTTP ${status})`);
   }
-  if (format || oauth) {
+  if (format) {
     const chunks = [];
     let size = 0;
     for await (const chunk of response) {
       if ((size += chunk.length) > 4 * 1024 * 1024) throw new Error('CoCell tool response exceeds 4 MiB');
       chunks.push(chunk);
     }
-    const bytes = Buffer.concat(chunks);
-    const data = json(bytes.toString('utf8'));
-    process.stdout.write(oauth ? bytes : format(data));
+    process.stdout.write(format(json(Buffer.concat(chunks).toString('utf8'))));
   } else await pipeline(response, process.stdout, { end: false, signal });
   return true;
 }

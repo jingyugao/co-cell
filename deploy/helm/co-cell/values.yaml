@@ -70,8 +70,13 @@ oauthRelay:
   # Pin the reviewed native package versions before enabling the relay.
   larkPackageVersion: ""
   meeglePackageVersion: ""
-  # Meegle binds the login to USER and the original OS hostname. This sets the
-  # whole API Pod's hostname. Avoid names used for service discovery.
+  # Pre-create lark-cli/ and meegle/ (UID 1000, mode 0700) under a private
+  # node directory outside all Box mounts. Never expose sockets to Boxes.
+  socketHostPath: ""
+  # Optionally pin the CLI Gateway independently in the same repository.
+  gatewayImageDigest: ""
+  # Meegle binds the login to USER and the original OS hostname. This sets
+  # only the Gateway Pod's hostname. Avoid names used for service discovery.
   meegleAuthHostname: ""
 
 # Opt in for newly staged Boxes using a Connector-capable Harness.

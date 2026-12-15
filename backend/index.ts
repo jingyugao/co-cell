@@ -205,7 +205,7 @@ async function createCellbox() {
     }
   });
   const taskCoordinator = coordinator ?? new MySqlCoordinator(mysqlUrl);
-  const oauth = process.env.COCELL_OAUTH_SOCKET ? new OAuthRelay(taskCoordinator, process.env.COCELL_OAUTH_SOCKET,
+  const oauth = process.env.COCELL_CLI_GATEWAY_DIR ? new OAuthRelay(taskCoordinator, process.env.COCELL_CLI_GATEWAY_DIR,
     new Set(process.env.COCELL_OAUTH_ALL_PROJECTS === '1' ? ['*'] :
       process.env.COCELL_OAUTH_PROJECT_IDS?.split(',').map(id => id.trim()).filter(id => id && id !== '*')),
     { 'lark-cli': process.env.COCELL_OAUTH_LARK_PACKAGE ?? '', meegle: process.env.COCELL_OAUTH_MEEGLE_PACKAGE ?? '' }) : undefined;

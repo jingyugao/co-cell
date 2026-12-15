@@ -162,7 +162,7 @@ export class SecretService {
     if (!definition.credentialPath && Object.values(execution.env).some(value => value.includes('${CREDENTIAL}')))
       throw new HttpError(409, '请先配置认证文件路径');
     return { tool, args: checked, home: '/home/debug',
-      execution: managedProjectId === undefined ? this.tools.native(definition, execution) : execution,
+      execution: managedProjectId === undefined ? this.tools.native(definition, execution, identity.projectId) : execution,
       ...(definition.credentialPath ? { path: definition.credentialPath } : {}),
       credentialPaths: definition.credentialPaths?.length ? definition.credentialPaths : definition.credentialPath ? [definition.credentialPath] : [] };
   }

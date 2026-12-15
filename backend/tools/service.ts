@@ -22,11 +22,11 @@ export class DynamicTools {
     this.root = join(sharedRoot, 'tools');
   }
   managed(tool: DynamicToolInput) { return managedTool(tool) || !!this.oauth?.forwarding && this.oauth.matches(tool); }
-  native(tool: DynamicToolInput, execution: DynamicToolExecution) {
+  native(tool: DynamicToolInput, execution: DynamicToolExecution, project: string) {
     if (!this.oauth?.matches(tool)) return execution;
     if (!this.launcher) throw new HttpError(503, '原生认证服务尚未初始化');
-    return validateDynamicToolExecution({ ...execution, executable: 'node',
-      args: [this.launcher, tool.name, String(tool.timeoutMs), execution.executable] });
+    const args = this.oauth.forwards(project) ? ['gateway'] : [String(tool.timeoutMs), execution.executable];
+    return validateDynamicToolExecution({ ...execution, executable: 'node', args: [this.launcher, tool.name, ...args] });
   }
   private serial<T>(action: () => Promise<T>): Promise<T> {
     const run = () => this.coordinator ? this.coordinator.run('cocell-tool-definitions', action) : action();
@@ -136,8 +136,8 @@ export class DynamicTools {
       path: `bin/${tool.name}`, mode: 0o755,
       content: `#!/bin/sh\nexec "${"$"}{COCELL_HARNESS_BIN:?CoCell Harness is unavailable}/co-cell" '${tool.name}' "$@"\n`,
     }))];
-    if (this.oauth) files.push({ path: 'oauth-native.mjs', mode: 0o644,
-      content: await readFile(new URL('../../deploy/box-wrap/oauth-native.mjs', import.meta.url), 'utf8') });
+    if (this.oauth) for (const path of ['oauth-native.mjs', 'cli-gateway.mjs'])
+      files.push({ path, mode: 0o644, content: await readFile(new URL('../../deploy/box-wrap/' + path, import.meta.url), 'utf8') });
     const version = createHash('sha256').update(JSON.stringify(files)).digest('hex');
     const versions = join(this.root, 'versions');
     await toolDirectory(this.root);

@@ -1,0 +1,92 @@
+{{- $oauth := .Values.oauthRelay | default dict -}}
+{{- if $oauth.enabled -}}
+{{- $name := printf "%s-cli-gateway" (include "co-cell.fullname" . | trunc 51 | trimSuffix "-") -}}
+{{- $image := include "co-cell.image" . -}}
+{{- if $oauth.gatewayImageDigest -}}
+{{- $image = printf "%s@%s" .Values.image.repository $oauth.gatewayImageDigest -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- if $oauth.meegleAuthHostname }}
+      {{- if has $oauth.meegleAuthHostname (list "localhost" "kubernetes" (include "co-cell.fullname" .) (include "co-cell.hostGatewayName" .)) }}
+      {{- fail "oauthRelay.meegleAuthHostname conflicts with a local or service name" }}
+      {{- end }}
+      hostname: {{ $oauth.meegleAuthHostname | quote }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        {{- range $tool, $dirs := dict "lark-cli" (list ".lark-cli" ".local/share/lark-cli") "meegle" (list ".meegle") }}
+        - name: {{ $tool }}
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          workingDir: /app
+          command: [/usr/bin/env, "-i", HOME=/home/debug, /usr/local/bin/node, deploy/box-wrap/oauth-relay.mjs, {{ $tool }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: [/usr/bin/test, "-S", /run/cocell-oauth/relay.sock]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - name: {{ $tool }}-socket
+              mountPath: /run/cocell-oauth
+            - name: {{ $tool }}-tmp
+              mountPath: /tmp
+            {{- range $dir := $dirs }}
+            - name: shared
+              subPath: runtime/debug-homes/{{ $dir }}
+              mountPath: /home/debug/{{ $dir }}
+            {{- end }}
+        {{- end }}
+      volumes:
+        {{- include "co-cell.cliSockets" . | nindent 8 }}
+        {{- range $tool := list "lark-cli" "meegle" }}
+        - name: {{ $tool }}-tmp
+          emptyDir: {sizeLimit: 128Mi}
+        {{- end }}
+        - name: shared
+          hostPath:
+            path: {{ .Values.sharedDirectory.hostPath | quote }}
+            type: Directory
+      nodeSelector:
+        {{- toYaml (set (deepCopy .Values.nodeSelector) "kubernetes.io/hostname" .Values.sharedDirectory.nodeName) | nindent 8 }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

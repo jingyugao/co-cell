@@ -1,133 +1,128 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { buffer } from 'node:stream/consumers';
 import test from 'node:test';
-import { checkProfile, createRelay } from './oauth-relay.mjs';
+import { decodeCliResult, runCliGateway } from './cli-gateway.mjs';
+import { createRelay } from './oauth-relay.mjs';
 
-const read = { tool: 'lark-cli', args: ['docs', '+fetch', '--doc', 'Demo123', '--as', 'user'], timeoutMs: 2000 };
-const get = { tool: 'meegle', args: ['workitem', 'get', '--project-key', 'demo', '--work-item-id', '23'],
-  user: 'fixture', timeoutMs: 2000 };
-const output = Buffer.from('{"ok": true, "identity":"user", "data":{"revision_id":9007199254740993,"text":"测试"}}\n');
+const input = { tool: 'lark-cli', args: ['--help'], timeoutMs: 3000 };
 
-async function temporary(t) {
-  const dir = await mkdtemp('/tmp/oauth-test-');
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
+async function relay(t, tool, launch) {
+  const dir = await mkdtemp('/tmp/cocell-runner-test-');
+  const socketPath = dir + '/relay.sock';
+  const server = createRelay(tool, launch).listen(socketPath);
+  await once(server, 'listening');
+  t.after(async () => { server.close(); await rm(dir, { recursive: true, force: true }); });
+  return (body, signal) => new Promise((resolve, reject) => {
+    const bytes = Buffer.from(JSON.stringify(body));
+    request({ socketPath, method: 'POST', path: '/run', agent: false, signal,
+      headers: { 'content-type': 'application/json', 'content-length': bytes.length } }, async response => {
+      resolve({ status: response.statusCode, bytes: await buffer(response) });
+    }).on('error', reject).end(bytes);
+  });
 }
 
-async function relay(t, run) {
-  const socketPath = (await temporary(t)) + '/relay.sock';
-  const server = createRelay(run).listen(socketPath);
+async function listen(t, handler) {
+  const server = createServer(handler).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
-  return (input, signal) => new Promise((resolve, reject) => {
-    const body = Buffer.from(JSON.stringify(input));
-    request({ socketPath, method: 'POST', path: '/read', agent: false, signal,
-      headers: { 'content-type': 'application/json', 'content-length': body.length } }, async response => {
-      const chunks = [];
-      for await (const chunk of response) chunks.push(chunk);
-      resolve({ status: response.statusCode, body: Buffer.concat(chunks) });
-    }).on('error', reject).end(body);
-  });
+  return new URL('http://127.0.0.1:' + server.address().port);
 }
 
-test('relay validates the protocol again before dispatch and passes through exact native JSON', async t => {
-  const calls = [];
-  const send = await relay(t, async input => { calls.push(input); return output; });
-  for (const input of [
-    { ...read, cwd: '/tmp' }, { ...read, user: 'privileged' }, { ...get, user: 'a/b' }, { ...read, timeoutMs: 30001 },
-    { ...read, args: [...read.args, '--as', 'bot'] }, { ...get, args: ['auth', 'status'] },
-  ]) assert.equal((await send(input)).status, 400);
-  assert.deepEqual(await send(read), { status: 200, body: output });
-  assert.deepEqual(calls, [read]);
-});
+async function capture(child) {
+  const [stdout, stderr, [exitCode]] = await Promise.all([buffer(child.stdout), buffer(child.stderr), once(child, 'close')]);
+  return { stdout, stderr, exitCode };
+}
 
-test('failed, truncated or wrong-identity results never expose stdout or diagnostics', async t => {
-  const outputs = ['{"identity":"bot","ok":true,"data":{"private":1}}', '{"private":', '{"ok":false,"error":"private"}',
-    '{"ok":true,"identity":"user","data":{"access_token":"private"}}',
-    '{"ok":true,"identity":"user","data":{"private":"' + 'x'.repeat(4 * 1024 * 1024) + '"}}'];
-  const send = await relay(t, async () => {
-    if (!outputs.length) throw new Error('private');
-    return Buffer.from(outputs.shift());
-  });
-  for (let i = outputs.length; i >= 0; i--) {
-    const { status, body } = await send(read);
-    assert.equal(status, 502);
-    assert.doesNotMatch(body.toString(), /private/);
+test('CLI round trip matches direct execution for opaque argv, both binary streams and a nonzero exit', async t => {
+  const args = ['future-command', '', '汉字 and spaces', '"quotes"', "'quoted'", '$USER', ';', '--', '--unknown', 'a\nb'];
+  const fixture = [
+    "process.stdout.write(Buffer.from([0xff, 0, 0xfe]));",
+    "process.stdout.write(process.argv.slice(1).join('\\0'));",
+    "process.stderr.write(Buffer.from([0, 13, 10, 0xff])); process.exitCode = 19;",
+  ].join('\n');
+  const direct = await capture(spawn(process.execPath, ['-e', fixture, '--', ...args], { env: {} }));
+  for (const tool of ['lark-cli', 'meegle']) {
+    let options, executable;
+    const send = await relay(t, tool, (file, argv, settings) => {
+      options = settings; executable = file;
+      return spawn(process.execPath, ['-e', fixture, '--', ...argv], settings);
+    });
+    const origin = await listen(t, async (req, res) => {
+      assert.equal(req.url, '/proxy/_cocell/tools/' + tool + '/run');
+      const body = JSON.parse(await buffer(req));
+      assert.deepEqual(body, { args });
+      const result = await send({ ...body, tool, timeoutMs: 3000, ...(tool === 'meegle' && { user: 'fixture' }) });
+      res.writeHead(result.status, { 'content-type': 'application/json' }).end(result.bytes);
+    });
+    const script = 'import {runCliGateway} from ' + JSON.stringify(new URL('./cli-gateway.mjs', import.meta.url).href) +
+      '; await runCliGateway(new URL(process.argv[1]), process.argv[2], process.argv.slice(3));';
+    assert.deepEqual(await capture(spawn(process.execPath, ['--input-type=module', '-e', script, '--', origin.href, tool, ...args], { env: {} })), direct);
+    assert.equal(executable, tool === 'lark-cli' ? '/usr/local/lib/node_modules/@larksuite/cli/bin/lark-cli'
+      : '/usr/local/lib/node_modules/@lark-project/meegle/bin/meegle-linux-' + process.arch);
+    assert.equal(options.env.USER, tool === 'meegle' ? 'fixture' : undefined);
+    assert.equal(options.env.HOME, '/home/debug');
+    assert.equal(options.env.PATH, undefined);
+    assert.equal(options.env.TMPDIR, options.cwd);
+    assert.equal(options.stdio[0], 'ignore');
+    await assert.rejects(stat(options.cwd), { code: 'ENOENT' });
   }
 });
 
-test('disconnection and timeout cancel reads, blocking overlapping use of the same identity only', async t => {
-  const started = Promise.withResolvers();
-  const stopped = Promise.withResolvers();
-  const send = await relay(t, async ({ tool }, signal) => {
-    if (tool === 'meegle') return Buffer.from('{"work_item_attribute":{"work_item_id":"23"}}');
-    started.resolve();
-    await once(signal, 'abort');
-    stopped.resolve();
-    throw new Error();
+test('runner rejects wrong tool, caller environment, paths, invalid limits and oversize output', async t => {
+  let calls = 0;
+  const send = await relay(t, input.tool, (_file, _args, options) => {
+    calls++;
+    return spawn(process.execPath, ['-e', "process.stdout.write(Buffer.alloc(1024*1024)); process.stderr.write('private');"], options);
   });
+  for (const override of [
+    { tool: 'meegle', user: 'fixture' }, { tool: 'glab' }, { user: 'other' }, { env: {} }, { cwd: '/tmp' },
+    { executable: '/bin/sh' }, { timeoutMs: 30001 }, { args: [null] }, { args: ['bad\0arg'] },
+    { args: Array(33).fill('') }, { args: ['汉'.repeat(3000)] },
+  ]) assert.equal((await send({ ...input, ...override })).status, 400);
+  assert.equal(calls, 0);
+  const result = await send(input);
+  assert.equal(result.status, 502);
+  assert.doesNotMatch(result.bytes.toString(), /private/);
+  assert.equal(calls, 1);
+});
+
+test('timeout and client disconnect kill the running process without re-execution', { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers();
+  const children = [];
+  const send = await relay(t, input.tool, (_file, _args, options) => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], options);
+    children.push(once(child, 'close'));
+    if (children.length === 2) started.resolve();
+    return child;
+  });
+  assert.equal((await send({ ...input, timeoutMs: 150 })).status, 504);
+  assert.deepEqual(await children[0], [null, 'SIGKILL']);
   const abort = new AbortController();
-  const first = send(read, abort.signal);
+  const second = send(input, abort.signal);
   await started.promise;
-  assert.equal((await send(read)).status, 409);
-  assert.equal((await send(get)).status, 200);
+  assert.equal((await send(input)).status, 409);
   abort.abort();
-  await assert.rejects(first, { name: 'AbortError' });
-  await stopped.promise;
-  assert.equal((await send({ ...read, timeoutMs: 20 })).status, 504);
+  await assert.rejects(second, { name: 'AbortError' });
+  assert.deepEqual(await children[1], [null, 'SIGKILL']);
+  assert.equal(children.length, 2);
 });
 
-test('profile checks reject file-based secrets, multiple profiles, proxy overrides and symlinks', async t => {
-  const root = await temporary(t);
-  await mkdir(root + '/.lark-cli');
-  await mkdir(root + '/.meegle');
-  const setLark = appSecret => writeFile(root + '/.lark-cli/config.json',
-    JSON.stringify({ apps: [{ appId: 'demo', appSecret, brand: 'feishu', users: [{}] }] }));
-  await setLark({ source: 'file', id: 'fixture' });
-  await assert.rejects(checkProfile('lark-cli', root));
-  await setLark({ source: 'keychain', id: 'appsecret:demo' });
-  await checkProfile('lark-cli', root);
-  await writeFile(root + '/.lark-cli/proxy_config.json', '{}');
-  await assert.rejects(checkProfile('lark-cli', root));
-  const path = root + '/.meegle/config.json';
-  const setMeegle = profiles => writeFile(path, JSON.stringify({ current: 'default', profiles }));
-  const profile = { host: 'project.feishu.cn' };
-  await setMeegle({ default: profile });
-  await checkProfile('meegle', root);
-  await setMeegle({ default: profile, another: profile });
-  await assert.rejects(checkProfile('meegle', root));
-  await setMeegle({ default: { host: 'example.org' } });
-  await assert.rejects(checkProfile('meegle', root));
-  await rm(path);
-  await symlink(root + '/.lark-cli/config.json', path);
-  await assert.rejects(checkProfile('meegle', root));
-});
-
-test('client preserves complete bytes and only returns to native on an explicit rollout skip', async t => {
-  const routes = [[200, {}, output], [204, { 'X-CoCell-Tool': 'native' }], [204], [302, { location: '/' }],
-    [502, {}, 'private'], [200, {}, '{"private":']];
-  const server = createServer((req, res) => {
-    assert.equal(req.url, '/proxy/_cocell/tools/lark-cli');
+test('only an explicit rollout skip returns to native execution, malformed or failed responses never retry', async t => {
+  const routes = [[204, { 'X-CoCell-Tool': 'native' }], [204], [302, { location: '/' }], [502, {}, 'private'],
+    [200, {}, '{"private":'], [200, {}, '{"stdout":"cHJpdmF0ZQ==","exitCode":0}']];
+  const origin = await listen(t, (_req, res) => {
     const [status, headers, body] = routes.shift();
-    res.writeHead(status, headers).end(body);
-  }).listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => server.close());
-  const client = new URL('./api-resource-client.mjs', import.meta.url);
-  const script = [
-    "import fs from 'node:fs/promises'; import {syncBuiltinESMExports} from 'node:module';",
-    "fs.readFile = async () => 'http://127.0.0.1:" + server.address().port + "'; syncBuiltinESMExports();",
-    'const {runManagedTool} = await import(' + JSON.stringify(client.href) + ');',
-    'const call = () => runManagedTool("lark-cli",' + JSON.stringify(read.args) + ');',
-    "if (!await call() || await call()) throw Error('unexpected rollout');",
-    "for (let i = 0; i < 4; i++) if (!await call().then(() => false, () => true)) throw Error('unexpected retry');",
-  ].join('\n');
-  const result = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], { timeout: 5000 });
-  assert.equal(result.stderr, '');
-  assert.equal(result.stdout, output.toString());
+    res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(body);
+  });
+  const send = () => runCliGateway(origin, 'lark-cli', input.args);
+  assert.equal(await send(), false);
+  for (let i = 0; i < 5; i++) await assert.rejects(send(), error => !error.message.includes('private'));
   assert.equal(routes.length, 0);
+  for (const override of [{ stdout: '?' }, { stderr: 'AA' }, { exitCode: 256 }, { extra: true },
+    { stdout: Buffer.alloc(1024 * 1024).toString('base64'), stderr: 'AA==' }])
+    assert.throws(() => decodeCliResult({ stdout: '', stderr: '', exitCode: 0, ...override }));
 });

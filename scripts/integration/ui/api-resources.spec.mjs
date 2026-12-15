@@ -63,8 +63,9 @@ test('API management separates configured services, role grants and project acce
   await expect(recall).toContainText('部分只读命令经 HTTP');
   await expect(recall).toContainText('1 个角色已授权');
   const lark = existing.getByRole('listitem').filter({ hasText: 'lark-cli' });
-  await expect(lark).toContainText('集中授权、原生登录');
-  await expect(lark).toContainText('--as user');
+  await expect(lark).toContainText('CLI 网关');
+  await expect(lark).toContainText('沿用已有登录身份');
+  await expect(existing).toContainText('无法读取项目文件、环境变量或交互输入');
   await expect(lark).toContainText('尚未授权');
   await expect(existing.getByRole('listitem').filter({ hasText: 'meegle' })).toContainText('已停用');
   await expect(existing).not.toContainText('glab');

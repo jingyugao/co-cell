@@ -430,7 +430,8 @@ test('CLI gateway routes old and new callers once, preserves argv and exits, and
       ? Promise.resolve('${origin}') : read(path, ...args);
     syncBuiltinESMExports();`;
   const launch = (setup = auth) => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload),
-    ...setup.execution.args.map(arg => arg.replace('/var/lib/cellbox/shared', toolRoot)), ...setup.args], { detached: true, timeout: 7000 });
+    ...setup.execution.args.map(arg => arg.replace('/var/lib/cellbox/shared', toolRoot)), ...setup.args],
+    { detached: true, timeout: 7000, env: { PATH: process.env.PATH } });
   const child = launch();
   const closed = once(child, 'close');
   const [line] = await once(child.stdout, 'data');

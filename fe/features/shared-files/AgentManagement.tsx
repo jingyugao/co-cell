@@ -4,8 +4,9 @@ import type { ProjectSummary } from '../../../protocol/types';
 import { api, errorMessage } from '../../lib/api';
 import AgentBuilder from './AgentBuilder';
 
-export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
+export default function AgentManagement({ onMenu, onDirtyChange, projects, onDefaultsSaved }: {
   onMenu: () => void;
+  onDefaultsSaved?: () => void;
   onDirtyChange: (dirty: boolean) => void;
   projects: ProjectSummary[];
 }) {
@@ -34,20 +35,12 @@ export default function AgentManagement({ onMenu, onDirtyChange, projects }: {
     </header>
     <div className="agent-management-scroll">
       <div className="agent-management">
-        <h1>Agent 管理</h1>
         {error && <p className="agent-error" role="alert">{error}</p>}
-        <AgentBuilder onDirtyChange={onDirtyChange} onReleased={onReleased} legacyProfiles={agents.filter(agent => !agent.release)} />
-        <section className="agent-panel" aria-label="项目可用 Agent">
-          <h2>项目可用 Agent</h2>
-          <ul className="agent-releases">{agents.map(agent => {
-            const usedBy = projects.filter(project => (project.agentProfileId ?? 'default') === agent.id).map(project => project.name);
-            return <li key={agent.id}>
-              <strong>{agent.name}</strong>
-              {agent.release && <a href={`/api/agents/${encodeURIComponent(agent.id)}/release`} target="_blank" rel="noreferrer">查看 Release 清单</a>}
-              {usedBy.length > 0 && <span className="agent-note">使用项目 {usedBy.join('、')}</span>}
-            </li>;
-          })}</ul>
-        </section>
+        <AgentBuilder onDirtyChange={onDirtyChange} onReleased={onReleased} projects={projects} agents={agents}
+          onSaved={updated => {
+            setAgents(current => current.map(agent => agent.id === updated.id ? updated : agent));
+            onDefaultsSaved?.();
+          }} />
       </div>
     </div>
   </main>;

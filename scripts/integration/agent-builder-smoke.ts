@@ -117,6 +117,7 @@ try {
     const { mountAgentManagement } = await import('/fe/features/shared-files/AgentBuilder.test-fixture.tsx');
     mountAgentManagement(document.getElementById('root'));
   });
+  await page.getByRole('button', { name: '新建草稿', exact: true }).click();
   const rules = 'Offline smoke instructions.\n';
   const codexConfig = 'model_reasoning_effort = "high"\n';
   const claudeSettings = '{"permissions":{}}\n';
@@ -201,7 +202,8 @@ try {
   assert.equal(await readFile(join(versionRoot, 'assets/draft/agent.yaml'), 'utf8'), agentYaml('Offline Agent Release'));
   const releaseView = page.getByRole('region', { name: '项目可用 Agent' });
   await expect(releaseView.getByText('Offline Agent Release')).toBeVisible();
-  await expect(releaseView.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${release.id}/release`);
+  await releaseView.getByText('Offline Agent Release').click();
+  await expect(page.getByRole('link', { name: '查看 Release 清单' })).toHaveAttribute('href', `/api/agents/${release.id}/release`);
   await page.goto(`http://127.0.0.1:${address.port}/__agent-builder-smoke`);
   await page.evaluate(async () => {
     const refresh = (await import('/@react-refresh')).default;

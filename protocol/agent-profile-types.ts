@@ -27,8 +27,20 @@ export interface AgentProfile {
   skills: AgentSkill[];
   coCellSkillEnabled: boolean;
   harnesses?: AgentHarnesses<AgentHarnessConfig>;
+  /** Preferences for central sessions only. Build inputs remain in harnesses. */
+  centralModelDefaults?: AgentHarnesses<string>;
+  centralDefaultsEnabled?: boolean;
   /** Built releases are immutable project choices. */
   release?: { digest: string; harnessRevision: string };
+}
+export interface AgentModelDefaults {
+  /** Covers both the Agent assets and the preferences. Independent of the asset revision. */
+  revision: string;
+  engines: AgentHarnesses<{ model: string; originalModel: string; models: string[]; error?: string }>;
+}
+export interface AgentModelDefaultsInput {
+  expectedRevision: string;
+  model: string | null;
 }
 export interface AgentHarnessConfig {
   endpoint: string;

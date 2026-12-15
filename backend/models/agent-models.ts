@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
 import { centralChoice, CentralCodexModels, CodexCatalogError } from './central-codex.js';
 import type { NativeCodexModel } from '../../packages/agentcore/src/index.mjs';
+import type { AgentModelDefaults } from '../../protocol/agent-profile-types.js';
 import type { AgentKind, CodexModelError, Session, Settings } from '../../protocol/types.js';
 import { HttpError } from '../../util/errors.js';
-import { agentCodexProvider, harnessBaseUrl, harnessModels, type AgentHarnessCredentials } from '../shared-files/agent-harnesses.js';
+import { agentCodexProvider, harnessBaseUrl, harnessKinds, harnessModels, type AgentHarnessCredentials } from '../shared-files/agent-harnesses.js';
 import type { AgentRuntime } from '../shared-files/agent-runtime.js';
 import type { ModelSelection } from './service.js';
 import { ModelService } from './service.js';
 
+type Source = Awaited<ReturnType<AgentRuntime['projectRuntime']>>;
+const preference = (source: Source, kind: AgentKind, original: string) =>
+  source.frozen ? original : source.centralModelDefaults?.[kind] ?? original;
 type Target = Pick<Session, 'projectId' | 'sandbox' | 'agentKind'>;
 type ModelSettings = Pick<Settings, 'model' | 'modelEntryId'>;
 const entryId = (kind: AgentKind, model: string, models?: string[]) => kind === 'codex' && models?.length === 1 ? 'agent-codex'
@@ -23,14 +27,36 @@ export class AgentModels {
     if (native) this.catalog = new CentralCodexModels(credentials, native);
   }
 
-  private async codexOptions(source: Awaited<ReturnType<AgentRuntime['projectRuntime']>>) {
+  get centralDefaultsEnabled() { return Boolean(this.central); }
+
+  async centralDefaults(source: Source & { revision: string }, only?: AgentKind): Promise<AgentModelDefaults> {
+    if (!this.central) throw new HttpError(409, '尚未启用集中运行时');
+    if (source.frozen) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
+    const engines: AgentModelDefaults['engines'] = {};
+    for (const kind of harnessKinds) {
+      const entry = source.runtime?.harnesses[kind];
+      if (!entry || only && kind !== only) continue;
+      const current = { model: preference(source, kind, entry.model), originalModel: entry.model };
+      try {
+        const models = kind === 'codex' ? (await this.codexOptions(source)).modelOptions.map(option => option.model) : harnessModels(entry);
+        engines[kind] = { ...current, models };
+      } catch (error) {
+        if (!(error instanceof CodexCatalogError) || only) throw error;
+        engines[kind] = { ...current, models: [], error: error.message };
+      }
+    }
+    return { revision: source.revision, engines };
+  }
+
+  private async codexOptions(source: Source) {
     const entry = source.runtime?.harnesses.codex;
     if (!entry || !source.runtime) throw new CodexCatalogError();
     // Published releases pin the selected model in their frozen runtime. Mutable profiles only set a preference.
     const names = source.frozen ? harnessModels(entry) : await this.catalog?.available(source.runtime);
     if (!names) throw new CodexCatalogError('CODEX_MODELS_UNAVAILABLE');
     const modelOptions = names.map(model => ({ id: entryId('codex', model), model, channelId: 'agent', channelName: '项目 Agent', label: model }));
-    const preferred = modelOptions.find(option => option.model === entry.model);
+    const model = preference(source, 'codex', entry.model);
+    const preferred = modelOptions.find(option => option.model === model);
     return { modelOptions, defaults: preferred ? { model: preferred.model, modelEntryId: preferred.id } : { model: '' } };
   }
 
@@ -44,9 +70,10 @@ export class AgentModels {
       const entry = runtime.harnesses[kind];
       if (!entry) return { choices: [], defaults: undefined };
       const models = harnessModels(entry);
+      const model = central ? preference(source, kind, entry.model) : entry.model;
       return {
         choices: models.map(model => ({ id: entryId(kind, model, models), model, channelId: 'agent', channelName: '项目 Agent', label: model })),
-        defaults: { model: entry.model, modelEntryId: entryId(kind, entry.model, models) },
+        defaults: { model, modelEntryId: entryId(kind, model, models) },
       };
     };
     const claude = options('claude-code');

@@ -3,9 +3,10 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeF
 import { dirname, join, relative } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { MemoryCoordinator, type SharedCoordinator } from '../infra/storage/coordination.js';
-import type { AgentHarnesses, AgentHarnessInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
+import type { AgentHarnesses, AgentHarnessInput, AgentModelDefaultsInput, AgentProfile, AgentSkill } from '../../protocol/agent-profile-types.js';
 import type { AgentKind } from '../../protocol/types.js';
-import { AgentHarnessCredentials, agentModelAsset, publicHarnesses, sameClaudeConnection, type AgentModelDiscoveryInput, type StoredAgentHarnesses } from './agent-harnesses.js';
+import { AgentHarnessCredentials, agentModelAsset, harnessKinds, harnessModels, publicHarnesses, sameClaudeConnection, type AgentModelDiscoveryInput, type StoredAgentHarnesses } from './agent-harnesses.js';
+import type { AgentModels } from '../models/agent-models.js';
 import type { ModelService } from '../models/service.js';
 import { SharedFiles } from './service.js';
 import { maxBytes, maxFiles, skillName, type AssetFile } from './github-skill.js';
@@ -36,10 +37,11 @@ const validId = /^(?:default|[a-f0-9-]{36})$/;
 const disabledSkillMarker = 'cocell-skill-disabled';
 const deploymentManifest = new URL('../../deploy/box-wrap/agent.yaml', import.meta.url);
 type SkillBinding = { skillId: string; revision: string };
-type AgentRecord = Omit<AgentProfile, 'coCellSkillEnabled' | 'harnesses' | 'skills'> & { skillBindings: SkillBinding[] };
+type AgentRecord = Omit<AgentProfile, 'coCellSkillEnabled' | 'harnesses' | 'skills' | 'centralDefaultsEnabled'> & { skillBindings: SkillBinding[] };
 type AgentDraft = AgentRecord & Pick<AgentProfile, 'coCellSkillEnabled'>;
 type BoundSkillMetadata = Pick<AgentSkill, 'name' | 'description' | 'source'>;
 const compareBindings = (a: SkillBinding, b: SkillBinding) => a.skillId < b.skillId ? -1 : a.skillId > b.skillId ? 1 : 0;
+const defaultsRevision = (profile: AgentRecord) => digest(JSON.stringify([profile.revision, profile.centralModelDefaults]));
 const checkRevision = (profile: AgentRecord, expectedRevision: string) => {
   if (profile.revision !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
 };
@@ -286,7 +288,34 @@ export class AgentProfiles {
   }
   async projectHarnesses(id: string) {
     const profile = await this.readRecord(id);
-    return { runtime: await this.runtime(profile.revision), frozen: Boolean(profile.release) };
+    return { runtime: await this.runtime(profile.revision), frozen: Boolean(profile.release),
+      centralModelDefaults: profile.centralModelDefaults, revision: defaultsRevision(profile) };
+  }
+  // Preferences must not republish the assets. Their paths appear in pinned session instructions.
+  async setCentralModelDefault(id: string, kind: AgentKind, { model, expectedRevision }: AgentModelDefaultsInput,
+    models: Pick<AgentModels, 'centralDefaults'>) {
+    // Discovery may contact the channel. Check the revision again under the lock before publishing.
+    const source = await this.projectHarnesses(id);
+    if (source.frozen) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
+    if (source.revision !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+    const entry = source.runtime?.harnesses[kind];
+    if (!entry) throw new HttpError(409, 'Agent 未启用该引擎');
+    if (model !== null) {
+      const { engines } = await models.centralDefaults(source, kind);
+      if (!engines[kind]?.models.includes(model)) throw new HttpError(409, '模型当前不可用，请刷新后重新选择');
+    }
+    return this.lock(id, async () => {
+      const profile = await this.readRecord(id);
+      if (profile.release) throw new HttpError(409, 'Agent Release 不可编辑，请构建新版本');
+      if (defaultsRevision(profile) !== expectedRevision) throw new HttpError(409, 'Agent 已修改，请刷新后重试');
+      const result = await this.get(id);
+      const defaults = { ...profile.centralModelDefaults };
+      if (model === null || model === entry.model) delete defaults[kind];
+      else defaults[kind] = model;
+      profile.centralModelDefaults = Object.keys(defaults).length ? defaults : undefined;
+      await this.writeRecord(this.record(id), profile, 0o644);
+      return { ...result, centralModelDefaults: profile.centralModelDefaults };
+    });
   }
   async profileRuntime(id: string) {
     return this.runtime((await this.readRecord(id)).revision);
@@ -446,6 +475,14 @@ export class AgentProfiles {
       if (info.expectedRevision !== undefined) checkRevision(profile, info.expectedRevision);
       const previous = await this.runtime(profile.revision);
       const runtime = info.harnesses ? this.configureHarnesses(info.harnesses, previous) : previous;
+      if (info.harnesses && profile.centralModelDefaults) {
+        for (const kind of harnessKinds) {
+          const override = profile.centralModelDefaults[kind];
+          const entry = runtime?.harnesses[kind];
+          if (override && (!entry || kind === 'claude-code' && !harnessModels(entry).includes(override)))
+            throw new HttpError(409, '请先恢复该引擎的集中会话默认模型，再禁用引擎或移除模型');
+        }
+      }
       return this.save({ ...profile, name: info.name, description: info.description }, async () => {}, runtime);
     });
   }
